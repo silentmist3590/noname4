@@ -6,6 +6,10 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+import android.util.Base64
 
 class VrockProvider : MainAPI() {
     override var mainUrl = "https://vidrock.net"
@@ -20,8 +24,11 @@ class VrockProvider : MainAPI() {
     private val tmdbKey = "c3d997893bf55c01f39f821b53781547"
     private val UA = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36"
 
-    // Passphrase dùng để mã hóa itemId khi tạo URL API (AES-CBC)
+    // Passphrase dùng cho AES-GCM (theo tài liệu mới nhất)
     private val PASS_PHRASE = "x7k9mPqT2rWvY8zA5bC3nF6hJ2lK4mN9"
+
+    // User-Agent đặc biệt cho các luồng stream của VidRock
+    private val STREAM_UA = " "
 
     override val mainPage = mainPageOf(
         "$tmdbApi/trending/all/week?api_key=$tmdbKey" to "Trending",
@@ -34,6 +41,12 @@ class VrockProvider : MainAPI() {
         "User-Agent" to UA,
         "Origin" to mainUrl,
         "Referer" to "$mainUrl/"
+    )
+    // Header cho segment stream (dùng User-Agent đặc biệt)
+    private fun streamHeaders() = mapOf(
+        "User-Agent" to STREAM_UA,
+        "Referer" to "$mainUrl/",
+        "Origin" to mainUrl
     )
 
     // ============================================================
@@ -62,9 +75,6 @@ class VrockProvider : MainAPI() {
         return res?.results?.mapNotNull { it.toSearchResult() } ?: emptyList()
     }
 
-    // ============================================================
-    // XÁC ĐỊNH LOẠI PHIM CHÍNH XÁC
-    // ============================================================
     private fun TmdbItem.toSearchResult(): SearchResponse? {
         val tmdbId = id ?: return null
         val title = title ?: name ?: return null
@@ -128,7 +138,7 @@ class VrockProvider : MainAPI() {
     }
 
     // ============================================================
-    // LOAD LINKS — XỬ LÝ TRỰC TIẾP URL TỪ API, KHÔNG GIẢI MÃ
+    // LOAD LINKS — GIẢI MÃ AES-GCM VÀ XỬ LÝ STREAM
     // ============================================================
     override suspend fun loadLinks(
         data: String,
@@ -154,7 +164,7 @@ class VrockProvider : MainAPI() {
             VrockSubtitleFetcher.fetchSubtitles(title, null, subtitleCallback)
         }
 
-        // Xây dựng URL API
+        // Xây dựng URL API (sử dụng itemId gốc)
         val itemType = if (isTv) "tv" else "movie"
         val itemId = if (isTv && season != null && episode != null) "${tmdbId}_${season}_${episode}" else tmdbId
         val apiUrl = "$mainUrl/api/$itemType/$itemId"
@@ -177,12 +187,20 @@ class VrockProvider : MainAPI() {
             val rawUrl = serverData.optString("url", "")
             if (rawUrl.isBlank()) continue
 
-            // === XỬ LÝ TRỰC TIẾP, KHÔNG GIẢI MÃ ===
+            // === GIẢI MÃ URL (AES-256-GCM) ===
+            val decryptedUrl = decryptGcm(rawUrl) ?: run {
+                ClipboardLogger.logAndCopy("DECRYPT-FAIL", "Không giải mã được: ${rawUrl.take(50)}")
+                continue
+            }
+
+            ClipboardLogger.logAndCopy("DECRYPT", "✓ $key: ${decryptedUrl.take(80)}")
+
+            // Xử lý URL sau khi giải mã
             when {
                 // Playlist JSON (Atlas hoặc cdn.vidrock.store/playlist/)
-                rawUrl.contains("cdn.vidrock.store/playlist/", true) -> {
+                decryptedUrl.contains("cdn.vidrock.store/playlist/", true) -> {
                     try {
-                        val playlistResp = app.get(rawUrl, headers = vrockHeaders()).text
+                        val playlistResp = app.get(decryptedUrl, headers = vrockHeaders()).text
                         val playlistArray = JSONArray(playlistResp)
                         for (i in 0 until playlistArray.length()) {
                             val stream = playlistArray.optJSONObject(i) ?: continue
@@ -197,7 +215,7 @@ class VrockProvider : MainAPI() {
                                     type = ExtractorLinkType.VIDEO
                                 ) {
                                     this.referer = "$mainUrl/"
-                                    this.headers = vrockHeaders()
+                                    this.headers = streamHeaders()
                                 }
                             )
                             emitted = true
@@ -205,29 +223,29 @@ class VrockProvider : MainAPI() {
                     } catch (_: Throwable) {}
                 }
                 // HLS trực tiếp
-                rawUrl.contains(".m3u8", true) -> {
+                decryptedUrl.contains(".m3u8", true) -> {
                     try {
                         val links = M3u8Helper.generateM3u8(
                             source = name,
-                            streamUrl = rawUrl,
+                            streamUrl = decryptedUrl,
                             referer = "$mainUrl/",
-                            headers = vrockHeaders()
+                            headers = streamHeaders()
                         )
                         links.forEach { callback(it); emitted = true }
                         ClipboardLogger.logAndCopy("HLS", "✓ $key: ${links.size} qualities")
                     } catch (_: Throwable) {}
                 }
                 // MP4 trực tiếp
-                rawUrl.contains(".mp4", true) -> {
+                decryptedUrl.contains(".mp4", true) -> {
                     callback(
                         newExtractorLink(
                             source = name,
                             name = "$name • $key",
-                            url = rawUrl,
+                            url = decryptedUrl,
                             type = ExtractorLinkType.VIDEO
                         ) {
                             this.referer = "$mainUrl/"
-                            this.headers = vrockHeaders()
+                            this.headers = streamHeaders()
                         }
                     )
                     emitted = true
@@ -237,6 +255,40 @@ class VrockProvider : MainAPI() {
 
         if (!emitted) ClipboardLogger.logAndCopy("LINKS", "❌ Không có stream nào")
         return emitted
+    }
+
+    // ============================================================
+    // HÀM GIẢI MÃ AES-256-GCM
+    // ============================================================
+    private fun decryptGcm(encryptedBase64: String): String? {
+        return try {
+            // Chuẩn hóa Base64 URL-safe
+            val normalized = encryptedBase64
+                .replace('-', '+')
+                .replace('_', '/')
+                .let { if (it.length % 4 != 0) it + "=".repeat(4 - it.length % 4) else it }
+
+            val data = Base64.decode(normalized, Base64.DEFAULT)
+            if (data.size < 12 + 16) return null // Cần ít nhất IV (12 byte) + tag (16 byte)
+
+            // Giả định: 12 byte đầu là IV, 16 byte cuối là tag
+            val iv = data.copyOfRange(0, 12)
+            val tag = data.copyOfRange(data.size - 16, data.size)
+            val ciphertext = data.copyOfRange(12, data.size - 16)
+
+            val keyBytes = PASS_PHRASE.toByteArray(Charsets.UTF_8)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            val spec = GCMParameterSpec(128, iv)
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), spec)
+
+            // GCM cần ciphertext + tag
+            val combined = ciphertext + tag
+            val decrypted = cipher.doFinal(combined)
+            String(decrypted, Charsets.UTF_8)
+        } catch (e: Exception) {
+            ClipboardLogger.logAndCopy("DECRYPT", "Lỗi: ${e.message?.take(80)}")
+            null
+        }
     }
 
     // ============================================================
