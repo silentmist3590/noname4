@@ -225,6 +225,7 @@ private object WebViewStreamBridge {
 
                     pageLatch.await(6_500L, TimeUnit.MILLISECONDS)
 
+                    // Chờ tối đa ~10.8s (thoát sớm ngay khi bắt được stream không nằm trong danh sách 403)
                     var infoObj: JSONObject? = null
                     for (attempt in 0 until 18) {
                         Thread.sleep(600L)
@@ -624,6 +625,7 @@ private object LocalHlsProxy {
             var bytes = ByteArray(0)
             var errMsg: String? = null
 
+            // 1) Thử OkHttp trước (dùng proxyClient tắt CookieJar để giữ nguyên Cookie Edge-Cache)
             runCatching {
                 val reqBuilder = okhttp3.Request.Builder().url(targetUrl)
                 val hasCustomUa = extraHeaders.keys.any { it.equals("User-Agent", ignoreCase = true) }
@@ -652,6 +654,7 @@ private object LocalHlsProxy {
                 errMsg = err.message
             }
 
+            // 2) Fallback sang WebView fetch() nếu không có Cookie đặc biệt và OkHttp lỗi/403
             if ((status !in 200..299 || bytes.isEmpty()) && !extraHeaders.containsKey("Cookie")) {
                 val result = WebViewStreamBridge.fetchSync(targetUrl, rangeHeader, extraHeaders)
                 status = result.status
@@ -710,6 +713,7 @@ private object LocalHlsProxy {
                 } else if (headAscii.startsWith("WEBVTT")) {
                     finalCt = "text/vtt"
                 } else {
+                    // Tìm sync byte TS 0x47 (cách nhau 188 byte) để bỏ phần đầu giả PNG nếu có
                     val maxScan = minOf(bytes.size - 377, 4096)
                     for (i in 0..maxScan) {
                         if (bytes[i] == 0x47.toByte() &&
@@ -1054,11 +1058,7 @@ class CodeSpectersProvider : MainAPI() {
     private val activeCookies: Map<String, String>
         get() = customCookies.filterValues { it.isNotBlank() }
 
-    private val serverHints = listOf(
-        "NexStream Primary (HLS)",
-        "NexStream Mirror (WebView)",
-        "NexStream Backup (Direct)"
-    )
+    private val serverHints = listOf("NexStream Primary (HLS)", "NexStream Mirror (WebView)", "NexStream Backup (Direct)")
 
     override suspend fun loadLinks(
         data: String,
@@ -1120,8 +1120,7 @@ class CodeSpectersProvider : MainAPI() {
             var response = app.get(
                 url = effectiveEmbedUrl,
                 headers = pageHeaders,
-                cookies = activeCookies,
-                interceptor = cfKiller
+                cookies = activeCookies, interceptor = cfKiller
             )
             trace.appendLine("GET embed -> HTTP ${response.code}, finalUrl=${response.url}, len=${response.text.length}")
             var normalizedHtml = response.text.replace("\\/", "/")
@@ -1185,6 +1184,7 @@ class CodeSpectersProvider : MainAPI() {
             }
             scanInlineMediaHints(normalizedHtml, effectiveEmbedUrl)
 
+            // 1) Soi JS bundle nếu site dùng cơ chế VidNext (/api/stream/v1/ + x-player-key)
             val cleanEmbedPath = effectiveEmbedUrl.substringBefore("?")
             val isVidNextTarget = mainUrl.contains("vidnext", true) || normalizedHtml.contains("/api/stream/v1/", true)
             val isCodeSpectersTarget = !isVidNextTarget && (
@@ -1225,7 +1225,7 @@ class CodeSpectersProvider : MainAPI() {
                     }.getOrNull()?.let { jsText ->
                         val directKey = Regex("[\"']x-player-key[\"']\\s*:\\s*[\"']([A-Za-z0-9_-]{16,128})[\"']", RegexOption.IGNORE_CASE)
                             .find(jsText)?.groupValues?.getOrNull(1)
-                        val varName = Regex("[\"']x-player-key[\"']\\s*:\\s*([A-Za-z_$][A-Za-z0-9_$]*)", RegexOption.IGNORE_CASE)
+                        val varName = Regex("[\"']x-player-key[\"']\\s*:\\s*([A-Za-z_\$][A-Za-z0-9_\$]*)", RegexOption.IGNORE_CASE)
                             .find(jsText)?.groupValues?.getOrNull(1)
                         val varValue = if (!varName.isNullOrBlank()) {
                             Regex("(?:^|[,;\\s])" + Regex.escape(varName) + "\\s*=\\s*[\"'`]([A-Za-z0-9_-]{16,128})[\"'`]")
@@ -1269,6 +1269,7 @@ class CodeSpectersProvider : MainAPI() {
                 }
             }
 
+            // 2) Gọi Stream API trực tiếp (VidNext /api/stream/v1/ hoặc CodeSpecters /api/movie & /api/tv)
             val apiBasePath = if (isVidNextTarget) {
                 when {
                     cleanEmbedPath.contains("/tv/") -> {
@@ -1403,8 +1404,7 @@ class CodeSpectersProvider : MainAPI() {
                                 response = app.get(
                                     url = effectiveEmbedUrl,
                                     headers = pageHeaders,
-                                    cookies = activeCookies,
-                                    interceptor = cfKiller
+                                    cookies = activeCookies, interceptor = cfKiller
                                 )
                                 normalizedHtml = response.text.replace("\\/", "/")
                                 doc = response.document
@@ -1466,7 +1466,7 @@ class CodeSpectersProvider : MainAPI() {
                 }
             }
 
-            if (discoveredStreams.isEmpty()) {
+            if (discoveredStreams.isEmpty() && true) {
                 val iframes = doc.select("iframe[src], iframe[data-src]")
                 trace.appendLine("Nested iframes found: ${iframes.size}")
                 iframes.forEach { iframe ->
@@ -1479,8 +1479,7 @@ class CodeSpectersProvider : MainAPI() {
                             val subRes = app.get(
                                 url = absFrame,
                                 headers = pageHeaders + ("Referer" to effectiveEmbedUrl),
-                                cookies = activeCookies,
-                                interceptor = cfKiller
+                                cookies = activeCookies, interceptor = cfKiller
                             )
                             trace.appendLine("Iframe HTTP ${subRes.code}, len=${subRes.text.length}")
                             val subHtml = subRes.text.replace("\\/", "/")
@@ -1497,8 +1496,7 @@ class CodeSpectersProvider : MainAPI() {
                                         val innerRes = app.get(
                                             url = absInner,
                                             headers = pageHeaders + ("Referer" to absFrame),
-                                            cookies = activeCookies,
-                                            interceptor = cfKiller
+                                            cookies = activeCookies, interceptor = cfKiller
                                         )
                                         val innerHtml = innerRes.text.replace("\\/", "/")
                                         streamRegex.findAll(innerHtml).forEach { m ->
@@ -1571,7 +1569,7 @@ class CodeSpectersProvider : MainAPI() {
             val detectedHlsUrls = linkedSetOf<String>()
             val capturedMpdBodies = linkedMapOf<String, String>()
 
-            val limit = discoveredStreams.size
+            val limit = if (true) discoveredStreams.size else 1
             discoveredStreams.distinct().take(limit).forEachIndexed { idx, streamUrl ->
                 val label = serverHints.getOrElse(idx) { "$name Server #${idx + 1}" }
                 probeAndClassifyStream(
@@ -1589,6 +1587,7 @@ class CodeSpectersProvider : MainAPI() {
                 )
             }
 
+            // Nếu chưa có stream HTTP 200 nào, dùng WebViewStreamBridge để đọc nội dung /api/ và bắt link fallback
             if (workingDirectCandidates.isEmpty()) {
                 val ctx = appContext
                 if (ctx != null) {
@@ -1617,6 +1616,7 @@ class CodeSpectersProvider : MainAPI() {
                         putAll(WebViewStreamBridge.getCapturedApiHeaders())
                     }
 
+                    // Đọc JSON của các endpoint /api/ qua same-origin fetch
                     val extraStreamsFromBridge = mutableListOf<String>()
                     val allBridgeApiTargets = (bridgeUrls.filter {
                         it.startsWith("$mainUrl/api/", ignoreCase = true) ||
@@ -1687,6 +1687,7 @@ class CodeSpectersProvider : MainAPI() {
                         )
                     }
 
+                    // Nếu vẫn chưa có direct HTTP 200, thử WebView Proxy trên các stream tìm được
                     if (workingDirectCandidates.isEmpty()) {
                         val proxyCandidates = (extraStreamsFromBridge + discoveredStreams).distinct()
                         for ((idx, candidateUrl) in proxyCandidates.withIndex()) {
@@ -1709,6 +1710,7 @@ class CodeSpectersProvider : MainAPI() {
                 }
             }
 
+            // Ưu tiên phát các link HTTP 200 thành công; chỉ fallback link lỗi nếu không có link nào sống
             workingDirectCandidates.forEach { (streamUrl, label, refAndHdrs) ->
                 val (workingReferer, workingHeaders) = refAndHdrs
                 val cleanExtraHeaders = workingHeaders.filterKeys { !it.equals("Referer", ignoreCase = true) }
@@ -1729,6 +1731,7 @@ class CodeSpectersProvider : MainAPI() {
                     val mpdPointsToDeadCdn = mpdBody.contains("nextclickcdn", ignoreCase = true)
                     val needsCookieProxy = mpdPointsToDeadCdn || cleanExtraHeaders.containsKey("Cookie")
                     if (needsCookieProxy) {
+                        // Proxy trước để đảm bảo Cookie: Edge-Cache-Cookie được gửi kèm mọi segment và sửa BaseURL tương đối
                         emitDashProxyLink(label, streamUrl, workingHeaders, callback)
                         emittedCount++
                         if (!mpdPointsToDeadCdn) {
@@ -1788,7 +1791,7 @@ class CodeSpectersProvider : MainAPI() {
 
             if (emittedCount == 0 && failedCandidates.isNotEmpty()) {
                 hasHttpFailure = true
-                val (streamUrl, label, refAndHdrs) = failedCandidates.first()
+                val (streamUrl, label, refAndHdrs) = failedCandidates[0]
                 val (workingReferer, workingHeaders) = refAndHdrs
                 val cleanExtraHeaders = workingHeaders.filterKeys { !it.equals("Referer", ignoreCase = true) }
                 if (streamUrl.contains(".m3u8", ignoreCase = true)) {
@@ -1822,6 +1825,7 @@ class CodeSpectersProvider : MainAPI() {
                 subtitleCallback.invoke(SubtitleFile(displayLabel, subUrl))
             }
 
+            // 1) Web <track> & embedded VTT/SRT subtitle extraction
             doc.select("track[src], track[data-src]").forEach { track ->
                 val subUrl = track.attr("src").ifBlank { track.attr("data-src") }
                 val lang = track.attr("label").ifBlank { track.attr("srclang").ifBlank { "Web Sub" } }
@@ -1940,8 +1944,9 @@ class CodeSpectersProvider : MainAPI() {
     private fun replaceQueryParam(url: String, key: String, newValue: String): String {
         val encoded = URLEncoder.encode(newValue, "UTF-8")
         val regex = Regex("([?&])${Regex.escape(key)}=[^&#]*")
-        return if (regex.containsMatchIn(url)) {
-            regex.replaceFirst(url) { m -> m.groupValues[1] + key + "=" + encoded }
+        val match = regex.find(url)
+        return if (match != null) {
+            url.replaceRange(match.range, match.groupValues[1] + key + "=" + encoded)
         } else if (url.contains("?")) {
             "$url&$key=$encoded"
         } else {
@@ -2178,7 +2183,7 @@ class CodeSpectersProvider : MainAPI() {
                     trace.appendLine("Decoded dash-mpd blob -> $directUrl (cookieLen=${cookie.length})")
                     out += Triple(directUrl, "Direct CDN", hdrs)
                     if (!fileName.equals("index.mpd", ignoreCase = true)) {
-                        out += Triple("${normBase}index.mpd", "Direct CDN Alt", hdrs)
+                        out += Triple("$normBase" + "index.mpd", "Direct CDN Alt", hdrs)
                     }
                 }
             }
@@ -2222,6 +2227,7 @@ class CodeSpectersProvider : MainAPI() {
             candidates += embedUrl to sameOriginHdrs
         }
 
+        // Nếu có Edge-Cache-Cookie từ blob=, ưu tiên thử không Referer & Referer vidnext.pro trước
         if (extraStreamHeaders.isNotEmpty()) {
             candidates += "" to (mapOf("User-Agent" to interceptedUa, "Accept" to "*/*") + extraStreamHeaders)
             candidates += "$mainUrl/" to (mapOf(
@@ -2237,6 +2243,7 @@ class CodeSpectersProvider : MainAPI() {
             ) + extraStreamHeaders)
         }
 
+        // 1) Replay đúng bộ header WebView đã gửi (kể cả sec-ch-ua*, Origin, Referer, User-Agent) + Sec-Fetch-*
         if (interceptedHeaders.isNotEmpty()) {
             val fullMap = linkedMapOf<String, String>()
             interceptedHeaders.forEach { (k, v) ->
@@ -2259,6 +2266,7 @@ class CodeSpectersProvider : MainAPI() {
             candidates += interceptedRef to map
         }
 
+        // 2) Thử từng iframe con mà VidNext đã nhúng
         capturedIframes.forEach { iframeUrl ->
             val iframeOrigin = Regex("https?://[^/]+").find(iframeUrl)?.value
             if (!iframeOrigin.isNullOrBlank()) {
@@ -2271,6 +2279,7 @@ class CodeSpectersProvider : MainAPI() {
             }
         }
 
+        // 3) Thử VidNext referer & tự refer CDN host & không Referer
         candidates += "$mainUrl/" to (mapOf(
             "User-Agent" to interceptedUa,
             "Accept" to "*/*",
@@ -2312,6 +2321,8 @@ class CodeSpectersProvider : MainAPI() {
             if (mergedCookie.isNotBlank()) reqHdrs["Cookie"] = mergedCookie
             var errMsg = ""
             val res = try {
+                // Không dùng cfKiller trong preflight để tránh treo 30s x 4 = 120s timeout toàn bộ loadLinks
+                // Nếu đã có Cookie thủ công (Edge-Cache-Cookie), truyền activeCookies rỗng để tránh ghi đè Cookie
                 app.get(
                     url = streamUrl,
                     headers = reqHdrs,
@@ -2386,6 +2397,8 @@ class CodeSpectersProvider : MainAPI() {
         )
         count++
 
+        if (!true) return count
+
         var pendingResHeight: Int? = null
         val baseDir = masterUrl.substringBeforeLast('/')
         val hostRoot = Regex("https?://[^/]+").find(masterUrl)?.value ?: ""
@@ -2450,6 +2463,8 @@ class CodeSpectersProvider : MainAPI() {
             }
         )
         count++
+
+        if (!true) return count
 
         runCatching {
             val playlist = app.get(masterUrl, headers = playbackHeaders, cookies = activeCookies).text
