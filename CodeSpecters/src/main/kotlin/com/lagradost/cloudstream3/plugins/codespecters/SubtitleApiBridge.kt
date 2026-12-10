@@ -77,8 +77,8 @@ private object SubDlZipProxy {
 
 object SubtitleApiBridge {
     private const val LANGUAGES = "vi,en"
-    private const val OPENSUBTITLES_API_KEY = ""
-    private const val SUBDL_API_KEY = ""
+    private const val OPENSUBTITLES_API_KEY = "OHFlEutMFovpvfcNEgdZ34pPIB2IptP6"
+    private const val SUBDL_API_KEY = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"
 
     suspend fun fetchExternalSubtitles(
         tmdbOrImdbId: String,
