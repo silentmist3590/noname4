@@ -1,30 +1,25 @@
-plugins {
-    id("com.android.library")
-    kotlin("android")
-    id("com.lagradost.cloudstream3.gradle")
-}
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget // Thêm import này ở đầu file
 
-cloudstream {
-    language = "en"
-    description = "Vrock - Video Streaming API"
-    authors = listOf("YourName")
-    version = 1
-    status = 1
-    tvTypes = listOf("Movie", "TvSeries")
-}
+// ... các phần plugins, cloudstream giữ nguyên ...
 
 android {
     namespace = "com.vrock"
     compileSdk = 35
+
     defaultConfig {
         minSdk = 21
     }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions {
-        jvmTarget = "17"
+}
+
+// Sử dụng DSL mới thay cho kotlinOptions
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
     }
 }
 
