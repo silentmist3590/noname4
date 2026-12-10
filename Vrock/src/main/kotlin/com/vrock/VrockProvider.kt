@@ -1,6 +1,22 @@
 package com.vrock
 
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.graphics.Bitmap
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import android.widget.ProgressBar
 import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.utils.*
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
@@ -10,6 +26,8 @@ import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import android.util.Base64
+import kotlin.coroutines.resume
+import kotlin.coroutines.suspendCoroutine
 
 class VrockProvider : MainAPI() {
     override var mainUrl = "https://vidrock.net"
@@ -24,10 +42,7 @@ class VrockProvider : MainAPI() {
     private val tmdbKey = "c3d997893bf55c01f39f821b53781547"
     private val UA = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36"
 
-    // Passphrase dùng cho AES-GCM và mã hóa itemId
     private val PASS_PHRASE = "x7k9mPqT2rWvY8zA5bC3nF6hJ2lK4mN9"
-
-    // User-Agent đặc biệt cho các luồng stream của VidRock
     private val STREAM_UA = " "
 
     override val mainPage = mainPageOf(
@@ -186,12 +201,36 @@ class VrockProvider : MainAPI() {
             val rawUrl = serverData.optString("url", "")
             if (rawUrl.isBlank()) continue
 
-            // Thử giải mã AES-GCM; nếu thất bại, dùng URL thô
-            val decryptedUrl = decryptGcm(rawUrl) ?: rawUrl
+            // Thử giải mã với nhiều tổ hợp IV/tag khác nhau
+            val decryptedUrl = decryptFlexible(rawUrl)
+            if (decryptedUrl == null) {
+                ClipboardLogger.logAndCopy("DECRYPT-FAIL", "Không giải mã được: ${rawUrl.take(30)}")
+                continue
+            }
+
             ClipboardLogger.logAndCopy("URL", "$key -> ${decryptedUrl.take(100)}")
 
-            // Xử lý playlist JSON đặc biệt
-            if (key == "Atlas" || decryptedUrl.contains("cdn.vidrock.store/playlist/", true)) {
+            // Nếu URL giải mã được là một iframe hoặc trang web, dùng WebView để trích xuất
+            if (decryptedUrl.startsWith("http") && !decryptedUrl.contains(".m3u8") && !decryptedUrl.contains(".mp4")) {
+                ClipboardLogger.logAndCopy("IFRAME", "Phát hiện iframe: ${decryptedUrl.take(80)}")
+                val streamUrl = extractFromIframe(decryptedUrl)
+                if (streamUrl != null) {
+                    callback(
+                        newExtractorLink(
+                            source = name,
+                            name = "$name • $key (Iframe)",
+                            url = streamUrl,
+                            type = if (streamUrl.contains(".mp4", true)) ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
+                        ) {
+                            this.referer = "$mainUrl/"
+                            this.headers = streamHeaders()
+                        }
+                    )
+                    emitted = true
+                }
+            }
+            // Xử lý playlist JSON (nếu có)
+            else if (key == "Atlas" || decryptedUrl.contains("cdn.vidrock.store/playlist/", true)) {
                 try {
                     val playlistResp = app.get(decryptedUrl, headers = vrockHeaders()).text
                     val playlistArray = JSONArray(playlistResp)
@@ -215,7 +254,7 @@ class VrockProvider : MainAPI() {
                     }
                 } catch (_: Throwable) {}
             }
-            // Xử lý HLS trực tiếp
+            // HLS trực tiếp
             else if (decryptedUrl.contains(".m3u8", true)) {
                 try {
                     val links = M3u8Helper.generateM3u8(
@@ -228,7 +267,7 @@ class VrockProvider : MainAPI() {
                     ClipboardLogger.logAndCopy("HLS", "✓ $key: ${links.size} qualities")
                 } catch (_: Throwable) {}
             }
-            // Xử lý MP4 trực tiếp
+            // MP4 trực tiếp
             else if (decryptedUrl.contains(".mp4", true)) {
                 callback(
                     newExtractorLink(
@@ -250,33 +289,152 @@ class VrockProvider : MainAPI() {
     }
 
     // ============================================================
-    // HÀM GIẢI MÃ AES-256-GCM
+    // HÀM GIẢI MÃ LINH HOẠT
     // ============================================================
-    private fun decryptGcm(encryptedBase64: String): String? {
-        return try {
-            val normalized = encryptedBase64
-                .replace('-', '+')
-                .replace('_', '/')
-                .let { if (it.length % 4 != 0) it + "=".repeat(4 - it.length % 4) else it }
+    private fun decryptFlexible(encryptedBase64: String): String? {
+        val normalized = encryptedBase64
+            .replace('-', '+')
+            .replace('_', '/')
+            .let { if (it.length % 4 != 0) it + "=".repeat(4 - it.length % 4) else it }
 
-            val data = Base64.decode(normalized, Base64.DEFAULT)
-            if (data.size < 12 + 16) return null
+        val data = try {
+            Base64.decode(normalized, Base64.DEFAULT)
+        } catch (_: Exception) { return null }
 
-            // Giả định: 12 byte đầu là IV, 16 byte cuối là tag
-            val iv = data.copyOfRange(0, 12)
-            val tag = data.copyOfRange(data.size - 16, data.size)
-            val ciphertext = data.copyOfRange(12, data.size - 16)
+        // Thử các tổ hợp IV/tag phổ biến
+        val attempts = listOf(
+            Pair(16, 16), // IV=16, Tag=16
+            Pair(12, 16), // IV=12, Tag=16
+            Pair(12, 12), // IV=12, Tag=12
+            Pair(16, 0)   // IV=16, không tag (AES-CBC)
+        )
 
-            val keyBytes = PASS_PHRASE.toByteArray(Charsets.UTF_8)
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            val spec = GCMParameterSpec(128, iv)
-            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), spec)
+        for ((ivLen, tagLen) in attempts) {
+            try {
+                if (data.size < ivLen + tagLen) continue
+                val iv = data.copyOfRange(0, ivLen)
+                val tag = if (tagLen > 0) data.copyOfRange(data.size - tagLen, data.size) else ByteArray(0)
+                val ciphertext = data.copyOfRange(ivLen, data.size - tagLen)
 
-            val combined = ciphertext + tag
-            val decrypted = cipher.doFinal(combined)
-            String(decrypted, Charsets.UTF_8)
-        } catch (e: Exception) {
-            null // Thất bại thì trả về null để dùng URL thô
+                val keyBytes = PASS_PHRASE.toByteArray(Charsets.UTF_8)
+                val cipher = if (tagLen > 0) {
+                    Cipher.getInstance("AES/GCM/NoPadding")
+                } else {
+                    Cipher.getInstance("AES/CBC/PKCS5Padding")
+                }
+
+                if (tagLen > 0) {
+                    val spec = GCMParameterSpec(128, iv)
+                    cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), spec)
+                } else {
+                    cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), javax.crypto.spec.IvParameterSpec(iv))
+                }
+
+                val combined = if (tagLen > 0) ciphertext + tag else ciphertext
+                val decrypted = cipher.doFinal(combined)
+                val result = String(decrypted, Charsets.UTF_8)
+                if (result.startsWith("http")) {
+                    ClipboardLogger.logAndCopy("DECRYPT", "✓ Thành công với IV=$ivLen, Tag=$tagLen")
+                    return result
+                }
+            } catch (_: Exception) {
+                // Thử tiếp
+            }
+        }
+        return null
+    }
+
+    // ============================================================
+    // HÀM TRÍCH XUẤT TỪ IFRAME BẰNG WEBVIEW
+    // ============================================================
+    @SuppressLint("SetJavaScriptEnabled")
+    private suspend fun extractFromIframe(iframeUrl: String): String? {
+        val activity: Activity = CommonActivity.activity ?: return null
+
+        return suspendCoroutine { cont ->
+            val main = Handler(Looper.getMainLooper())
+            var foundUrl: String? = null
+            val done = java.util.concurrent.atomic.AtomicBoolean(false)
+
+            main.post {
+                try {
+                    val webView = WebView(activity).apply {
+                        settings.apply {
+                            javaScriptEnabled = true
+                            domStorageEnabled = true
+                            mediaPlaybackRequiresUserGesture = false
+                            userAgentString = UA
+                            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                        }
+                        setBackgroundColor(0xFF000000.toInt())
+                    }
+
+                    val overlay = FrameLayout(activity).apply {
+                        setBackgroundColor(0xE6000000.toInt())
+                        addView(webView, FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+                        addView(ProgressBar(activity).apply {
+                            isIndeterminate = true
+                            layoutParams = FrameLayout.LayoutParams(80, 80).apply { gravity = Gravity.CENTER }
+                        })
+                    }
+
+                    (activity.window.decorView as? ViewGroup)?.addView(overlay)
+
+                    fun closeAndResume(result: String?) {
+                        if (!done.compareAndSet(false, true)) return
+                        main.post {
+                            try { (overlay.parent as? ViewGroup)?.removeView(overlay) } catch (_: Throwable) {}
+                            try { webView.stopLoading(); webView.destroy() } catch (_: Throwable) {}
+                            if (cont.context.isActive) cont.resume(result)
+                        }
+                    }
+
+                    webView.webViewClient = object : WebViewClient() {
+                        override fun shouldInterceptRequest(
+                            view: WebView?,
+                            request: WebResourceRequest?
+                        ): WebResourceResponse? {
+                            val url = request?.url?.toString() ?: return null
+                            if (url.contains(".m3u8", true) || url.contains(".mp4", true)) {
+                                foundUrl = url
+                                ClipboardLogger.logAndCopy("IFRAME-EXTRACT", "Tìm thấy stream: ${url.take(100)}")
+                                closeAndResume(url)
+                            }
+                            return null
+                        }
+
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            // Tự động click play sau khi trang tải xong
+                            view?.evaluateJavascript("""
+                                (function(){
+                                    var sels=['button[aria-label*="lay" i]','.jw-bigplay','.vjs-big-play-button','#play','video'];
+                                    function clickAll(){
+                                        sels.forEach(function(s){
+                                            document.querySelectorAll(s).forEach(function(el){
+                                                try{
+                                                    if(el.tagName==='VIDEO'){el.muted=true;el.play().catch(function(){});}
+                                                    else el.click();
+                                                }catch(e){}
+                                            });
+                                        });
+                                    }
+                                    clickAll();setTimeout(clickAll,1500);setTimeout(clickAll,3000);
+                                })();
+                            """.trimIndent(), null)
+                        }
+                    }
+
+                    webView.loadUrl(iframeUrl)
+
+                    // Timeout sau 15 giây
+                    main.postDelayed({
+                        if (foundUrl == null) closeAndResume(null)
+                    }, 15_000L)
+
+                } catch (t: Throwable) {
+                    if (cont.context.isActive) cont.resume(null)
+                }
+            }
         }
     }
 
