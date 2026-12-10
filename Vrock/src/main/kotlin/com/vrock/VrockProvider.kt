@@ -2,11 +2,9 @@ package com.vrock
 
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
-import android.view.View
 import android.view.ViewGroup
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -22,8 +20,10 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.security.MessageDigest
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import android.util.Base64
 import kotlin.coroutines.resume
@@ -41,7 +41,6 @@ class VrockProvider : MainAPI() {
     private val tmdbApi = "https://tmdb-proxy.silentmist3590.workers.dev/3"
     private val tmdbKey = "c3d997893bf55c01f39f821b53781547"
     private val UA = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36"
-
     private val PASS_PHRASE = "x7k9mPqT2rWvY8zA5bC3nF6hJ2lK4mN9"
     private val STREAM_UA = " "
 
@@ -63,6 +62,9 @@ class VrockProvider : MainAPI() {
         "Origin" to mainUrl
     )
 
+    // ============================================================
+    // HOME PAGE
+    // ============================================================
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         ClipboardLogger.reset()
         val url = if (page > 1) "${request.data}&page=$page" else request.data
@@ -74,6 +76,9 @@ class VrockProvider : MainAPI() {
         return newHomePageResponse(request.name, items, hasNext = hasNext)
     }
 
+    // ============================================================
+    // SEARCH
+    // ============================================================
     override suspend fun search(query: String): List<SearchResponse> {
         ClipboardLogger.reset()
         val url = "$tmdbApi/search/multi?api_key=$tmdbKey&query=${URLEncoder.encode(query, "UTF-8")}"
@@ -104,6 +109,9 @@ class VrockProvider : MainAPI() {
         }
     }
 
+    // ============================================================
+    // LOAD METADATA
+    // ============================================================
     override suspend fun load(url: String): LoadResponse? {
         val isTv = url.contains("/tv/")
         val tmdbId = Regex("""/(movie|tv)/(\d+)""").find(url)?.groupValues?.get(2) ?: return null
@@ -142,6 +150,9 @@ class VrockProvider : MainAPI() {
         }
     }
 
+    // ============================================================
+    // LOAD LINKS
+    // ============================================================
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -171,60 +182,81 @@ class VrockProvider : MainAPI() {
         ClipboardLogger.logAndCopy("API", apiUrl)
 
         val json = try {
-            val resp = app.get(apiUrl, headers = vrockHeaders()).text
-            JSONObject(resp)
+            app.get(apiUrl, headers = vrockHeaders()).text.let { JSONObject(it) }
         } catch (e: Exception) {
             ClipboardLogger.logAndCopy("API-ERR", "${e.message?.take(80)}")
             return false
         }
 
         var emitted = false
+        val serverNames = json.keys().asSequence().toList()
 
-        for (key in json.keys()) {
+        for (key in serverNames) {
             val serverData = json.optJSONObject(key) ?: continue
             val rawUrl = serverData.optString("url", "")
             if (rawUrl.isBlank()) continue
+            ClipboardLogger.logAndCopy("SERVER", "$key: ${rawUrl.take(40)}...")
 
-            val decryptedUrl = decryptFlexible(rawUrl)
-            if (decryptedUrl == null) {
-                ClipboardLogger.logAndCopy("DECRYPT-FAIL", "Không giải mã được: ${rawUrl.take(30)}")
+            // Bước 1: Thử giải mã
+            var candidateUrl: String? = null
+            val attempts = listOf(
+                Triple(passphraseKey(), 16, 16),
+                Triple(passphraseKey(), 12, 16),
+                Triple(sha256(PASS_PHRASE), 12, 16),
+                Triple(sha256(PASS_PHRASE), 16, 16),
+                Triple(md5(PASS_PHRASE), 16, 16),
+                Triple(md5(PASS_PHRASE), 12, 16)
+            )
+            for ((keyBytes, ivLen, tagLen) in attempts) {
+                candidateUrl = tryDecrypt(rawUrl, keyBytes, ivLen, tagLen)
+                if (candidateUrl != null) {
+                    ClipboardLogger.logAndCopy("DECRYPT", "✓ Thành công key=${keyBytes.size}b IV=$ivLen Tag=$tagLen")
+                    break
+                }
+            }
+
+            // Bước 2: Nếu không giải mã được, thử dùng token như một phần của URL
+            if (candidateUrl == null) {
+                val possiblePatterns = listOf(
+                    "$mainUrl/api/stream/$key/$rawUrl",
+                    "$mainUrl/api/stream/$rawUrl",
+                    "https://cdn.vidrock.store/$key/$rawUrl",
+                    "https://cdn.vidrock.store/$rawUrl",
+                    "https://cdn.vidrock.store/playlist/$rawUrl",
+                    "$mainUrl/stream/$rawUrl"
+                )
+                for (pattern in possiblePatterns) {
+                    try {
+                        val resp = app.get(pattern, headers = vrockHeaders())
+                        if (resp.code in 200..299 && (resp.text.contains("#EXTM3U") || resp.text.contains(".m3u8"))) {
+                            candidateUrl = pattern
+                            ClipboardLogger.logAndCopy("PATTERN", "✓ $key -> $pattern")
+                            break
+                        }
+                    } catch (_: Throwable) {}
+                }
+            }
+
+            if (candidateUrl == null) {
+                ClipboardLogger.logAndCopy("DECRYPT-FAIL", "$key không xử lý được")
                 continue
             }
 
-            ClipboardLogger.logAndCopy("URL", "$key -> ${decryptedUrl.take(100)}")
+            ClipboardLogger.logAndCopy("CANDIDATE", "$key -> ${candidateUrl.take(100)}")
 
-            if (decryptedUrl.startsWith("http") && !decryptedUrl.contains(".m3u8") && !decryptedUrl.contains(".mp4")) {
-                ClipboardLogger.logAndCopy("IFRAME", "Phát hiện iframe: ${decryptedUrl.take(80)}")
-                val streamUrl = extractFromIframe(decryptedUrl)
-                if (streamUrl != null) {
-                    callback(
-                        newExtractorLink(
-                            source = name,
-                            name = "$name • $key (Iframe)",
-                            url = streamUrl,
-                            type = if (streamUrl.contains(".mp4", true)) ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
-                        ) {
-                            this.referer = "$mainUrl/"
-                            this.headers = streamHeaders()
-                        }
-                    )
-                    emitted = true
-                }
-            } else if (key == "Atlas" || decryptedUrl.contains("cdn.vidrock.store/playlist/", true)) {
-                try {
-                    val playlistResp = app.get(decryptedUrl, headers = vrockHeaders()).text
-                    val playlistArray = JSONArray(playlistResp)
-                    for (i in 0 until playlistArray.length()) {
-                        val stream = playlistArray.optJSONObject(i) ?: continue
-                        val streamUrl = stream.optString("url", "")
-                        if (streamUrl.isBlank()) continue
-                        val quality = stream.optString("resolution", "?")
+            // Bước 3: Phân loại và phát
+            when {
+                candidateUrl.startsWith("http") && !candidateUrl.contains(".m3u8") && !candidateUrl.contains(".mp4") -> {
+                    // Có thể là iframe
+                    ClipboardLogger.logAndCopy("IFRAME", "Phát hiện iframe: ${candidateUrl.take(80)}")
+                    val streamUrl = extractFromIframe(candidateUrl)
+                    if (streamUrl != null) {
                         callback(
                             newExtractorLink(
                                 source = name,
-                                name = "$name • $key (${quality}p)",
+                                name = "$name • $key (Iframe)",
                                 url = streamUrl,
-                                type = ExtractorLinkType.VIDEO
+                                type = if (streamUrl.contains(".mp4", true)) ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
                             ) {
                                 this.referer = "$mainUrl/"
                                 this.headers = streamHeaders()
@@ -232,31 +264,57 @@ class VrockProvider : MainAPI() {
                         )
                         emitted = true
                     }
-                } catch (_: Throwable) {}
-            } else if (decryptedUrl.contains(".m3u8", true)) {
-                try {
-                    val links = M3u8Helper.generateM3u8(
-                        source = name,
-                        streamUrl = decryptedUrl,
-                        referer = "$mainUrl/",
-                        headers = streamHeaders()
+                }
+                candidateUrl.contains("cdn.vidrock.store/playlist/", true) || key == "Atlas" -> {
+                    try {
+                        val playlistResp = app.get(candidateUrl, headers = vrockHeaders()).text
+                        val playlistArray = JSONArray(playlistResp)
+                        for (i in 0 until playlistArray.length()) {
+                            val stream = playlistArray.optJSONObject(i) ?: continue
+                            val streamUrl = stream.optString("url", "")
+                            if (streamUrl.isBlank()) continue
+                            val quality = stream.optString("resolution", "?")
+                            callback(
+                                newExtractorLink(
+                                    source = name,
+                                    name = "$name • $key (${quality}p)",
+                                    url = streamUrl,
+                                    type = ExtractorLinkType.VIDEO
+                                ) {
+                                    this.referer = "$mainUrl/"
+                                    this.headers = streamHeaders()
+                                }
+                            )
+                            emitted = true
+                        }
+                    } catch (_: Throwable) {}
+                }
+                candidateUrl.contains(".m3u8", true) -> {
+                    try {
+                        val links = M3u8Helper.generateM3u8(
+                            source = name,
+                            streamUrl = candidateUrl,
+                            referer = "$mainUrl/",
+                            headers = streamHeaders()
+                        )
+                        links.forEach { callback(it); emitted = true }
+                        ClipboardLogger.logAndCopy("HLS", "✓ $key: ${links.size} qualities")
+                    } catch (_: Throwable) {}
+                }
+                candidateUrl.contains(".mp4", true) -> {
+                    callback(
+                        newExtractorLink(
+                            source = name,
+                            name = "$name • $key",
+                            url = candidateUrl,
+                            type = ExtractorLinkType.VIDEO
+                        ) {
+                            this.referer = "$mainUrl/"
+                            this.headers = streamHeaders()
+                        }
                     )
-                    links.forEach { callback(it); emitted = true }
-                    ClipboardLogger.logAndCopy("HLS", "✓ $key: ${links.size} qualities")
-                } catch (_: Throwable) {}
-            } else if (decryptedUrl.contains(".mp4", true)) {
-                callback(
-                    newExtractorLink(
-                        source = name,
-                        name = "$name • $key",
-                        url = decryptedUrl,
-                        type = ExtractorLinkType.VIDEO
-                    ) {
-                        this.referer = "$mainUrl/"
-                        this.headers = streamHeaders()
-                    }
-                )
-                emitted = true
+                    emitted = true
+                }
             }
         }
 
@@ -264,57 +322,48 @@ class VrockProvider : MainAPI() {
         return emitted
     }
 
-    private fun decryptFlexible(encryptedBase64: String): String? {
-        val normalized = encryptedBase64
-            .replace('-', '+')
-            .replace('_', '/')
-            .let { if (it.length % 4 != 0) it + "=".repeat(4 - it.length % 4) else it }
+    // ============================================================
+    // CÁC HÀM HỖ TRỢ GIẢI MÃ
+    // ============================================================
+    private fun passphraseKey(): ByteArray = PASS_PHRASE.toByteArray(Charsets.UTF_8)
 
-        val data = try {
-            Base64.decode(normalized, Base64.DEFAULT)
-        } catch (_: Exception) { return null }
+    private fun sha256(s: String): ByteArray =
+        MessageDigest.getInstance("SHA-256").digest(s.toByteArray(Charsets.UTF_8))
 
-        val attempts = listOf(
-            Pair(16, 16),
-            Pair(12, 16),
-            Pair(12, 12),
-            Pair(16, 0)
-        )
+    private fun md5(s: String): ByteArray =
+        MessageDigest.getInstance("MD5").digest(s.toByteArray(Charsets.UTF_8))
 
-        for ((ivLen, tagLen) in attempts) {
-            try {
-                if (data.size < ivLen + tagLen) continue
-                val iv = data.copyOfRange(0, ivLen)
-                val tag = if (tagLen > 0) data.copyOfRange(data.size - tagLen, data.size) else ByteArray(0)
-                val ciphertext = data.copyOfRange(ivLen, data.size - tagLen)
+    private fun tryDecrypt(encryptedBase64: String, keyBytes: ByteArray, ivLen: Int, tagLen: Int): String? {
+        return try {
+            val normalized = encryptedBase64
+                .replace('-', '+')
+                .replace('_', '/')
+                .let { if (it.length % 4 != 0) it + "=".repeat(4 - it.length % 4) else it }
+            val data = Base64.decode(normalized, Base64.DEFAULT)
+            if (data.size < ivLen + tagLen) return null
 
-                val keyBytes = PASS_PHRASE.toByteArray(Charsets.UTF_8)
-                val cipher = if (tagLen > 0) Cipher.getInstance("AES/GCM/NoPadding")
-                             else Cipher.getInstance("AES/CBC/PKCS5Padding")
+            val iv = data.copyOfRange(0, ivLen)
+            val tag = if (tagLen > 0) data.copyOfRange(data.size - tagLen, data.size) else ByteArray(0)
+            val ciphertext = data.copyOfRange(ivLen, data.size - tagLen)
+            if (tagLen > 0 && ciphertext.isEmpty()) return null
 
-                if (tagLen > 0) {
-                    val spec = GCMParameterSpec(128, iv)
-                    cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), spec)
-                } else {
-                    cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), javax.crypto.spec.IvParameterSpec(iv))
-                }
+            val cipher = if (tagLen > 0) Cipher.getInstance("AES/GCM/NoPadding") else Cipher.getInstance("AES/CBC/PKCS5Padding")
+            val spec = if (tagLen > 0) GCMParameterSpec(128, iv) else IvParameterSpec(iv)
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), spec)
 
-                val combined = if (tagLen > 0) ciphertext + tag else ciphertext
-                val decrypted = cipher.doFinal(combined)
-                val result = String(decrypted, Charsets.UTF_8)
-                if (result.startsWith("http")) {
-                    ClipboardLogger.logAndCopy("DECRYPT", "✓ Thành công với IV=$ivLen, Tag=$tagLen")
-                    return result
-                }
-            } catch (_: Exception) {}
-        }
-        return null
+            val combined = if (tagLen > 0) ciphertext + tag else ciphertext
+            val decrypted = cipher.doFinal(combined)
+            val result = String(decrypted, Charsets.UTF_8)
+            if (result.startsWith("http")) result else null
+        } catch (_: Exception) { null }
     }
 
+    // ============================================================
+    // TRÍCH XUẤT TỪ IFRAME BẰNG WEBVIEW
+    // ============================================================
     @SuppressLint("SetJavaScriptEnabled")
     private suspend fun extractFromIframe(iframeUrl: String): String? {
         val activity: Activity = CommonActivity.activity ?: return null
-
         return suspendCoroutine { cont ->
             val main = Handler(Looper.getMainLooper())
             var foundUrl: String? = null
@@ -332,7 +381,6 @@ class VrockProvider : MainAPI() {
                         }
                         setBackgroundColor(0xFF000000.toInt())
                     }
-
                     val overlay = FrameLayout(activity).apply {
                         setBackgroundColor(0xE6000000.toInt())
                         addView(webView, FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
@@ -341,7 +389,6 @@ class VrockProvider : MainAPI() {
                             layoutParams = FrameLayout.LayoutParams(80, 80).apply { gravity = Gravity.CENTER }
                         })
                     }
-
                     (activity.window.decorView as? ViewGroup)?.addView(overlay)
 
                     fun closeAndResume(result: String?) {
@@ -349,16 +396,12 @@ class VrockProvider : MainAPI() {
                         main.post {
                             try { (overlay.parent as? ViewGroup)?.removeView(overlay) } catch (_: Throwable) {}
                             try { webView.stopLoading(); webView.destroy() } catch (_: Throwable) {}
-                            // SỬA LỖI: bọc try/catch thay vì dùng isActive
                             try { cont.resume(result) } catch (_: Throwable) {}
                         }
                     }
 
                     webView.webViewClient = object : WebViewClient() {
-                        override fun shouldInterceptRequest(
-                            view: WebView?,
-                            request: WebResourceRequest?
-                        ): WebResourceResponse? {
+                        override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                             val url = request?.url?.toString() ?: return null
                             if (url.contains(".m3u8", true) || url.contains(".mp4", true)) {
                                 foundUrl = url
@@ -367,7 +410,6 @@ class VrockProvider : MainAPI() {
                             }
                             return null
                         }
-
                         override fun onPageFinished(view: WebView?, url: String?) {
                             view?.evaluateJavascript("""
                                 (function(){
@@ -389,19 +431,17 @@ class VrockProvider : MainAPI() {
                     }
 
                     webView.loadUrl(iframeUrl)
-
-                    main.postDelayed({
-                        if (foundUrl == null) closeAndResume(null)
-                    }, 15_000L)
-
+                    main.postDelayed({ if (foundUrl == null) closeAndResume(null) }, 15_000L)
                 } catch (t: Throwable) {
-                    // SỬA LỖI: bọc try/catch thay vì dùng isActive
                     try { cont.resume(null) } catch (_: Throwable) {}
                 }
             }
         }
     }
 
+    // ============================================================
+    // TMDB Data Classes
+    // ============================================================
     data class TmdbResponse(
         val results: List<TmdbItem>?,
         @com.fasterxml.jackson.annotation.JsonProperty("total_pages") val totalPages: Int?
