@@ -178,7 +178,9 @@ private object WebViewStreamBridge {
                                         u.contains("hakunaymatata", true) ||
                                         u.contains("workers.dev", true) ||
                                         u.contains("playlist", true) ||
-                                        u.contains("manifest", true))
+                                        u.contains("manifest", true) ||
+                                        u.contains("/hls/", true) ||
+                                        u.contains("/m3u8", true))
                                 if (isMediaOrApi) {
                                     synchronized(capturedUrls) {
                                         if (!capturedUrls.contains(u)) capturedUrls.add(u)
@@ -1346,6 +1348,10 @@ class CodeSpectersProvider : MainAPI() {
                     linkedMapOf<String, String>().apply {
                         putAll(pageHeaders)
                         put("Accept", "application/json, text/plain, */*")
+                    },
+                    linkedMapOf<String, String>().apply {
+                        put("User-Agent", mediaUserAgent)
+                        put("Accept", "application/json, text/plain, */*")
                     }
                 ).distinctBy { it["Referer"].orEmpty() + "|" + it["Origin"].orEmpty() }
 
@@ -1366,7 +1372,7 @@ class CodeSpectersProvider : MainAPI() {
                             parseApiJsonBody(body, discoveredStreams)
                             if (discoveredStreams.isNotEmpty()) break
                         } else if ((apiRes.code == 401 || apiRes.code == 403) &&
-                            (body.contains("Demo key", true) || body.contains("expired", true) ||
+                            (body.contains("Demo key", true) ||
                                 getRawQueryParam(csApiUrl, "apikey").orEmpty().startsWith("DEMO_", true))
                         ) {
                             needDemoRefresh = true
@@ -2279,7 +2285,17 @@ class CodeSpectersProvider : MainAPI() {
             }
         }
 
-        // 3) Thử VidNext referer & tự refer CDN host & không Referer
+        // 3) Thử pageReferer (codespecters.com), mainUrl referer, CDN host & không Referer
+        val configuredRef = pageHeaders["Referer"].orEmpty().trim()
+        val configuredOrigin = Regex("https?://[^/]+").find(configuredRef)?.value.orEmpty()
+        if (configuredRef.isNotBlank() && configuredOrigin.isNotBlank() && configuredOrigin != mainUrl.trimEnd('/')) {
+            candidates += configuredRef to (mapOf(
+                "User-Agent" to interceptedUa,
+                "Accept" to "*/*",
+                "Referer" to configuredRef,
+                "Origin" to configuredOrigin
+            ) + extraStreamHeaders)
+        }
         candidates += "$mainUrl/" to (mapOf(
             "User-Agent" to interceptedUa,
             "Accept" to "*/*",
