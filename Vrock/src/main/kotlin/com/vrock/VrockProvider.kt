@@ -63,9 +63,6 @@ class VrockProvider : MainAPI() {
         "Origin" to mainUrl
     )
 
-    // ============================================================
-    // HOME PAGE
-    // ============================================================
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         ClipboardLogger.reset()
         val url = if (page > 1) "${request.data}&page=$page" else request.data
@@ -77,9 +74,6 @@ class VrockProvider : MainAPI() {
         return newHomePageResponse(request.name, items, hasNext = hasNext)
     }
 
-    // ============================================================
-    // SEARCH
-    // ============================================================
     override suspend fun search(query: String): List<SearchResponse> {
         ClipboardLogger.reset()
         val url = "$tmdbApi/search/multi?api_key=$tmdbKey&query=${URLEncoder.encode(query, "UTF-8")}"
@@ -110,9 +104,6 @@ class VrockProvider : MainAPI() {
         }
     }
 
-    // ============================================================
-    // LOAD METADATA
-    // ============================================================
     override suspend fun load(url: String): LoadResponse? {
         val isTv = url.contains("/tv/")
         val tmdbId = Regex("""/(movie|tv)/(\d+)""").find(url)?.groupValues?.get(2) ?: return null
@@ -151,9 +142,6 @@ class VrockProvider : MainAPI() {
         }
     }
 
-    // ============================================================
-    // LOAD LINKS
-    // ============================================================
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -168,7 +156,6 @@ class VrockProvider : MainAPI() {
         val season = if (isTv) Regex("""/tv/\d+/(\d+)/""").find(data)?.groupValues?.get(1)?.toIntOrNull() else null
         val episode = if (isTv) Regex("""/tv/\d+/\d+/(\d+)""").find(data)?.groupValues?.get(1)?.toIntOrNull() else null
 
-        // Tải phụ đề
         withTimeoutOrNull(8_000L) {
             val title = try {
                 val type = if (isTv) "tv" else "movie"
@@ -178,11 +165,9 @@ class VrockProvider : MainAPI() {
             VrockSubtitleFetcher.fetchSubtitles(title, null, subtitleCallback)
         }
 
-        // Xây dựng URL API
         val itemType = if (isTv) "tv" else "movie"
         val itemId = if (isTv && season != null && episode != null) "${tmdbId}_${season}_${episode}" else tmdbId
         val apiUrl = "$mainUrl/api/$itemType/$itemId"
-
         ClipboardLogger.logAndCopy("API", apiUrl)
 
         val json = try {
@@ -195,13 +180,11 @@ class VrockProvider : MainAPI() {
 
         var emitted = false
 
-        // Duyệt qua từng server lane
         for (key in json.keys()) {
             val serverData = json.optJSONObject(key) ?: continue
             val rawUrl = serverData.optString("url", "")
             if (rawUrl.isBlank()) continue
 
-            // Thử giải mã với nhiều tổ hợp IV/tag khác nhau
             val decryptedUrl = decryptFlexible(rawUrl)
             if (decryptedUrl == null) {
                 ClipboardLogger.logAndCopy("DECRYPT-FAIL", "Không giải mã được: ${rawUrl.take(30)}")
@@ -210,7 +193,6 @@ class VrockProvider : MainAPI() {
 
             ClipboardLogger.logAndCopy("URL", "$key -> ${decryptedUrl.take(100)}")
 
-            // Nếu URL giải mã được là một iframe hoặc trang web, dùng WebView để trích xuất
             if (decryptedUrl.startsWith("http") && !decryptedUrl.contains(".m3u8") && !decryptedUrl.contains(".mp4")) {
                 ClipboardLogger.logAndCopy("IFRAME", "Phát hiện iframe: ${decryptedUrl.take(80)}")
                 val streamUrl = extractFromIframe(decryptedUrl)
@@ -228,9 +210,7 @@ class VrockProvider : MainAPI() {
                     )
                     emitted = true
                 }
-            }
-            // Xử lý playlist JSON (nếu có)
-            else if (key == "Atlas" || decryptedUrl.contains("cdn.vidrock.store/playlist/", true)) {
+            } else if (key == "Atlas" || decryptedUrl.contains("cdn.vidrock.store/playlist/", true)) {
                 try {
                     val playlistResp = app.get(decryptedUrl, headers = vrockHeaders()).text
                     val playlistArray = JSONArray(playlistResp)
@@ -253,9 +233,7 @@ class VrockProvider : MainAPI() {
                         emitted = true
                     }
                 } catch (_: Throwable) {}
-            }
-            // HLS trực tiếp
-            else if (decryptedUrl.contains(".m3u8", true)) {
+            } else if (decryptedUrl.contains(".m3u8", true)) {
                 try {
                     val links = M3u8Helper.generateM3u8(
                         source = name,
@@ -266,9 +244,7 @@ class VrockProvider : MainAPI() {
                     links.forEach { callback(it); emitted = true }
                     ClipboardLogger.logAndCopy("HLS", "✓ $key: ${links.size} qualities")
                 } catch (_: Throwable) {}
-            }
-            // MP4 trực tiếp
-            else if (decryptedUrl.contains(".mp4", true)) {
+            } else if (decryptedUrl.contains(".mp4", true)) {
                 callback(
                     newExtractorLink(
                         source = name,
@@ -288,9 +264,6 @@ class VrockProvider : MainAPI() {
         return emitted
     }
 
-    // ============================================================
-    // HÀM GIẢI MÃ LINH HOẠT
-    // ============================================================
     private fun decryptFlexible(encryptedBase64: String): String? {
         val normalized = encryptedBase64
             .replace('-', '+')
@@ -301,12 +274,11 @@ class VrockProvider : MainAPI() {
             Base64.decode(normalized, Base64.DEFAULT)
         } catch (_: Exception) { return null }
 
-        // Thử các tổ hợp IV/tag phổ biến
         val attempts = listOf(
-            Pair(16, 16), // IV=16, Tag=16
-            Pair(12, 16), // IV=12, Tag=16
-            Pair(12, 12), // IV=12, Tag=12
-            Pair(16, 0)   // IV=16, không tag (AES-CBC)
+            Pair(16, 16),
+            Pair(12, 16),
+            Pair(12, 12),
+            Pair(16, 0)
         )
 
         for ((ivLen, tagLen) in attempts) {
@@ -317,11 +289,8 @@ class VrockProvider : MainAPI() {
                 val ciphertext = data.copyOfRange(ivLen, data.size - tagLen)
 
                 val keyBytes = PASS_PHRASE.toByteArray(Charsets.UTF_8)
-                val cipher = if (tagLen > 0) {
-                    Cipher.getInstance("AES/GCM/NoPadding")
-                } else {
-                    Cipher.getInstance("AES/CBC/PKCS5Padding")
-                }
+                val cipher = if (tagLen > 0) Cipher.getInstance("AES/GCM/NoPadding")
+                             else Cipher.getInstance("AES/CBC/PKCS5Padding")
 
                 if (tagLen > 0) {
                     val spec = GCMParameterSpec(128, iv)
@@ -337,16 +306,11 @@ class VrockProvider : MainAPI() {
                     ClipboardLogger.logAndCopy("DECRYPT", "✓ Thành công với IV=$ivLen, Tag=$tagLen")
                     return result
                 }
-            } catch (_: Exception) {
-                // Thử tiếp
-            }
+            } catch (_: Exception) {}
         }
         return null
     }
 
-    // ============================================================
-    // HÀM TRÍCH XUẤT TỪ IFRAME BẰNG WEBVIEW
-    // ============================================================
     @SuppressLint("SetJavaScriptEnabled")
     private suspend fun extractFromIframe(iframeUrl: String): String? {
         val activity: Activity = CommonActivity.activity ?: return null
@@ -385,7 +349,8 @@ class VrockProvider : MainAPI() {
                         main.post {
                             try { (overlay.parent as? ViewGroup)?.removeView(overlay) } catch (_: Throwable) {}
                             try { webView.stopLoading(); webView.destroy() } catch (_: Throwable) {}
-                            if (cont.context.isActive) cont.resume(result)
+                            // SỬA LỖI: bọc try/catch thay vì dùng isActive
+                            try { cont.resume(result) } catch (_: Throwable) {}
                         }
                     }
 
@@ -404,7 +369,6 @@ class VrockProvider : MainAPI() {
                         }
 
                         override fun onPageFinished(view: WebView?, url: String?) {
-                            // Tự động click play sau khi trang tải xong
                             view?.evaluateJavascript("""
                                 (function(){
                                     var sels=['button[aria-label*="lay" i]','.jw-bigplay','.vjs-big-play-button','#play','video'];
@@ -426,21 +390,18 @@ class VrockProvider : MainAPI() {
 
                     webView.loadUrl(iframeUrl)
 
-                    // Timeout sau 15 giây
                     main.postDelayed({
                         if (foundUrl == null) closeAndResume(null)
                     }, 15_000L)
 
                 } catch (t: Throwable) {
-                    if (cont.context.isActive) cont.resume(null)
+                    // SỬA LỖI: bọc try/catch thay vì dùng isActive
+                    try { cont.resume(null) } catch (_: Throwable) {}
                 }
             }
         }
     }
 
-    // ============================================================
-    // TMDB Data Classes
-    // ============================================================
     data class TmdbResponse(
         val results: List<TmdbItem>?,
         @com.fasterxml.jackson.annotation.JsonProperty("total_pages") val totalPages: Int?
