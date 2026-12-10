@@ -58,6 +58,7 @@ private object WebViewStreamBridge {
     private val reqCounter = AtomicLong(1L)
     private val pending = ConcurrentHashMap<Long, PendingFetch>()
     private val capturedUrls = Collections.synchronizedList(mutableListOf<String>())
+    private val capturedDomIframes = Collections.synchronizedList(mutableListOf<String>())
     private val capturedSubtitles = Collections.synchronizedList(mutableListOf<String>())
     private val capturedApiHeaders = ConcurrentHashMap<String, String>()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -69,6 +70,7 @@ private object WebViewStreamBridge {
     val lastButtons = mutableListOf<String>()
 
     fun getCapturedApiHeaders(): Map<String, String> = HashMap(capturedApiHeaders)
+    fun getCapturedDomIframes(): List<String> = synchronized(capturedDomIframes) { capturedDomIframes.toList() }
     fun getCapturedSubtitles(): List<String> = synchronized(capturedSubtitles) { capturedSubtitles.toList() }
 
     private class JsBridge {
@@ -121,6 +123,7 @@ private object WebViewStreamBridge {
             workerPool.execute {
                 runCatching {
                     capturedUrls.clear()
+                    capturedDomIframes.clear()
                     capturedSubtitles.clear()
                     capturedApiHeaders.clear()
                     lastButtons.clear()
@@ -149,13 +152,19 @@ private object WebViewStreamBridge {
                                 val u = request?.url?.toString().orEmpty()
                                 val reqHost = request?.url?.host?.lowercase().orEmpty()
                                 val cleanU = u.substringBefore('?').substringBefore('#').lowercase()
-                                if (u.contains("palledanswer", true) ||
+                                val isNoisyAd = u.contains("palledanswer", true) ||
+                                    u.contains("profitablecpmratenetwork", true) ||
+                                    u.contains("flushpersist", true) ||
+                                    u.contains("realizationnewestfangs", true) ||
+                                    u.contains("workdeadlinededicate", true) ||
+                                    u.contains("protrafficinspector", true) ||
+                                    u.contains("portalfluently", true) ||
                                     (!embedUrl.contains("codespecters", true) && (
                                         u.contains("doubleclick", true) ||
                                         u.contains("googlesyndication", true) ||
                                         u.contains("cloudflareinsights", true)
                                     ))
-                                ) {
+                                if (isNoisyAd) {
                                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                                 }
                                 val isBlockedHost = blockedHosts.any { bh ->
@@ -180,20 +189,21 @@ private object WebViewStreamBridge {
                                         u.contains("playlist", true) ||
                                         u.contains("manifest", true) ||
                                         u.contains("/hls/", true) ||
-                                        u.contains("/m3u8", true))
+                                        u.contains("/m3u8", true) ||
+                                        u.contains("/sources", true) ||
+                                        u.contains("/source/", true))
                                 if (isMediaOrApi) {
                                     synchronized(capturedUrls) {
                                         if (!capturedUrls.contains(u)) capturedUrls.add(u)
                                     }
-                                    if (u.contains("/api/", true)) {
-                                        request?.requestHeaders?.forEach { (k, v) ->
-                                            if (v.isNotBlank() &&
-                                                (k.equals("x-player-key", true) ||
-                                                    k.startsWith("x-", true) ||
-                                                    k.equals("authorization", true))
-                                            ) {
-                                                capturedApiHeaders[k] = v
-                                            }
+                                    request?.requestHeaders?.forEach { (k, v) ->
+                                        if (v.isNotBlank() &&
+                                            (k.equals("x-player-key", true) ||
+                                                k.startsWith("x-", true) ||
+                                                k.equals("authorization", true) ||
+                                                (u.contains("/api/", true) && (k.equals("referer", true) || k.equals("origin", true))))
+                                        ) {
+                                            capturedApiHeaders[k] = v
                                         }
                                     }
                                 }
@@ -227,9 +237,12 @@ private object WebViewStreamBridge {
 
                     pageLatch.await(6_500L, TimeUnit.MILLISECONDS)
 
-                    // Chờ tối đa ~10.8s (thoát sớm ngay khi bắt được stream không nằm trong danh sách 403)
+                    // Chờ tối đa ~15.6s nếu gặp Cloudflare challenge, bình thường ~10.8s
                     var infoObj: JSONObject? = null
-                    for (attempt in 0 until 18) {
+                    var lastTitle = ""
+                    var maxAttempts = 18
+                    var attempt = 0
+                    while (attempt < maxAttempts) {
                         Thread.sleep(600L)
                         val infoLatch = CountDownLatch(1)
                         val infoRef = AtomicReference("")
@@ -240,17 +253,21 @@ private object WebViewStreamBridge {
                                 infoLatch.countDown()
                             } else {
                                 val clickPart = if (shouldClickPlay) {
-                                    "var allB=Array.from(document.querySelectorAll('button,[role=button],a.btn,a[class*=btn]'));" +
+                                    "var ttl=(document.title||'').toLowerCase();" +
+                                        "if(ttl.indexOf('just a moment')===-1&&ttl.indexOf('attention required')===-1){" +
+                                        "var allB=Array.from(document.querySelectorAll('button,[role=button],a.btn,a[class*=btn]'));" +
                                         "var disB=allB.find(function(x){var t=(x.innerText||x.textContent||'').toLowerCase();return (t.indexOf('disabled')!==-1||t.indexOf('continue')!==-1||t.indexOf('proceed')!==-1||t.indexOf('i have')!==-1)&&t.indexOf('reload')===-1;});" +
                                         "if(disB){disB.click();}" +
                                         "var pb=document.querySelector('video,.play,[class*=play-btn],[class*=playBtn],button[aria-label*=play i],.vjs-big-play-button,.plyr__control--overlaid');" +
-                                        "if(pb){pb.click();}"
+                                        "if(pb){pb.click();}" +
+                                        "}"
                                 } else ""
                                 val js = "(function(){try{$clickPart" +
                                     "var vids=Array.from(document.querySelectorAll('video,source')).map(function(v){return v.currentSrc||v.src||'';}).filter(Boolean);" +
+                                    "var ifrs=Array.from(document.querySelectorAll('iframe')).map(function(f){return f.src||f.getAttribute('data-src')||'';}).filter(Boolean);" +
                                     "var btns=Array.from(document.querySelectorAll('button,[role=button],select option')).map(function(b){return (b.innerText||b.textContent||'').trim();}).filter(function(s){return s.length>0&&s.length<40;});" +
                                     "var res=(window.performance&&performance.getEntriesByType)?performance.getEntriesByType('resource').map(function(e){return e.name;}):[];" +
-                                    "return JSON.stringify({vids:vids,btns:btns.slice(0,12),res:res.slice(0,30)});}catch(e){return '';}})();"
+                                    "return JSON.stringify({title:document.title||'',vids:vids,ifrs:ifrs.slice(0,10),btns:btns.slice(0,12),res:res.slice(0,30)});}catch(e){return '';}})();"
                                 wv.evaluateJavascript(js) { raw ->
                                     infoRef.set(raw.orEmpty())
                                     infoLatch.countDown()
@@ -264,6 +281,22 @@ private object WebViewStreamBridge {
                                 val unquoted = if (rawInfo.startsWith("\"")) JSONObject("{\"v\":$rawInfo}").getString("v") else rawInfo
                                 val parsed = JSONObject(unquoted)
                                 infoObj = parsed
+                                val t = parsed.optString("title")
+                                if (t.isNotBlank()) {
+                                    lastTitle = t
+                                    if (t.contains("Just a moment", true) || t.contains("Attention Required", true)) {
+                                        maxAttempts = 26
+                                    }
+                                }
+                                val ifrsArr = parsed.optJSONArray("ifrs")
+                                if (ifrsArr != null) {
+                                    synchronized(capturedDomIframes) {
+                                        for (i in 0 until ifrsArr.length()) {
+                                            val f = ifrsArr.optString(i)
+                                            if (f.startsWith("http") && !capturedDomIframes.contains(f)) capturedDomIframes.add(f)
+                                        }
+                                    }
+                                }
                                 val vidsArr = parsed.optJSONArray("vids")
                                 if (vidsArr != null) {
                                     synchronized(capturedUrls) {
@@ -278,7 +311,10 @@ private object WebViewStreamBridge {
                                     synchronized(capturedUrls) {
                                         for (i in 0 until resArr.length()) {
                                             val r = resArr.optString(i)
-                                            if (r.startsWith("http") && !r.contains("palledanswer") && !r.contains("cloudflareinsights")) {
+                                            if (r.startsWith("http") && !r.contains("palledanswer") &&
+                                                !r.contains("cloudflareinsights") && !r.contains("profitablecpmratenetwork") &&
+                                                !r.contains("flushpersist") && !r.contains("realizationnewestfangs")
+                                            ) {
                                                 if (!capturedUrls.contains(r)) capturedUrls.add(r)
                                             }
                                         }
@@ -298,6 +334,7 @@ private object WebViewStreamBridge {
                             }
                         }
                         if (hasNonBlockedVideo) break
+                        attempt++
                     }
 
                     mainHandler.post {
@@ -306,6 +343,13 @@ private object WebViewStreamBridge {
                         }
                     }
 
+                    if (lastTitle.isNotBlank()) {
+                        trace.appendLine("WebView title: $lastTitle")
+                    }
+                    val domIframes = synchronized(capturedDomIframes) { capturedDomIframes.toList() }
+                    if (domIframes.isNotEmpty()) {
+                        trace.appendLine("WebView DOM iframes: ${domIframes.joinToString()}")
+                    }
                     infoObj?.optJSONArray("btns")?.let { btns ->
                         for (i in 0 until btns.length()) {
                             val b = btns.optString(i)
@@ -1048,7 +1092,7 @@ class CodeSpectersProvider : MainAPI() {
         "User-Agent" to "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
         "Origin" to "https://codespecters.com",
         "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language" to "en-US,en;q=0.9,vi-VN;q=0.8"
+        "Accept-Language" to "en-US,en;q=0.9,vi-VN;q=0.8",
     )
 
     private val mediaUserAgent = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
@@ -1122,7 +1166,8 @@ class CodeSpectersProvider : MainAPI() {
             var response = app.get(
                 url = effectiveEmbedUrl,
                 headers = pageHeaders,
-                cookies = activeCookies, interceptor = cfKiller
+                cookies = activeCookies,
+                interceptor = cfKiller
             )
             trace.appendLine("GET embed -> HTTP ${response.code}, finalUrl=${response.url}, len=${response.text.length}")
             var normalizedHtml = response.text.replace("\\/", "/")
@@ -1410,7 +1455,8 @@ class CodeSpectersProvider : MainAPI() {
                                 response = app.get(
                                     url = effectiveEmbedUrl,
                                     headers = pageHeaders,
-                                    cookies = activeCookies, interceptor = cfKiller
+                                    cookies = activeCookies,
+                                    interceptor = cfKiller
                                 )
                                 normalizedHtml = response.text.replace("\\/", "/")
                                 doc = response.document
@@ -1472,55 +1518,88 @@ class CodeSpectersProvider : MainAPI() {
                 }
             }
 
+            // Tách các URL là trang embed/iframe (vd: embedmaster.link/movie/...) ra khỏi link stream trực tiếp
+            val embedPageQueue = mutableListOf<String>()
+            val visitedEmbedPages = linkedSetOf<String>()
+            val initialStreamIter = discoveredStreams.iterator()
+            while (initialStreamIter.hasNext()) {
+                val cand = initialStreamIter.next()
+                if (isLikelyEmbedPageUrl(cand)) {
+                    initialStreamIter.remove()
+                    if (!embedPageQueue.contains(cand)) embedPageQueue.add(cand)
+                }
+            }
+
             if (discoveredStreams.isEmpty() && true) {
-                val iframes = doc.select("iframe[src], iframe[data-src]")
-                trace.appendLine("Nested iframes found: ${iframes.size}")
-                iframes.forEach { iframe ->
+                doc.select("iframe[src], iframe[data-src]").forEach { iframe ->
                     val frameSrc = iframe.attr("src").ifBlank { iframe.attr("data-src") }
                     if (frameSrc.isNotBlank() && !frameSrc.startsWith("about:")) {
                         val absFrame = fixUrl(frameSrc)
-                        if (!capturedIframes.contains(absFrame)) capturedIframes.add(absFrame)
-                        trace.appendLine("Probing iframe: $absFrame")
-                        runCatching {
-                            val subRes = app.get(
-                                url = absFrame,
-                                headers = pageHeaders + ("Referer" to effectiveEmbedUrl),
-                                cookies = activeCookies, interceptor = cfKiller
-                            )
-                            trace.appendLine("Iframe HTTP ${subRes.code}, len=${subRes.text.length}")
-                            val subHtml = subRes.text.replace("\\/", "/")
-                            streamRegex.findAll(subHtml).forEach { m ->
-                                if (!isSubtitleUrl(m.value) && !discoveredStreams.contains(m.value)) discoveredStreams += m.value
-                            }
-                            scanInlineMediaHints(subHtml, absFrame)
-                            subRes.document.select("iframe[src], iframe[data-src]").forEach { innerFrame ->
-                                val innerSrc = innerFrame.attr("src").ifBlank { innerFrame.attr("data-src") }
-                                if (innerSrc.isNotBlank() && !innerSrc.startsWith("about:")) {
-                                    val absInner = fixUrl(innerSrc)
-                                    if (!capturedIframes.contains(absInner)) capturedIframes.add(absInner)
-                                    runCatching {
-                                        val innerRes = app.get(
-                                            url = absInner,
-                                            headers = pageHeaders + ("Referer" to absFrame),
-                                            cookies = activeCookies, interceptor = cfKiller
-                                        )
-                                        val innerHtml = innerRes.text.replace("\\/", "/")
-                                        streamRegex.findAll(innerHtml).forEach { m ->
-                                            if (!isSubtitleUrl(m.value) && !discoveredStreams.contains(m.value)) discoveredStreams += m.value
-                                        }
-                                        scanInlineMediaHints(innerHtml, absInner)
-                                    }
-                                }
-                            }
-                        }.onFailure { err ->
-                            trace.appendLine("Iframe error: ${err.message}")
+                        if (!embedPageQueue.contains(absFrame)) embedPageQueue.add(absFrame)
+                    }
+                }
+                trace.appendLine("Embed/iframe targets queued: ${embedPageQueue.size}")
+            }
+
+            var webViewTargetUrl = effectiveEmbedUrl
+            var webViewPageReferer = pageHeaders["Referer"].orEmpty()
+            var embedIdx = 0
+            while (embedIdx < embedPageQueue.size && visitedEmbedPages.size < 6 && discoveredStreams.isEmpty()) {
+                val targetEmbed = embedPageQueue[embedIdx++]
+                if (!visitedEmbedPages.add(targetEmbed)) continue
+                if (!capturedIframes.contains(targetEmbed)) capturedIframes.add(targetEmbed)
+                if (webViewTargetUrl == effectiveEmbedUrl) {
+                    webViewTargetUrl = targetEmbed
+                    webViewPageReferer = effectiveEmbedUrl
+                }
+                trace.appendLine("Probing embed target: $targetEmbed")
+                runCatching {
+                    val subRes = app.get(
+                        url = targetEmbed,
+                        headers = pageHeaders + ("Referer" to effectiveEmbedUrl),
+                        cookies = activeCookies,
+                        interceptor = cfKiller
+                    )
+                    val subHtml = subRes.text.replace("\\/", "/")
+                    trace.appendLine("Embed target HTTP ${subRes.code}, finalUrl=${subRes.url}, len=${subHtml.length}")
+                    val subScripts = Regex("<script[^>]+src=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+                        .findAll(subHtml).map { it.groupValues[1] }.distinct().take(6).toList()
+                    if (subScripts.isNotEmpty()) {
+                        trace.appendLine("Embed target scripts: ${subScripts.joinToString()}")
+                    }
+                    streamRegex.findAll(subHtml).forEach { m ->
+                        if (!isSubtitleUrl(m.value) && !isLikelyEmbedPageUrl(m.value) && !discoveredStreams.contains(m.value)) {
+                            discoveredStreams += m.value
                         }
                     }
+                    scanInlineMediaHints(subHtml, subRes.url.ifBlank { targetEmbed })
+                    // Lọc lại nếu scanInlineMediaHints nhặt được thêm link embed
+                    val postIter = discoveredStreams.iterator()
+                    while (postIter.hasNext()) {
+                        val c = postIter.next()
+                        if (isLikelyEmbedPageUrl(c)) {
+                            postIter.remove()
+                            if (!visitedEmbedPages.contains(c) && !embedPageQueue.contains(c)) embedPageQueue.add(c)
+                        }
+                    }
+                    subRes.document.select("iframe[src], iframe[data-src]").forEach { innerFrame ->
+                        val innerSrc = innerFrame.attr("src").ifBlank { innerFrame.attr("data-src") }
+                        if (innerSrc.isNotBlank() && !innerSrc.startsWith("about:")) {
+                            val absInner = fixUrl(innerSrc)
+                            if (!capturedIframes.contains(absInner)) capturedIframes.add(absInner)
+                            if (!visitedEmbedPages.contains(absInner) && !embedPageQueue.contains(absInner)) {
+                                embedPageQueue.add(absInner)
+                            }
+                        }
+                    }
+                }.onFailure { err ->
+                    trace.appendLine("Embed target error: ${err.message}")
                 }
             }
 
             if (discoveredStreams.isEmpty()) {
-                trace.appendLine("Running WebViewResolver on: $effectiveEmbedUrl")
+                val resolverTarget = webViewTargetUrl
+                trace.appendLine("Running WebViewResolver on: $resolverTarget")
                 val resolver = WebViewResolver(
                     interceptUrl = Regex("(?:\\.(m3u8|mp4|mpd)(\\?.*)?$|dash-mpd)", RegexOption.IGNORE_CASE),
                     additionalUrls = listOf(Regex("codespecters|nexstream|vidnext|stream|cdn|hls|manifest|playlist|master|api|dash-mpd|nextclickcdn|hakunaymatata|workers\\.dev", RegexOption.IGNORE_CASE)),
@@ -1544,7 +1623,7 @@ class CodeSpectersProvider : MainAPI() {
                     timeout = 20_000L
                 )
                 val resolvedDoc = app.get(
-                    url = effectiveEmbedUrl,
+                    url = resolverTarget,
                     headers = pageHeaders,
                     cookies = activeCookies,
                     interceptor = resolver
@@ -1559,7 +1638,7 @@ class CodeSpectersProvider : MainAPI() {
                 trace.appendLine("WebView resources (${capturedResources.size}): ${capturedResources.filter { !it.contains("palledanswer") && !it.contains("cloudflareinsights") }.take(10).joinToString()}")
                 trace.appendLine("WebView intercepted req headers: $interceptedHeaders")
                 if (sniffedUrl.isNotBlank() &&
-                    sniffedUrl != effectiveEmbedUrl &&
+                    sniffedUrl != resolverTarget &&
                     !sniffedUrl.contains(".vtt", ignoreCase = true) &&
                     !sniffedUrl.contains(".srt", ignoreCase = true)
                 ) {
@@ -1575,13 +1654,13 @@ class CodeSpectersProvider : MainAPI() {
             val detectedHlsUrls = linkedSetOf<String>()
             val capturedMpdBodies = linkedMapOf<String, String>()
 
-            val limit = if (true) discoveredStreams.size else 1
+            val limit = discoveredStreams.size
             discoveredStreams.distinct().take(limit).forEachIndexed { idx, streamUrl ->
                 val label = serverHints.getOrElse(idx) { "$name Server #${idx + 1}" }
                 probeAndClassifyStream(
                     rawUrl = streamUrl,
                     baseLabel = label,
-                    embedUrl = effectiveEmbedUrl,
+                    embedUrl = webViewTargetUrl,
                     capturedIframes = capturedIframes,
                     interceptedHeaders = interceptedHeaders,
                     effectiveKey = playerKey,
@@ -1597,7 +1676,9 @@ class CodeSpectersProvider : MainAPI() {
             if (workingDirectCandidates.isEmpty()) {
                 val ctx = appContext
                 if (ctx != null) {
-                    val blockedHosts = failedCandidates.mapNotNull { (failedUrl, _, _) ->
+                    val blockedHosts = failedCandidates.filter { (failedUrl, _, _) ->
+                        !isLikelyEmbedPageUrl(failedUrl) && !visitedEmbedPages.contains(failedUrl)
+                    }.mapNotNull { (failedUrl, _, _) ->
                         Regex("https?://([^/:?#]+)", RegexOption.IGNORE_CASE)
                             .find(failedUrl)?.groupValues?.getOrNull(1)?.lowercase()
                     }.toSet()
@@ -1607,12 +1688,15 @@ class CodeSpectersProvider : MainAPI() {
                     val bridgeUrls = runCatching {
                         WebViewStreamBridge.prepare(
                             context = ctx,
-                            embedUrl = effectiveEmbedUrl,
+                            embedUrl = webViewTargetUrl,
                             trace = trace,
                             blockedHosts = blockedHosts,
-                            pageReferer = pageHeaders["Referer"].orEmpty()
+                            pageReferer = webViewPageReferer
                         )
                     }.getOrDefault(emptyList())
+                    WebViewStreamBridge.getCapturedDomIframes().forEach { domIframe ->
+                        if (!capturedIframes.contains(domIframe)) capturedIframes.add(domIframe)
+                    }
                     WebViewStreamBridge.getCapturedSubtitles().forEach { subUrl ->
                         discoveredSubtitles.putIfAbsent(subUrl, "")
                     }
@@ -1622,12 +1706,15 @@ class CodeSpectersProvider : MainAPI() {
                         putAll(WebViewStreamBridge.getCapturedApiHeaders())
                     }
 
-                    // Đọc JSON của các endpoint /api/ qua same-origin fetch
+                    // Đọc JSON của các endpoint /api/ hoặc /sources qua same-origin fetch
                     val extraStreamsFromBridge = mutableListOf<String>()
+                    val wvOrigin = Regex("https?://[^/]+").find(webViewTargetUrl)?.value.orEmpty()
                     val allBridgeApiTargets = (bridgeUrls.filter {
                         it.startsWith("$mainUrl/api/", ignoreCase = true) ||
+                            (wvOrigin.isNotBlank() && it.startsWith("$wvOrigin/api/", ignoreCase = true)) ||
                             it.contains("/api/movie/", ignoreCase = true) ||
-                            it.contains("/api/tv/", ignoreCase = true)
+                            it.contains("/api/tv/", ignoreCase = true) ||
+                            it.contains("/sources", ignoreCase = true)
                     } + apiQueue.filter { !visitedApi.contains(it) && bridgeApiHeaders.isNotEmpty() }).distinct().take(6)
                     allBridgeApiTargets.forEach { apiUrl ->
                         var targetApiUrl = apiUrl
@@ -1795,9 +1882,12 @@ class CodeSpectersProvider : MainAPI() {
                 }
             }
 
-            if (emittedCount == 0 && failedCandidates.isNotEmpty()) {
+            val fallbackPlayableCandidates = failedCandidates.filter { (candUrl, _, _) ->
+                !isLikelyEmbedPageUrl(candUrl)
+            }
+            if (emittedCount == 0 && fallbackPlayableCandidates.isNotEmpty()) {
                 hasHttpFailure = true
-                val (streamUrl, label, refAndHdrs) = failedCandidates[0]
+                val (streamUrl, label, refAndHdrs) = fallbackPlayableCandidates[0]
                 val (workingReferer, workingHeaders) = refAndHdrs
                 val cleanExtraHeaders = workingHeaders.filterKeys { !it.equals("Referer", ignoreCase = true) }
                 if (streamUrl.contains(".m3u8", ignoreCase = true)) {
@@ -1966,6 +2056,26 @@ class CodeSpectersProvider : MainAPI() {
             clean.endsWith(".ass") || clean.endsWith(".ssa") ||
             clean.endsWith(".sub") || clean.endsWith(".ttml") ||
             clean.contains("/vtt/") || clean.contains("/subtitle/") || clean.contains("/msubt/")
+    }
+
+    private fun isLikelyEmbedPageUrl(url: String): Boolean {
+        val clean = url.substringBefore('?').substringBefore('#').lowercase()
+        if (clean.endsWith(".m3u8") || clean.endsWith(".mp4") || clean.endsWith(".mpd") ||
+            clean.endsWith(".mkv") || clean.endsWith(".webm") ||
+            url.contains("dash-mpd", true) || url.contains(".m3u8", true) ||
+            url.contains("/hls/", true) || url.contains("/m3u8", true) ||
+            url.contains("playlist", true) || url.contains("manifest", true)
+        ) {
+            return false
+        }
+        return url.contains("embedmaster", true) ||
+            clean.contains("/embed/") ||
+            clean.contains("/movie/") ||
+            clean.contains("/tv/") ||
+            clean.contains("/e/") ||
+            clean.contains("/v/") ||
+            clean.contains("/watch/") ||
+            clean.contains("/player")
     }
 
     private fun parseApiJsonNode(
@@ -2272,7 +2382,7 @@ class CodeSpectersProvider : MainAPI() {
             candidates += interceptedRef to map
         }
 
-        // 2) Thử từng iframe con mà VidNext đã nhúng
+        // 2) Thử từng iframe con mà trang đã nhúng
         capturedIframes.forEach { iframeUrl ->
             val iframeOrigin = Regex("https?://[^/]+").find(iframeUrl)?.value
             if (!iframeOrigin.isNullOrBlank()) {
@@ -2413,8 +2523,6 @@ class CodeSpectersProvider : MainAPI() {
         )
         count++
 
-        if (!true) return count
-
         var pendingResHeight: Int? = null
         val baseDir = masterUrl.substringBeforeLast('/')
         val hostRoot = Regex("https?://[^/]+").find(masterUrl)?.value ?: ""
@@ -2479,8 +2587,6 @@ class CodeSpectersProvider : MainAPI() {
             }
         )
         count++
-
-        if (!true) return count
 
         runCatching {
             val playlist = app.get(masterUrl, headers = playbackHeaders, cookies = activeCookies).text
