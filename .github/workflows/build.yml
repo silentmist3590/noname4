@@ -67,7 +67,7 @@ jobs:
                                   if not valid_tv_types:
                                       valid_tv_types = ["Movie", "TvSeries"]
 
-                                  url = f"https://raw.githubusercontent.com/silentmist3590/noname3/builds/{file}"
+                                  url = f"https://raw.githubusercontent.com/silentmist3590/noname4/builds/{file}"
                                   
                                   # internalName chuẩn của CloudStream = tên module (tên file .cs3), không phải tên class
                                   internal_name = file.replace('.cs3', '')
@@ -82,7 +82,7 @@ jobs:
                                       "fileSize": os.path.getsize(file_path),
                                       "description": manifest.get('description', f"Plugin {plugin_name}"),
                                       "authors": manifest.get('authors', ["Silentmist3590"]),
-                                      "repositoryUrl": "https://github.com/silentmist3590/noname3",
+                                      "repositoryUrl": "https://github.com/silentmist3590/noname4",
                                       "url": url,
                                       "iconUrl": "",
                                       "tvTypes": valid_tv_types,
@@ -99,7 +99,7 @@ jobs:
               "description": "Kho plugin phim tiếng Việt",
               "manifestVersion": 1,
               "pluginLists": [
-                  "https://raw.githubusercontent.com/silentmist3590/noname3/builds/plugins.json"
+                  "https://raw.githubusercontent.com/silentmist3590/noname4/builds/plugins.json"
               ]
           }
 
