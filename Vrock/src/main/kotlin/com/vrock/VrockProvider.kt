@@ -6,9 +6,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
-import javax.crypto.Cipher
-import javax.crypto.spec.GCMParameterSpec
-import javax.crypto.spec.SecretKeySpec
 
 class VrockProvider : MainAPI() {
     override var mainUrl = "https://vidrock.net"
@@ -23,7 +20,7 @@ class VrockProvider : MainAPI() {
     private val tmdbKey = "c3d997893bf55c01f39f821b53781547"
     private val UA = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36"
 
-    // Passphrase dùng để giải mã URL stream
+    // Passphrase dùng để mã hóa itemId khi tạo URL API (AES-CBC)
     private val PASS_PHRASE = "x7k9mPqT2rWvY8zA5bC3nF6hJ2lK4mN9"
 
     override val mainPage = mainPageOf(
@@ -40,20 +37,15 @@ class VrockProvider : MainAPI() {
     )
 
     // ============================================================
-    // SỬA LỖI 1: Hỗ trợ phân trang
+    // HOME PAGE (hỗ trợ phân trang)
     // ============================================================
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         ClipboardLogger.reset()
-        // Thêm tham số page vào URL TMDB
         val url = if (page > 1) "${request.data}&page=$page" else request.data
-
         val res = try {
             app.get(url, headers = tmdbHeaders()).parsedSafe<TmdbResponse>()
         } catch (_: Throwable) { null }
-
         val items = res?.results?.mapNotNull { it.toSearchResult() } ?: emptyList()
-
-        // hasNext = true nếu trang hiện tại nhỏ hơn tổng số trang (TMDB trả về)
         val hasNext = (res?.totalPages ?: 1) > page
         return newHomePageResponse(request.name, items, hasNext = hasNext)
     }
@@ -71,22 +63,18 @@ class VrockProvider : MainAPI() {
     }
 
     // ============================================================
-    // SỬA LỖI 3: Xác định loại phim chính xác
+    // XÁC ĐỊNH LOẠI PHIM CHÍNH XÁC
     // ============================================================
     private fun TmdbItem.toSearchResult(): SearchResponse? {
         val tmdbId = id ?: return null
         val title = title ?: name ?: return null
-
-        // Ưu tiên mediaType, nếu null thì dựa vào tên trường
         val isTv = when (mediaType) {
             "tv" -> true
             "movie" -> false
-            else -> name != null && title == null // Nếu có "name" (TV) và không có "title" (Movie)
+            else -> name != null && title == null
         }
-
         val poster = posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
         val year = (releaseDate ?: firstAirDate)?.take(4)?.toIntOrNull()
-
         return if (isTv) {
             newTvSeriesSearchResponse(title, "$mainUrl/tv/$tmdbId", TvType.TvSeries) {
                 this.posterUrl = poster; this.year = year
@@ -106,11 +94,9 @@ class VrockProvider : MainAPI() {
         val tmdbId = Regex("""/(movie|tv)/(\d+)""").find(url)?.groupValues?.get(2) ?: return null
         val type = if (isTv) "tv" else "movie"
         val metaUrl = "$tmdbApi/$type/$tmdbId?api_key=$tmdbKey"
-
         val meta = try {
             app.get(metaUrl, headers = tmdbHeaders()).parsedSafe<TmdbDetail>()
         } catch (_: Throwable) { null }
-
         val title = meta?.title ?: meta?.name ?: "Unknown"
         val poster = meta?.posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
         val plot = meta?.overview
@@ -124,9 +110,7 @@ class VrockProvider : MainAPI() {
                 season?.episodes?.forEach { ep ->
                     val epNum = ep.episodeNumber ?: return@forEach
                     episodes.add(newEpisode("$mainUrl/tv/$tmdbId/1/$epNum") {
-                        this.name = "Tập $epNum"
-                        this.season = 1
-                        this.episode = epNum
+                        this.name = "Tập $epNum"; this.season = 1; this.episode = epNum
                     })
                 }
             } catch (_: Throwable) {}
@@ -144,7 +128,7 @@ class VrockProvider : MainAPI() {
     }
 
     // ============================================================
-    // SỬA LỖI 2: Giải mã URL stream
+    // LOAD LINKS — XỬ LÝ TRỰC TIẾP URL TỪ API, KHÔNG GIẢI MÃ
     // ============================================================
     override suspend fun loadLinks(
         data: String,
@@ -193,24 +177,22 @@ class VrockProvider : MainAPI() {
             val rawUrl = serverData.optString("url", "")
             if (rawUrl.isBlank()) continue
 
-            // Giải mã URL (AES-256-GCM)
-            val decodedUrl = decryptUrl(rawUrl) ?: rawUrl // Nếu giải mã thất bại, thử dùng raw
-
-            // Xử lý các loại URL
+            // === XỬ LÝ TRỰC TIẾP, KHÔNG GIẢI MÃ ===
             when {
                 // Playlist JSON (Atlas hoặc cdn.vidrock.store/playlist/)
-                decodedUrl.contains("cdn.vidrock.store/playlist/", true) -> {
+                rawUrl.contains("cdn.vidrock.store/playlist/", true) -> {
                     try {
-                        val playlistResp = app.get(decodedUrl, headers = vrockHeaders()).text
+                        val playlistResp = app.get(rawUrl, headers = vrockHeaders()).text
                         val playlistArray = JSONArray(playlistResp)
                         for (i in 0 until playlistArray.length()) {
                             val stream = playlistArray.optJSONObject(i) ?: continue
                             val streamUrl = stream.optString("url", "")
                             if (streamUrl.isBlank()) continue
+                            val quality = stream.optString("resolution", "?")
                             callback(
                                 newExtractorLink(
                                     source = name,
-                                    name = "$name • $key (${stream.optString("resolution", "?")}p)",
+                                    name = "$name • $key (${quality}p)",
                                     url = streamUrl,
                                     type = ExtractorLinkType.VIDEO
                                 ) {
@@ -223,11 +205,11 @@ class VrockProvider : MainAPI() {
                     } catch (_: Throwable) {}
                 }
                 // HLS trực tiếp
-                decodedUrl.contains(".m3u8", true) -> {
+                rawUrl.contains(".m3u8", true) -> {
                     try {
                         val links = M3u8Helper.generateM3u8(
                             source = name,
-                            streamUrl = decodedUrl,
+                            streamUrl = rawUrl,
                             referer = "$mainUrl/",
                             headers = vrockHeaders()
                         )
@@ -236,12 +218,12 @@ class VrockProvider : MainAPI() {
                     } catch (_: Throwable) {}
                 }
                 // MP4 trực tiếp
-                decodedUrl.contains(".mp4", true) -> {
+                rawUrl.contains(".mp4", true) -> {
                     callback(
                         newExtractorLink(
                             source = name,
                             name = "$name • $key",
-                            url = decodedUrl,
+                            url = rawUrl,
                             type = ExtractorLinkType.VIDEO
                         ) {
                             this.referer = "$mainUrl/"
@@ -258,28 +240,7 @@ class VrockProvider : MainAPI() {
     }
 
     // ============================================================
-    // HÀM GIẢI MÃ AES-256-GCM
-    // ============================================================
-    private fun decryptUrl(encrypted: String): String? {
-        return try {
-            val keyBytes = PASS_PHRASE.toByteArray(Charsets.UTF_8)
-            val ivBytes = PASS_PHRASE.substring(0, 16).toByteArray(Charsets.UTF_8)
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            val spec = GCMParameterSpec(128, ivBytes)
-            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), spec)
-
-            // Chuỗi ciphertext có thể ở dạng Base64 URL-safe, cần chuyển đổi
-            val normalized = encrypted.replace('-', '+').replace('_', '/')
-            val decoded = android.util.Base64.decode(normalized, android.util.Base64.DEFAULT)
-            String(cipher.doFinal(decoded), Charsets.UTF_8)
-        } catch (e: Exception) {
-            ClipboardLogger.logAndCopy("DECRYPT", "Lỗi: ${e.message?.take(80)}")
-            null
-        }
-    }
-
-    // ============================================================
-    // TMDB Data Classes (thêm totalPages)
+    // TMDB Data Classes
     // ============================================================
     data class TmdbResponse(
         val results: List<TmdbItem>?,
