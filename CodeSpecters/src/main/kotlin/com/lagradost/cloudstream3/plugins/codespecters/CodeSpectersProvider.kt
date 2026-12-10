@@ -20,6 +20,7 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
@@ -33,6 +34,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
@@ -148,9 +150,11 @@ private object WebViewStreamBridge {
                                 val reqHost = request?.url?.host?.lowercase().orEmpty()
                                 val cleanU = u.substringBefore('?').substringBefore('#').lowercase()
                                 if (u.contains("palledanswer", true) ||
-                                    u.contains("doubleclick", true) ||
-                                    u.contains("googlesyndication", true) ||
-                                    u.contains("cloudflareinsights", true)
+                                    (!embedUrl.contains("codespecters", true) && (
+                                        u.contains("doubleclick", true) ||
+                                        u.contains("googlesyndication", true) ||
+                                        u.contains("cloudflareinsights", true)
+                                    ))
                                 ) {
                                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                                 }
@@ -226,14 +230,18 @@ private object WebViewStreamBridge {
                         Thread.sleep(600L)
                         val infoLatch = CountDownLatch(1)
                         val infoRef = AtomicReference("")
-                        val shouldClickPlay = attempt == 1
+                        val shouldClickPlay = attempt == 1 || attempt == 4
                         mainHandler.post {
                             val wv = activeWebView
                             if (wv == null) {
                                 infoLatch.countDown()
                             } else {
                                 val clickPart = if (shouldClickPlay) {
-                                    "var pb=document.querySelector('video,.play,[class*=play],button');if(pb)pb.click();"
+                                    "var allB=Array.from(document.querySelectorAll('button,[role=button],a.btn,a[class*=btn]'));" +
+                                        "var disB=allB.find(function(x){var t=(x.innerText||x.textContent||'').toLowerCase();return (t.indexOf('disabled')!==-1||t.indexOf('continue')!==-1||t.indexOf('proceed')!==-1||t.indexOf('i have')!==-1)&&t.indexOf('reload')===-1;});" +
+                                        "if(disB){disB.click();}" +
+                                        "var pb=document.querySelector('video,.play,[class*=play-btn],[class*=playBtn],button[aria-label*=play i],.vjs-big-play-button,.plyr__control--overlaid');" +
+                                        "if(pb){pb.click();}"
                                 } else ""
                                 val js = "(function(){try{$clickPart" +
                                     "var vids=Array.from(document.querySelectorAll('video,source')).map(function(v){return v.currentSrc||v.src||'';}).filter(Boolean);" +
@@ -374,6 +382,124 @@ private object WebViewStreamBridge {
         }
         return pf.ref.get() ?: WebFetchResult(-1, "", "", "", ByteArray(0), "Empty WebView result")
     }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    suspend fun discoverDemoKeyInWebView(
+        context: Context,
+        pageUrl: String,
+        failedKey: String,
+        trace: StringBuilder
+    ): String? =
+        suspendCoroutine { cont ->
+            val resumed = AtomicBoolean(false)
+            fun finishWith(key: String?) {
+                if (resumed.compareAndSet(false, true)) {
+                    cont.resume(key)
+                }
+            }
+            workerPool.execute {
+                var tempWv: WebView? = null
+                runCatching {
+                    val demoRegex = Regex("DEMO_[A-Za-z0-9_-]{4,32}")
+                    val foundRef = AtomicReference<String?>(null)
+                    val pageLatch = CountDownLatch(1)
+
+                    mainHandler.post {
+                        val wv = WebView(context.applicationContext)
+                        tempWv = wv
+                        wv.settings.apply {
+                            javaScriptEnabled = true
+                            domStorageEnabled = true
+                            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                        }
+                        CookieManager.getInstance().setAcceptCookie(true)
+                        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+                        wv.webViewClient = object : WebViewClient() {
+                            override fun shouldInterceptRequest(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): WebResourceResponse? {
+                                val u = request?.url?.toString().orEmpty()
+                                demoRegex.find(u)?.value?.let { cand ->
+                                    if (cand != failedKey && foundRef.get() == null) {
+                                        foundRef.compareAndSet(null, cand)
+                                    }
+                                }
+                                if (u.contains("palledanswer", true)) {
+                                    return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                                }
+                                return null
+                            }
+
+                            override fun onPageFinished(view: WebView?, url: String?) {
+                                pageLatch.countDown()
+                            }
+                        }
+                        wv.loadUrl(pageUrl)
+                    }
+
+                    pageLatch.await(5_000L, TimeUnit.MILLISECONDS)
+                    for (attempt in 0 until 10) {
+                        if (foundRef.get() != null) break
+                        Thread.sleep(500L)
+                        val evalLatch = CountDownLatch(1)
+                        val evalRef = AtomicReference("")
+                        val tryClick = attempt == 1
+                        mainHandler.post {
+                            val wv = tempWv
+                            if (wv == null) {
+                                evalLatch.countDown()
+                            } else {
+                                val clickJs = if (tryClick) {
+                                    "var btns=Array.from(document.querySelectorAll('button,[role=button],a'));" +
+                                        "var db=btns.find(function(b){var t=(b.innerText||b.textContent||'').toLowerCase();return t.indexOf('demo')!==-1||t.indexOf('preview')!==-1||t.indexOf('generate')!==-1;});" +
+                                        "if(db&&db.tagName==='BUTTON'){db.click();}"
+                                } else ""
+                                val js = "(function(){try{$clickJs" +
+                                    "var ifr=Array.from(document.querySelectorAll('iframe')).map(function(x){return x.src||'';}).join(' ');" +
+                                    "var ls='';try{ls=JSON.stringify(localStorage);}catch(e){}" +
+                                    "var html=document.documentElement?(document.documentElement.innerHTML||''):'';" +
+                                    "var res=(window.performance&&performance.getEntriesByType)?performance.getEntriesByType('resource').map(function(e){return e.name;}).join(' '):'';" +
+                                    "return ifr+' '+ls+' '+res+' '+html.slice(0,16000);}catch(e){return '';}})();"
+                                wv.evaluateJavascript(js) { raw ->
+                                    evalRef.set(raw.orEmpty())
+                                    evalLatch.countDown()
+                                }
+                            }
+                        }
+                        evalLatch.await(1_500L, TimeUnit.MILLISECONDS)
+                        val blob = evalRef.get().orEmpty()
+                        demoRegex.findAll(blob).map { it.value }.forEach { cand ->
+                            if (cand != failedKey && foundRef.get() == null) {
+                                foundRef.compareAndSet(null, cand)
+                            }
+                        }
+                        if (foundRef.get() != null) break
+                    }
+
+                    val found = foundRef.get()
+                    trace.appendLine("DemoKey WV [$pageUrl] -> ${found ?: "none"}")
+                    mainHandler.post {
+                        runCatching {
+                            tempWv?.stopLoading()
+                            tempWv?.destroy()
+                            tempWv = null
+                        }
+                    }
+                    finishWith(found)
+                }.onFailure { err ->
+                    trace.appendLine("DemoKey WV error: ${err.message}")
+                    mainHandler.post {
+                        runCatching {
+                            tempWv?.stopLoading()
+                            tempWv?.destroy()
+                            tempWv = null
+                        }
+                    }
+                    finishWith(null)
+                }
+            }
+        }
 }
 
 private object LocalHlsProxy {
@@ -502,10 +628,7 @@ private object LocalHlsProxy {
                 val reqBuilder = okhttp3.Request.Builder().url(targetUrl)
                 val hasCustomUa = extraHeaders.keys.any { it.equals("User-Agent", ignoreCase = true) }
                 if (!hasCustomUa) {
-                    reqBuilder.header(
-                        "User-Agent",
-                        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
-                    )
+                    reqBuilder.header("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")
                 }
                 extraHeaders.forEach { (k, v) ->
                     if (k.isNotBlank() && v.isNotBlank()) {
@@ -955,9 +1078,9 @@ class CodeSpectersProvider : MainAPI() {
             payload?.isSeries == true && season != null && episode != null -> {
                 val s = season
                 val e = episode
-                "$mainUrl/embed/tv/$id/$s/$e?apikey=DEMO_36dd4e2e"
+                "$mainUrl/embed/tv/$id/$s/$e?apikey=nx_595d57e8f6b66ac4cb455f62059fcd2c"
             }
-            else -> "$mainUrl/embed/movie/$id?apikey=DEMO_36dd4e2e"
+            else -> "$mainUrl/embed/movie/$id?apikey=nx_595d57e8f6b66ac4cb455f62059fcd2c"
         }
         return extractFromSource(
             embedUrl = embedUrl,
@@ -978,7 +1101,15 @@ class CodeSpectersProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val trace = StringBuilder()
-        trace.appendLine("EmbedURL: $embedUrl")
+        var effectiveEmbedUrl = embedUrl
+        val initialDemoKey = getRawQueryParam(effectiveEmbedUrl, "apikey").orEmpty()
+        if (initialDemoKey.startsWith("DEMO_", ignoreCase = true)) {
+            val cached = cachedDemoApiKey
+            if (!cached.isNullOrBlank() && cached != initialDemoKey) {
+                effectiveEmbedUrl = replaceQueryParam(effectiveEmbedUrl, "apikey", cached)
+            }
+        }
+        trace.appendLine("EmbedURL: $effectiveEmbedUrl")
         var emittedCount = 0
         var hasHttpFailure = false
         val capturedIframes = mutableListOf<String>()
@@ -986,26 +1117,29 @@ class CodeSpectersProvider : MainAPI() {
         val interceptedHeaders = linkedMapOf<String, String>()
 
         return try {
-            val response = app.get(
-                url = embedUrl,
+            var response = app.get(
+                url = effectiveEmbedUrl,
                 headers = pageHeaders,
                 cookies = activeCookies,
                 interceptor = cfKiller
             )
             trace.appendLine("GET embed -> HTTP ${response.code}, finalUrl=${response.url}, len=${response.text.length}")
-            val normalizedHtml = response.text.replace("\\/", "/")
+            var normalizedHtml = response.text.replace("\\/", "/")
             if (normalizedHtml.length <= 2500) {
                 trace.appendLine("EmbedHTML: $normalizedHtml")
+            } else {
+                val scriptSrcs = Regex("<script[^>]+src=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+                    .findAll(normalizedHtml).map { it.groupValues[1] }.distinct().take(6).toList()
+                if (scriptSrcs.isNotEmpty()) {
+                    trace.appendLine("Embed scripts: ${scriptSrcs.joinToString()}")
+                }
+                val inlineApiClues = Regex("(?:fetch\\s*\\([^)]{1,120}|/api/[A-Za-z0-9_/?=&{}$-]{1,100})")
+                    .findAll(normalizedHtml).map { it.value.replace("\n", " ").trim() }.distinct().take(6).toList()
+                if (inlineApiClues.isNotEmpty()) {
+                    trace.appendLine("Embed API clues: ${inlineApiClues.joinToString(" | ")}")
+                }
             }
-            val doc = response.document
-
-            fun isSubtitleUrl(url: String): Boolean {
-                val clean = url.substringBefore('?').substringBefore('#').lowercase()
-                return clean.endsWith(".vtt") || clean.endsWith(".srt") ||
-                    clean.endsWith(".ass") || clean.endsWith(".ssa") ||
-                    clean.endsWith(".sub") || clean.endsWith(".ttml") ||
-                    clean.contains("/vtt/") || clean.contains("/subtitle/") || clean.contains("/msubt/")
-            }
+            var doc = response.document
 
             val streamRegex = Regex(
                 "https?://[^\\s\"'<>\\\\]+?\\.(?:m3u8|mp4|mpd)(?:\\?[^\\s\"'<>\\\\]*)?",
@@ -1049,9 +1183,17 @@ class CodeSpectersProvider : MainAPI() {
                     .findAll(html)
                     .forEach { m -> discoveredSubtitles.putIfAbsent(m.value, "") }
             }
-            scanInlineMediaHints(normalizedHtml, embedUrl)
+            scanInlineMediaHints(normalizedHtml, effectiveEmbedUrl)
 
+            val cleanEmbedPath = effectiveEmbedUrl.substringBefore("?")
             val isVidNextTarget = mainUrl.contains("vidnext", true) || normalizedHtml.contains("/api/stream/v1/", true)
+            val isCodeSpectersTarget = !isVidNextTarget && (
+                mainUrl.contains("codespecters", true) ||
+                cleanEmbedPath.contains("/embed/movie/", true) ||
+                cleanEmbedPath.contains("/embed/tv/", true) ||
+                normalizedHtml.contains("/api/movie/", true) ||
+                normalizedHtml.contains("/api/tv/", true)
+            )
             val bundlePath = if (isVidNextTarget) {
                 Regex("src=\"(/assets/[^\"]+\\.js)\"").find(normalizedHtml)?.groupValues?.getOrNull(1)
             } else null
@@ -1095,14 +1237,32 @@ class CodeSpectersProvider : MainAPI() {
                         if (!playerKey.isNullOrBlank()) {
                             cachedBundleKeys[cacheKey] = playerKey!!
                             trace.appendLine("JS playerKey (${varName ?: "hex"}): ${playerKey!!.take(12)}... (len=${playerKey!!.length})")
+                        } else {
+                            trace.appendLine("JS playerKey NOT found (var=$varName)")
                         }
+
                         val apiMatches = Regex("[`\"']([^`\"'\\s]{0,60}(?:/api/stream|source=|dash-mpd|nextclickcdn)[^`\"'\\s]{0,80})[`\"']", RegexOption.IGNORE_CASE)
                             .findAll(jsText)
                             .map { it.groupValues[1] }
                             .distinct()
                             .take(10)
                             .toMutableList()
+                        Regex("x-player-key|f3xr|/api/stream/v1/|dash-mpd|nextclickcdn|e716f19ab4d25edc", RegexOption.IGNORE_CASE)
+                            .findAll(jsText)
+                            .take(8)
+                            .forEach { m ->
+                                val start = maxOf(0, m.range.first - 80)
+                                val end = minOf(jsText.length, m.range.last + 260)
+                                val snippet = jsText.substring(start, end).replace("\n", " ")
+                                apiMatches += "CTX[$snippet]"
+                            }
                         val clueSummary = apiMatches.joinToString(" | ")
+                        Regex("source=([A-Za-z0-9_-]{2,14})(?:[\"'`&]|\\s|$)").findAll(clueSummary).forEach {
+                            val sId = it.groupValues[1]
+                            if (sId !in setOf("null", "imdb_id", "tmdb", "true", "false")) {
+                                discoveredSourceIds.add(sId)
+                            }
+                        }
                         cachedBundleClues[cacheKey] = clueSummary
                         trace.appendLine("JS bundle clues (${apiMatches.size}): $clueSummary")
                     }
@@ -1110,23 +1270,39 @@ class CodeSpectersProvider : MainAPI() {
             }
 
             val apiBasePath = if (isVidNextTarget) {
-                val cleanEmbed = embedUrl.substringBefore("?")
                 when {
-                    cleanEmbed.contains("/tv/") -> {
-                        val tvPart = cleanEmbed.substringAfter("/tv/").trim('/')
+                    cleanEmbedPath.contains("/tv/") -> {
+                        val tvPart = cleanEmbedPath.substringAfter("/tv/").trim('/')
                         val normalizedTv = tvPart.replace("-", "/")
                         "$mainUrl/api/stream/v1/tv/$normalizedTv"
                     }
-                    cleanEmbed.contains("/movie/") -> {
-                        val movieId = cleanEmbed.substringAfter("/movie/").trim('/')
+                    cleanEmbedPath.contains("/movie/") -> {
+                        val movieId = cleanEmbedPath.substringAfter("/movie/").trim('/')
                         "$mainUrl/api/stream/v1/movie/$movieId"
                     }
                     else -> ""
                 }
             } else ""
+            val csEmbedOrigin = Regex("https?://[^/]+").find(effectiveEmbedUrl)?.value ?: mainUrl.trimEnd('/')
+            val csApiUrlInitial = if (isCodeSpectersTarget) {
+                val queryPart = effectiveEmbedUrl.substringAfter('?', "")
+                val qSuffix = if (queryPart.isNotBlank()) "?$queryPart" else ""
+                when {
+                    cleanEmbedPath.contains("/tv/") -> {
+                        val tvPart = cleanEmbedPath.substringAfter("/tv/").trim('/').replace("-", "/")
+                        "$csEmbedOrigin/api/tv/$tvPart$qSuffix"
+                    }
+                    cleanEmbedPath.contains("/movie/") -> {
+                        val movieId = cleanEmbedPath.substringAfter("/movie/").trim('/')
+                        "$csEmbedOrigin/api/movie/$movieId$qSuffix"
+                    }
+                    else -> ""
+                }
+            } else ""
+
             val apiHeaders = linkedMapOf<String, String>().apply {
                 putAll(pageHeaders)
-                put("Referer", embedUrl)
+                put("Referer", effectiveEmbedUrl)
                 put("Origin", mainUrl)
                 put("Accept", "application/json, text/plain, */*")
                 if (!playerKey.isNullOrBlank()) {
@@ -1142,43 +1318,101 @@ class CodeSpectersProvider : MainAPI() {
                         targetStreams += m.value
                     }
                 }
-                runCatching {
-                    val obj = JSONObject(body)
-                    val sourcesArr = obj.optJSONArray("sources")
-                    if (sourcesArr != null) {
-                        for (i in 0 until sourcesArr.length()) {
-                            val sObj = sourcesArr.optJSONObject(i) ?: continue
-                            val tracksArr = sObj.optJSONArray("tracks")
-                            if (tracksArr != null) {
-                                for (tIdx in 0 until tracksArr.length()) {
-                                    val tr = tracksArr.optJSONObject(tIdx) ?: continue
-                                    val trFile = tr.optString("file").trim()
-                                    val trLabel = tr.optString("label").ifBlank { "Sub #${tIdx + 1}" }
-                                    if (trFile.startsWith("http", true)) {
-                                        discoveredSubtitles.putIfAbsent(trFile, trLabel)
-                                    }
-                                }
+                val trimmed = body.trimStart()
+                if (trimmed.startsWith("{")) {
+                    runCatching {
+                        parseApiJsonNode(JSONObject(trimmed), csEmbedOrigin, targetStreams, discoveredStreams, discoveredSubtitles)
+                    }
+                } else if (trimmed.startsWith("[")) {
+                    runCatching {
+                        parseApiJsonNode(JSONArray(trimmed), csEmbedOrigin, targetStreams, discoveredStreams, discoveredSubtitles)
+                    }
+                }
+                Regex("https?://[^\\s\"'<>\\\\]+?\\.(?:vtt|srt|ass)(?:\\?[^\\s\"'<>\\\\]*)?", RegexOption.IGNORE_CASE)
+                    .findAll(body)
+                    .forEach { m -> discoveredSubtitles.putIfAbsent(m.value, "") }
+            }
+
+            if (isCodeSpectersTarget && csApiUrlInitial.isNotBlank()) {
+                var csApiUrl = csApiUrlInitial
+                val csHeaderSets = listOf(
+                    linkedMapOf<String, String>().apply {
+                        putAll(pageHeaders)
+                        put("Referer", effectiveEmbedUrl)
+                        put("Origin", csEmbedOrigin)
+                        put("Accept", "application/json, text/plain, */*")
+                    },
+                    linkedMapOf<String, String>().apply {
+                        putAll(pageHeaders)
+                        put("Accept", "application/json, text/plain, */*")
+                    }
+                ).distinctBy { it["Referer"].orEmpty() + "|" + it["Origin"].orEmpty() }
+
+                var needDemoRefresh = false
+                for (hdrs in csHeaderSets) {
+                    val apiRes = runCatching {
+                        app.get(
+                            url = csApiUrl,
+                            headers = hdrs,
+                            cookies = activeCookies,
+                            timeout = 8L
+                        )
+                    }.getOrNull()
+                    if (apiRes != null) {
+                        val body = apiRes.text.replace("\\/", "/")
+                        trace.appendLine("API [${csApiUrl.removePrefix(csEmbedOrigin)}] -> HTTP ${apiRes.code}: ${body.take(900).replace("\n", " ")}")
+                        if (apiRes.code in 200..299 && body.isNotBlank()) {
+                            parseApiJsonBody(body, discoveredStreams)
+                            if (discoveredStreams.isNotEmpty()) break
+                        } else if ((apiRes.code == 401 || apiRes.code == 403) &&
+                            (body.contains("Demo key", true) || body.contains("expired", true) ||
+                                getRawQueryParam(csApiUrl, "apikey").orEmpty().startsWith("DEMO_", true))
+                        ) {
+                            needDemoRefresh = true
+                            break
+                        }
+                    }
+                }
+
+                if (needDemoRefresh && discoveredStreams.isEmpty()) {
+                    val curKey = getRawQueryParam(csApiUrl, "apikey").orEmpty()
+                    val refreshed = refreshCodeSpectersDemoKey(effectiveEmbedUrl, curKey, trace)
+                    if (!refreshed.isNullOrBlank()) {
+                        effectiveEmbedUrl = replaceQueryParam(effectiveEmbedUrl, "apikey", refreshed)
+                        csApiUrl = replaceQueryParam(csApiUrl, "apikey", refreshed)
+                        trace.appendLine("Retrying CodeSpecters API with refreshed DemoKey: $csApiUrl")
+                        val retryHdrs = linkedMapOf<String, String>().apply {
+                            putAll(pageHeaders)
+                            put("Referer", effectiveEmbedUrl)
+                            put("Origin", csEmbedOrigin)
+                            put("Accept", "application/json, text/plain, */*")
+                        }
+                        runCatching {
+                            app.get(url = csApiUrl, headers = retryHdrs, cookies = activeCookies, timeout = 8L)
+                        }.onSuccess { retryRes ->
+                            val retryBody = retryRes.text.replace("\\/", "/")
+                            trace.appendLine("API Retry [${csApiUrl.removePrefix(csEmbedOrigin)}] -> HTTP ${retryRes.code}: ${retryBody.take(900).replace("\n", " ")}")
+                            if (retryRes.code in 200..299 && retryBody.isNotBlank()) {
+                                parseApiJsonBody(retryBody, discoveredStreams)
                             }
-                            listOf("url", "file", "src", "stream", "proxy", "link").forEach { key ->
-                                val rawVal = sObj.optString(key).trim()
-                                if (rawVal.isBlank()) return@forEach
-                                val absVal = when {
-                                    rawVal.startsWith("http", true) -> rawVal
-                                    rawVal.startsWith("/api/stream/") && !rawVal.contains("/subtitles") -> "$mainUrl$rawVal"
-                                    else -> ""
-                                }
-                                if (absVal.isNotBlank() && !isSubtitleUrl(absVal) &&
-                                    !discoveredStreams.contains(absVal) && !targetStreams.contains(absVal)
-                                ) {
-                                    targetStreams += absVal
-                                }
+                        }.onFailure { err ->
+                            trace.appendLine("API Retry error: ${err.message}")
+                        }
+                        if (discoveredStreams.isEmpty()) {
+                            runCatching {
+                                response = app.get(
+                                    url = effectiveEmbedUrl,
+                                    headers = pageHeaders,
+                                    cookies = activeCookies,
+                                    interceptor = cfKiller
+                                )
+                                normalizedHtml = response.text.replace("\\/", "/")
+                                doc = response.document
+                                scanInlineMediaHints(normalizedHtml, effectiveEmbedUrl)
                             }
                         }
                     }
                 }
-                Regex("https?://[^\\s\"'<>\\\\]+?\\.(?:vtt|srt)(?:\\?[^\\s\"'<>\\\\]*)?", RegexOption.IGNORE_CASE)
-                    .findAll(body)
-                    .forEach { m -> discoveredSubtitles.putIfAbsent(m.value, "") }
             }
 
             if (isVidNextTarget && apiBasePath.isNotBlank()) {
@@ -1199,6 +1433,35 @@ class CodeSpectersProvider : MainAPI() {
                         val apiPath = apiUrl.removePrefix(mainUrl)
                         trace.appendLine("API [$apiPath] -> HTTP ${apiRes.code}: ${body.take(500).replace("\n", " ")}")
                         parseApiJsonBody(body, discoveredStreams)
+                        Regex("\"(?:source|sourceId|id)\"\\s*:\\s*\"([A-Za-z0-9_-]{2,14})\"")
+                            .findAll(body)
+                            .forEach { m ->
+                                val candSrc = m.groupValues[1]
+                                if (candSrc !in setOf("null", "true", "false", "movie", "tv", "sub", "auto")) {
+                                    discoveredSourceIds.add(candSrc)
+                                    val nextUrl = "$apiBasePath?source=$candSrc"
+                                    if (!visitedApi.contains(nextUrl) && !apiQueue.contains(nextUrl)) {
+                                        apiQueue.add(nextUrl)
+                                    }
+                                }
+                            }
+                    }.onFailure { err ->
+                        val apiPath = apiUrl.removePrefix(mainUrl)
+                        trace.appendLine("API [$apiPath] error: ${err.message}")
+                    }
+                }
+                if (discoveredSubtitles.isEmpty() && apiHeaders.containsKey("x-player-key")) {
+                    val subEndpoint = apiBasePath.replace("/api/stream/v1/movie/", "/api/stream/v1/subtitles/")
+                        .replace("/api/stream/v1/tv/", "/api/stream/v1/subtitles/")
+                    if (subEndpoint != apiBasePath) {
+                        runCatching {
+                            val subApiRes = app.get(subEndpoint, headers = apiHeaders, cookies = activeCookies, timeout = 4L)
+                            val subBody = subApiRes.text.replace("\\/", "/")
+                            trace.appendLine("API [${subEndpoint.removePrefix(mainUrl)}] -> HTTP ${subApiRes.code}: ${subBody.take(300).replace("\n", " ")}")
+                            Regex("https?://[^\\s\"'<>\\\\]+?\\.(?:vtt|srt)(?:\\?[^\\s\"'<>\\\\]*)?", RegexOption.IGNORE_CASE)
+                                .findAll(subBody)
+                                .forEach { m -> discoveredSubtitles.putIfAbsent(m.value, "") }
+                        }
                     }
                 }
             }
@@ -1215,7 +1478,7 @@ class CodeSpectersProvider : MainAPI() {
                         runCatching {
                             val subRes = app.get(
                                 url = absFrame,
-                                headers = pageHeaders + ("Referer" to embedUrl),
+                                headers = pageHeaders + ("Referer" to effectiveEmbedUrl),
                                 cookies = activeCookies,
                                 interceptor = cfKiller
                             )
@@ -1253,13 +1516,13 @@ class CodeSpectersProvider : MainAPI() {
             }
 
             if (discoveredStreams.isEmpty()) {
-                trace.appendLine("Running WebViewResolver on: $embedUrl")
+                trace.appendLine("Running WebViewResolver on: $effectiveEmbedUrl")
                 val resolver = WebViewResolver(
                     interceptUrl = Regex("(?:\\.(m3u8|mp4|mpd)(\\?.*)?$|dash-mpd)", RegexOption.IGNORE_CASE),
                     additionalUrls = listOf(Regex("codespecters|nexstream|vidnext|stream|cdn|hls|manifest|playlist|master|api|dash-mpd|nextclickcdn|hakunaymatata|workers\\.dev", RegexOption.IGNORE_CASE)),
                     userAgent = null,
                     useOkhttp = false,
-                    script = "(function(){setTimeout(function(){var b=document.querySelector('video,.play,[class*=play],button');if(b)b.click();},600);var f=Array.from(document.querySelectorAll('iframe')).map(function(x){return 'IFRAME:'+(x.src||x.getAttribute('data-src')||'');});var r=(window.performance&&performance.getEntriesByType)?performance.getEntriesByType('resource').map(function(e){return 'RES:'+e.name;}):[];return f.concat(r).join('\\n');})();",
+                    script = "(function(){setTimeout(function(){var btns=Array.from(document.querySelectorAll('button,[role=button],a.btn,a[class*=btn]'));var dis=btns.find(function(x){var t=(x.innerText||x.textContent||'').toLowerCase();return (t.indexOf('disabled')!==-1||t.indexOf('continue')!==-1||t.indexOf('proceed')!==-1||t.indexOf('i have')!==-1)&&t.indexOf('reload')===-1;});if(dis){dis.click();}var b=document.querySelector('video,.play,[class*=play-btn],[class*=playBtn],button[aria-label*=play i],.vjs-big-play-button,.plyr__control--overlaid');if(b)b.click();},600);var f=Array.from(document.querySelectorAll('iframe')).map(function(x){return 'IFRAME:'+(x.src||x.getAttribute('data-src')||'');});var r=(window.performance&&performance.getEntriesByType)?performance.getEntriesByType('resource').map(function(e){return 'RES:'+e.name;}):[];return f.concat(r).join('\\n');})();",
                     scriptCallback = { res ->
                         res.lines().map { it.trim() }.forEach { line ->
                             when {
@@ -1277,7 +1540,7 @@ class CodeSpectersProvider : MainAPI() {
                     timeout = 20_000L
                 )
                 val resolvedDoc = app.get(
-                    url = embedUrl,
+                    url = effectiveEmbedUrl,
                     headers = pageHeaders,
                     cookies = activeCookies,
                     interceptor = resolver
@@ -1290,8 +1553,9 @@ class CodeSpectersProvider : MainAPI() {
                 trace.appendLine("WebViewResolver URL: $sniffedUrl")
                 trace.appendLine("WebView captured iframes: ${capturedIframes.joinToString()}")
                 trace.appendLine("WebView resources (${capturedResources.size}): ${capturedResources.filter { !it.contains("palledanswer") && !it.contains("cloudflareinsights") }.take(10).joinToString()}")
+                trace.appendLine("WebView intercepted req headers: $interceptedHeaders")
                 if (sniffedUrl.isNotBlank() &&
-                    sniffedUrl != embedUrl &&
+                    sniffedUrl != effectiveEmbedUrl &&
                     !sniffedUrl.contains(".vtt", ignoreCase = true) &&
                     !sniffedUrl.contains(".srt", ignoreCase = true)
                 ) {
@@ -1307,12 +1571,13 @@ class CodeSpectersProvider : MainAPI() {
             val detectedHlsUrls = linkedSetOf<String>()
             val capturedMpdBodies = linkedMapOf<String, String>()
 
-            discoveredStreams.distinct().forEachIndexed { idx, streamUrl ->
+            val limit = discoveredStreams.size
+            discoveredStreams.distinct().take(limit).forEachIndexed { idx, streamUrl ->
                 val label = serverHints.getOrElse(idx) { "$name Server #${idx + 1}" }
                 probeAndClassifyStream(
                     rawUrl = streamUrl,
                     baseLabel = label,
-                    embedUrl = embedUrl,
+                    embedUrl = effectiveEmbedUrl,
                     capturedIframes = capturedIframes,
                     interceptedHeaders = interceptedHeaders,
                     effectiveKey = playerKey,
@@ -1337,7 +1602,7 @@ class CodeSpectersProvider : MainAPI() {
                     val bridgeUrls = runCatching {
                         WebViewStreamBridge.prepare(
                             context = ctx,
-                            embedUrl = embedUrl,
+                            embedUrl = effectiveEmbedUrl,
                             trace = trace,
                             blockedHosts = blockedHosts,
                             pageReferer = pageHeaders["Referer"].orEmpty()
@@ -1353,13 +1618,30 @@ class CodeSpectersProvider : MainAPI() {
                     }
 
                     val extraStreamsFromBridge = mutableListOf<String>()
-                    val allBridgeApiTargets = (bridgeUrls.filter { it.startsWith("$mainUrl/api/", ignoreCase = true) } +
-                        apiQueue.filter { !visitedApi.contains(it) && bridgeApiHeaders.isNotEmpty() }).distinct().take(6)
+                    val allBridgeApiTargets = (bridgeUrls.filter {
+                        it.startsWith("$mainUrl/api/", ignoreCase = true) ||
+                            it.contains("/api/movie/", ignoreCase = true) ||
+                            it.contains("/api/tv/", ignoreCase = true)
+                    } + apiQueue.filter { !visitedApi.contains(it) && bridgeApiHeaders.isNotEmpty() }).distinct().take(6)
                     allBridgeApiTargets.forEach { apiUrl ->
-                        val apiProbe = WebViewStreamBridge.fetchAsync(apiUrl, extraHeaders = bridgeApiHeaders)
-                        val apiBody = if (apiProbe.bytes.isNotEmpty()) String(apiProbe.bytes, Charsets.UTF_8).replace("\\/", "/") else ""
-                        trace.appendLine("WebView API [${apiUrl.removePrefix(mainUrl)}] -> HTTP ${apiProbe.status}: ${apiBody.take(500).replace("\n", " ")}")
-                        if (apiBody.isNotBlank()) {
+                        var targetApiUrl = apiUrl
+                        var apiProbe = WebViewStreamBridge.fetchAsync(targetApiUrl, extraHeaders = bridgeApiHeaders)
+                        var apiBody = if (apiProbe.bytes.isNotEmpty()) String(apiProbe.bytes, Charsets.UTF_8).replace("\\/", "/") else ""
+                        trace.appendLine("WebView API [${targetApiUrl.removePrefix(mainUrl)}] -> HTTP ${apiProbe.status}: ${apiBody.take(700).replace("\n", " ")}")
+                        if ((apiProbe.status == 401 || apiProbe.status == 403) &&
+                            (apiBody.contains("Demo key", true) || apiBody.contains("expired", true))
+                        ) {
+                            val failedK = getRawQueryParam(targetApiUrl, "apikey").orEmpty()
+                            val refreshed = refreshCodeSpectersDemoKey(effectiveEmbedUrl, failedK, trace)
+                            if (!refreshed.isNullOrBlank()) {
+                                effectiveEmbedUrl = replaceQueryParam(effectiveEmbedUrl, "apikey", refreshed)
+                                targetApiUrl = replaceQueryParam(targetApiUrl, "apikey", refreshed)
+                                apiProbe = WebViewStreamBridge.fetchAsync(targetApiUrl, extraHeaders = bridgeApiHeaders)
+                                apiBody = if (apiProbe.bytes.isNotEmpty()) String(apiProbe.bytes, Charsets.UTF_8).replace("\\/", "/") else ""
+                                trace.appendLine("WebView API Retry [${targetApiUrl.removePrefix(mainUrl)}] -> HTTP ${apiProbe.status}: ${apiBody.take(700).replace("\n", " ")}")
+                            }
+                        }
+                        if (apiBody.isNotBlank() && apiProbe.status in 200..299) {
                             parseApiJsonBody(apiBody, extraStreamsFromBridge)
                         }
                     }
@@ -1393,7 +1675,7 @@ class CodeSpectersProvider : MainAPI() {
                         probeAndClassifyStream(
                             rawUrl = extraUrl,
                             baseLabel = label,
-                            embedUrl = embedUrl,
+                            embedUrl = effectiveEmbedUrl,
                             capturedIframes = capturedIframes,
                             interceptedHeaders = interceptedHeaders,
                             effectiveKey = effectiveKey,
@@ -1542,9 +1824,9 @@ class CodeSpectersProvider : MainAPI() {
 
             doc.select("track[src], track[data-src]").forEach { track ->
                 val subUrl = track.attr("src").ifBlank { track.attr("data-src") }
-                val trackLang = track.attr("label").ifBlank { track.attr("srclang").ifBlank { "Web Sub" } }
+                val lang = track.attr("label").ifBlank { track.attr("srclang").ifBlank { "Web Sub" } }
                 if (subUrl.isNotBlank()) {
-                    subtitleCallback.invoke(SubtitleFile(trackLang, fixUrl(subUrl)))
+                    subtitleCallback.invoke(SubtitleFile(lang, fixUrl(subUrl)))
                 }
             }
             val subRegex = Regex("https?://[^\\s\"'<>\\\\]+?\\.(?:vtt|srt)(?:\\?[^\\s\"'<>\\\\]*)?", RegexOption.IGNORE_CASE)
@@ -1559,7 +1841,7 @@ class CodeSpectersProvider : MainAPI() {
                 subtitleCallback = subtitleCallback,
                 onError = { tag, err ->
                     trace.appendLine("Sub error [$tag]: ${err.message}")
-                    copyErrorToClipboard(tag, err, embedUrl)
+                    copyErrorToClipboard(tag, err, effectiveEmbedUrl)
                 }
             )
 
@@ -1653,6 +1935,208 @@ class CodeSpectersProvider : MainAPI() {
                 failedCandidates += Triple(candUrl, label, res.first to res.second)
             }
         }
+    }
+
+    private fun replaceQueryParam(url: String, key: String, newValue: String): String {
+        val encoded = URLEncoder.encode(newValue, "UTF-8")
+        val regex = Regex("([?&])${Regex.escape(key)}=[^&#]*")
+        return if (regex.containsMatchIn(url)) {
+            regex.replaceFirst(url) { m -> m.groupValues[1] + key + "=" + encoded }
+        } else if (url.contains("?")) {
+            "$url&$key=$encoded"
+        } else {
+            "$url?$key=$encoded"
+        }
+    }
+
+    private fun isSubtitleUrl(url: String): Boolean {
+        val clean = url.substringBefore('?').substringBefore('#').lowercase()
+        return clean.endsWith(".vtt") || clean.endsWith(".srt") ||
+            clean.endsWith(".ass") || clean.endsWith(".ssa") ||
+            clean.endsWith(".sub") || clean.endsWith(".ttml") ||
+            clean.contains("/vtt/") || clean.contains("/subtitle/") || clean.contains("/msubt/")
+    }
+
+    private fun parseApiJsonNode(
+        node: Any?,
+        originRoot: String,
+        targetStreams: MutableList<String>,
+        existingStreams: List<String>,
+        discoveredSubtitles: MutableMap<String, String>,
+        inSubContext: Boolean = false
+    ) {
+        when (node) {
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    parseApiJsonNode(node.opt(i), originRoot, targetStreams, existingStreams, discoveredSubtitles, inSubContext)
+                }
+            }
+            is JSONObject -> {
+                val itemLabel = node.optString("label")
+                    .ifBlank { node.optString("lang") }
+                    .ifBlank { node.optString("language") }
+                    .ifBlank { node.optString("name") }
+                    .trim()
+                val looksLikeSubObj = inSubContext ||
+                    node.has("srclang") || node.has("lang") || node.has("language") ||
+                    node.optString("kind").equals("captions", true) ||
+                    node.optString("kind").equals("subtitles", true)
+
+                listOf("url", "file", "src", "hls", "stream", "master", "playlist", "link", "source", "video", "mp4", "m3u8", "mpd", "proxy", "direct", "embed").forEach { key ->
+                    val rawVal = node.optString(key).trim()
+                    if (rawVal.isBlank() || rawVal == "null") return@forEach
+                    val absVal = when {
+                        rawVal.startsWith("http://", true) || rawVal.startsWith("https://", true) -> rawVal
+                        rawVal.startsWith("//") -> "https:$rawVal"
+                        rawVal.startsWith("/") && (rawVal.length > 2) -> "${originRoot.trimEnd('/')}$rawVal"
+                        else -> ""
+                    }
+                    if (absVal.isBlank()) return@forEach
+                    val lowerPath = absVal.substringBefore('?').substringBefore('#').lowercase()
+                    val isAsset = lowerPath.endsWith(".jpg") || lowerPath.endsWith(".jpeg") ||
+                        lowerPath.endsWith(".png") || lowerPath.endsWith(".webp") ||
+                        lowerPath.endsWith(".svg") || lowerPath.endsWith(".gif") ||
+                        lowerPath.endsWith(".css") || lowerPath.endsWith(".js") ||
+                        lowerPath.endsWith(".ico") || lowerPath.endsWith(".woff") || lowerPath.endsWith(".woff2")
+                    if (isAsset) return@forEach
+
+                    if (isSubtitleUrl(absVal) || (looksLikeSubObj && !lowerPath.endsWith(".m3u8") && !lowerPath.endsWith(".mp4") && !lowerPath.endsWith(".mpd"))) {
+                        discoveredSubtitles.putIfAbsent(absVal, itemLabel)
+                    } else if (!absVal.contains("/subtitles", true) &&
+                        !existingStreams.contains(absVal) && !targetStreams.contains(absVal)
+                    ) {
+                        targetStreams += absVal
+                    }
+                }
+
+                val subContainerKeys = setOf("subtitles", "tracks", "captions", "subs")
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val child = node.opt(k)
+                    if (child is JSONObject || child is JSONArray) {
+                        val nextInSub = inSubContext || subContainerKeys.contains(k.lowercase())
+                        parseApiJsonNode(child, originRoot, targetStreams, existingStreams, discoveredSubtitles, nextInSub)
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun refreshCodeSpectersDemoKey(
+        embedUrl: String,
+        failedKey: String,
+        trace: StringBuilder
+    ): String? {
+        val memCached = cachedDemoApiKey
+        if (!memCached.isNullOrBlank() && memCached != failedKey) {
+            trace.appendLine("DemoKey reuse cached: $memCached")
+            return memCached
+        }
+        val demoRegex = Regex("DEMO_[A-Za-z0-9_-]{4,32}")
+        val apiOrigin = Regex("https?://[^/]+").find(embedUrl)?.value ?: mainUrl.trimEnd('/')
+        val refRoot = pageHeaders["Referer"]?.let { Regex("https?://[^/]+").find(it)?.value }
+            ?: apiOrigin.replace("://api.", "://")
+
+        val pageQueue = mutableListOf<String>()
+        val visitedPages = linkedSetOf<String>()
+        if (refRoot.isNotBlank() && refRoot != apiOrigin) {
+            pageQueue += "$refRoot/"
+        }
+        pageQueue += "$apiOrigin/"
+        if (refRoot.isNotBlank()) {
+            pageQueue += "$refRoot/nexstream"
+            pageQueue += "$refRoot/nexstream.html"
+            pageQueue += "$refRoot/api"
+            pageQueue += "$refRoot/docs"
+        }
+
+        val previewCandidatesForWv = mutableListOf<String>()
+        var idx = 0
+        while (idx < pageQueue.size && visitedPages.size < 8) {
+            val pageUrl = pageQueue[idx++]
+            if (!visitedPages.add(pageUrl)) continue
+            val pageOrigin = Regex("https?://[^/]+").find(pageUrl)?.value ?: refRoot
+            val res = runCatching {
+                app.get(
+                    url = pageUrl,
+                    headers = mapOf(
+                        "User-Agent" to mediaUserAgent,
+                        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                        "Referer" to pageOrigin
+                    ),
+                    cookies = activeCookies,
+                    timeout = 6L
+                )
+            }.getOrNull() ?: continue
+            val body = res.text.replace("\\/", "/")
+            trace.appendLine("DemoKey scan [$pageUrl] -> HTTP ${res.code}, len=${body.length}")
+
+            demoRegex.findAll(body).map { it.value }.forEach { cand ->
+                if (cand != failedKey) {
+                    cachedDemoApiKey = cand
+                    trace.appendLine("DemoKey refreshed via HTTP [$pageUrl]: $cand")
+                    return cand
+                }
+            }
+
+            if (res.code in 200..299 && body.isNotBlank()) {
+                Regex("(?:href|src)\\s*=\\s*[\"']([^\"']+)[\"']|(?:fetch|axios|url)\\s*\\(?\\s*[\"'`]([^\"'`]*(?:demo|key|nexstream|embed)[^\"'`]*)[\"'`]", RegexOption.IGNORE_CASE)
+                    .findAll(body)
+                    .forEach { m ->
+                        val rawLink = m.groupValues[1].ifBlank { m.groupValues[2] }.trim()
+                        if (rawLink.isBlank()) return@forEach
+                        if (rawLink.contains("nexstream", true) ||
+                            rawLink.contains("stream", true) ||
+                            rawLink.contains("demo", true) ||
+                            rawLink.contains("/api", true) ||
+                            rawLink.contains("docs", true)
+                        ) {
+                            val absLink = when {
+                                rawLink.startsWith("http", true) -> rawLink
+                                rawLink.startsWith("//") -> "https:$rawLink"
+                                rawLink.startsWith("/") -> "$pageOrigin$rawLink"
+                                else -> "$pageOrigin/$rawLink"
+                            }
+                            val lower = absLink.substringBefore('?').lowercase()
+                            if (!lower.endsWith(".css") && !lower.endsWith(".png") && !lower.endsWith(".jpg") &&
+                                !lower.endsWith(".svg") && !lower.endsWith(".ico") && !lower.endsWith(".woff2")
+                            ) {
+                                if (!visitedPages.contains(absLink) && !pageQueue.contains(absLink)) {
+                                    if (lower.endsWith(".js") || absLink.contains("/api", true)) {
+                                        pageQueue.add(idx, absLink)
+                                    } else {
+                                        pageQueue.add(absLink)
+                                        if (!previewCandidatesForWv.contains(absLink)) {
+                                            previewCandidatesForWv.add(absLink)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+            }
+        }
+
+        val ctx = appContext
+        if (ctx != null) {
+            val wvTargets = (previewCandidatesForWv + listOfNotNull(
+                refRoot.takeIf { it.isNotBlank() }?.let { "$it/nexstream" },
+                refRoot.takeIf { it.isNotBlank() }?.let { "$it/" },
+                "$apiOrigin/"
+            )).distinct().take(3)
+            for (target in wvTargets) {
+                val wvKey = runCatching {
+                    WebViewStreamBridge.discoverDemoKeyInWebView(ctx, target, failedKey, trace)
+                }.getOrNull()
+                if (!wvKey.isNullOrBlank() && wvKey != failedKey) {
+                    cachedDemoApiKey = wvKey
+                    trace.appendLine("DemoKey refreshed via WebView [$target]: $wvKey")
+                    return wvKey
+                }
+            }
+        }
+        return null
     }
 
     private fun getRawQueryParam(url: String, key: String): String? {
@@ -1848,17 +2332,25 @@ class CodeSpectersProvider : MainAPI() {
             )
             if (code in 200..299) {
                 val bodyText = res?.text.orEmpty()
-                if (ct.contains("mpegurl", ignoreCase = true) || bodyText.trimStart().startsWith("#EXTM3U")) {
-                    detectedHlsUrls.add(streamUrl)
-                } else if (streamUrl.contains(".mpd", true) ||
-                    ct.contains("dash", true) ||
-                    bodyText.contains("<MPD", ignoreCase = true)
-                ) {
-                    capturedMpdBodies?.put(streamUrl, bodyText)
-                    trace.appendLine("  MPD head (${bodyText.length}B): ${bodyText.take(450).replace("\n", " ")}")
+                val looksLikeHtml = ct.contains("text/html", ignoreCase = true) &&
+                    !bodyText.trimStart().startsWith("#EXTM3U") &&
+                    !bodyText.contains("<MPD", ignoreCase = true)
+                if (looksLikeHtml) {
+                    trace.appendLine("  HTML page returned (not direct stream), skipping direct emit")
+                    lastCode = 415
+                } else {
+                    if (ct.contains("mpegurl", ignoreCase = true) || bodyText.trimStart().startsWith("#EXTM3U")) {
+                        detectedHlsUrls.add(streamUrl)
+                    } else if (streamUrl.contains(".mpd", true) ||
+                        ct.contains("dash", true) ||
+                        bodyText.contains("<MPD", ignoreCase = true)
+                    ) {
+                        capturedMpdBodies?.put(streamUrl, bodyText)
+                        trace.appendLine("  MPD head (${bodyText.length}B): ${bodyText.take(450).replace("\n", " ")}")
+                    }
+                    val finalHdrs = if (mergedCookie.isNotBlank()) hdrs + ("Cookie" to mergedCookie) else hdrs
+                    return Triple(ref, finalHdrs, code)
                 }
-                val finalHdrs = if (mergedCookie.isNotBlank()) hdrs + ("Cookie" to mergedCookie) else hdrs
-                return Triple(ref, finalHdrs, code)
             } else if (res != null && res.text.isNotBlank()) {
                 trace.appendLine("  Err body: ${res.text.take(200).replace("\n", " ")}")
             }
@@ -2011,6 +2503,9 @@ class CodeSpectersProvider : MainAPI() {
 
         @Volatile
         var appContext: Context? = null
+
+        @Volatile
+        private var cachedDemoApiKey: String? = null
 
         private val cachedBundleClues = ConcurrentHashMap<String, String>()
         private val cachedBundleKeys = ConcurrentHashMap<String, String>()
