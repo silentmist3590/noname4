@@ -65,6 +65,8 @@ private object WebViewStreamBridge {
     private val capturedUrls = Collections.synchronizedList(mutableListOf<String>())
     private val capturedDomIframes = Collections.synchronizedList(mutableListOf<String>())
     private val capturedSubtitles = Collections.synchronizedList(mutableListOf<String>())
+    private val capturedApiResponses = ConcurrentHashMap<String, String>()
+    fun getCapturedApiResponses(): Map<String, String> = HashMap(capturedApiResponses)
     private val capturedDebugNet = Collections.synchronizedList(mutableListOf<String>())
     private val capturedApiHeaders = ConcurrentHashMap<String, String>()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -119,6 +121,23 @@ private object WebViewStreamBridge {
                 pf.latch.countDown()
             }
         }
+        fun onApiResponse(url: String?, body: String?) {
+            if (url.isNullOrBlank() || body.isNullOrBlank()) return
+            if (body.length < 20) return
+            if (capturedApiResponses.size >= 20) return
+            val shouldCapture = url.contains("/api/", true) ||
+                url.contains("sources", true) ||
+                url.contains("stream", true) ||
+                body.contains(".m3u8", true) ||
+                body.contains(".mp4", true) ||
+                body.contains("\"sources\"", true) ||
+                body.contains("\"url\"", true)
+            if (shouldCapture) {
+                val maxLen = if (body.length > 100_000) 100_000 else body.length
+                capturedApiResponses[url] = body.substring(0, maxLen)
+                Log.d("CS4ApiHook", "Captured API response: $url (len=${body.length})")
+            }
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -135,6 +154,7 @@ private object WebViewStreamBridge {
                     capturedUrls.clear()
                     capturedDomIframes.clear()
                     capturedSubtitles.clear()
+                    capturedApiResponses.clear()
                     capturedDebugNet.clear()
                     capturedApiHeaders.clear()
                     lastButtons.clear()
@@ -299,6 +319,22 @@ private object WebViewStreamBridge {
                                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                                 }
                                 return null
+                            }
+                            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                                val hookJs = "(function(){" +
+                                    "if(window.__csApiHook)return;window.__csApiHook=true;" +
+                                    "var oF=window.fetch;if(oF){window.fetch=function(){" +
+                                    "var u=(arguments[0]&&arguments[0].url)||arguments[0]||'';" +
+                                    "return oF.apply(this,arguments).then(function(r){" +
+                                    "try{if(typeof u==='string'&&(u.indexOf('/api/')!==-1||u.indexOf('sources')!==-1||u.indexOf('stream')!==-1)){r.clone().text().then(function(t){try{window.CS4WVBridge.onApiResponse(u,t);}catch(e){}}).catch(function(){});}}catch(e){}" +
+                                    "return r;});};}" +
+                                    "var oX=XMLHttpRequest.prototype.open;" +
+                                    "XMLHttpRequest.prototype.open=function(m,u){" +
+                                    "var s=this;this.addEventListener('load',function(){" +
+                                    "try{if(typeof u==='string'&&(u.indexOf('/api/')!==-1||u.indexOf('sources')!==-1||u.indexOf('stream')!==-1)){window.CS4WVBridge.onApiResponse(u,s.responseText||'');}}catch(e){}" +
+                                    "});return oX.apply(this,arguments);};" +
+                                    "})();"
+                                try { view?.evaluateJavascript(hookJs, null) } catch (_: Throwable) {}
                             }
 
                             override fun onPageFinished(view: WebView?, url: String?) {
@@ -1929,6 +1965,44 @@ class CodeSpectersProvider : MainAPI() {
                         }.getOrDefault(emptyList())
                         passUrls.forEach { u ->
                             if (!allCollectedBridgeUrls.contains(u)) allCollectedBridgeUrls.add(u)
+                        }
+                                                // === PARSE CAPTURED API RESPONSES ===
+                        val apiResMap = WebViewStreamBridge.getCapturedApiResponses()
+                        trace.appendLine("Captured API responses: ${apiResMap.size}")
+                        apiResMap.forEach { (apiUrl, apiBody) ->
+                            trace.appendLine("API resp [${apiUrl.take(120)}] len=${apiBody.length}: ${apiBody.take(500).replace("\n", " ")}")
+                            val tempStreams = mutableListOf<String>()
+                            try {
+                                parseApiJsonBody(apiBody, tempStreams)
+                            } catch (t: Throwable) {
+                                trace.appendLine("  parse error: ${t.message}")
+                            }
+                            // Scan regex trực tiếp trong body (fallback nếu JSON structure lạ)
+                            val directUrlRegex = Regex(
+                                "https?://[^\\s\"'<>\\\\]+?\\.(?:m3u8|mp4|mpd)(?:\\?[^\\s\"'<>\\\\]*)?",
+                                RegexOption.IGNORE_CASE
+                            )
+                            directUrlRegex.findAll(apiBody).forEach { m ->
+                                val u = m.value
+                                if (!isSubtitleUrl(u) && !tempStreams.contains(u)) tempStreams.add(u)
+                            }
+                            tempStreams.forEach { streamUrl ->
+                                if (!isSubtitleUrl(streamUrl) &&
+                                    !isLikelyEmbedPageUrl(streamUrl) &&
+                                    !discoveredStreams.contains(streamUrl)
+                                ) {
+                                    discoveredStreams += streamUrl
+                                    trace.appendLine("  → Stream from API response: ${streamUrl.take(150)}")
+                                }
+                            }
+                            // Cũng parse subtitles nếu có
+                            val subRegex = Regex(
+                                "https?://[^\\s\"'<>\\\\]+?\\.(?:vtt|srt|ass)(?:\\?[^\\s\"'<>\\\\]*)?",
+                                RegexOption.IGNORE_CASE
+                            )
+                            subRegex.findAll(apiBody).forEach { m ->
+                                discoveredSubtitles.putIfAbsent(m.value, "")
+                            }
                         }
                         WebViewStreamBridge.getCapturedDomIframes().forEach { domIframe ->
                             if (!capturedIframes.contains(domIframe)) capturedIframes.add(domIframe)
