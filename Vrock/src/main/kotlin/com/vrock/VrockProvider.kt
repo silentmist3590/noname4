@@ -187,10 +187,12 @@ class VrockProvider : MainAPI() {
                 if (rawUrl.isBlank()) continue
                 ClipboardLogger.logAndCopy("SERVER", "$key: ${rawUrl.take(40)}...")
 
+                // Bước 1a: Thử giải mã với key hiện tại
                 var candidateUrl: String? = tryDecrypt(rawUrl, AES_KEY_HEX_CURRENT, 12, 16)
                 if (candidateUrl != null) {
                     ClipboardLogger.logAndCopy("DECRYPT", "✓ Thanh cong (key hien tai)")
                 } else {
+                    // Bước 1b: Fallback các key cũ
                     val attempts = listOf(
                         Triple(passphraseKey(), 16, 16),
                         Triple(passphraseKey(), 12, 16),
@@ -208,6 +210,7 @@ class VrockProvider : MainAPI() {
                     }
                 }
 
+                // Bước 1c: Nếu vẫn null, thử ghép token vào pattern
                 if (candidateUrl == null) {
                     val possiblePatterns = listOf(
                         "$mainUrl/api/stream/$key/$rawUrl",
@@ -236,39 +239,39 @@ class VrockProvider : MainAPI() {
 
                 ClipboardLogger.logAndCopy("CANDIDATE", "$key -> ${candidateUrl.take(100)}")
 
+                // === PHÂN LOẠI URL — thứ tự quan trọng ===
                 when {
-                    candidateUrl.startsWith("http") && !candidateUrl.contains(".m3u8") && !candidateUrl.contains(".mp4") -> {
-                        ClipboardLogger.logAndCopy("IFRAME", "Phát hiện iframe: ${candidateUrl.take(80)}")
-                        val streamUrl = extractFromIframe(candidateUrl)
-                        if (streamUrl != null) {
-                            callback(newExtractorLink(
-                                name, "$name • $key (Iframe)", streamUrl,
-                                if (streamUrl.contains(".mp4", true)) ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
-                            ) {
-                                this.referer = "$mainUrl/"; this.headers = streamHeaders()
-                            })
-                            emitted = true
-                        }
-                    }
-                    candidateUrl.contains("cdn.vidrock.store/playlist/", true) || key == "Atlas" -> {
+                    // 1. JSON playlist
+                    candidateUrl.contains("cdn.vidrock.store/playlist/", true) -> {
                         try {
                             val playlistResp = app.get(candidateUrl, headers = vrockHeaders()).text
-                            val playlistArray = JSONArray(playlistResp)
-                            for (i in 0 until playlistArray.length()) {
-                                val stream = playlistArray.optJSONObject(i) ?: continue
-                                val streamUrl = stream.optString("url", "")
-                                if (streamUrl.isBlank()) continue
-                                val quality = stream.optString("resolution", "?")
-                                callback(newExtractorLink(
-                                    name, "$name • $key (${quality}p)", streamUrl, ExtractorLinkType.VIDEO
-                                ) {
-                                    this.referer = "$mainUrl/"; this.headers = streamHeaders()
-                                })
-                                emitted = true
+                            if (playlistResp.trimStart().startsWith("[")) {
+                                val playlistArray = JSONArray(playlistResp)
+                                for (i in 0 until playlistArray.length()) {
+                                    val stream = playlistArray.optJSONObject(i) ?: continue
+                                    val streamUrl = stream.optString("url", "")
+                                    if (streamUrl.isBlank()) continue
+                                    val quality = stream.optString("resolution", "?")
+                                    callback(newExtractorLink(
+                                        name, "$name • $key (${quality}p)", streamUrl, ExtractorLinkType.VIDEO
+                                    ) {
+                                        this.referer = "$mainUrl/"
+                                        this.headers = streamHeaders()
+                                    })
+                                    emitted = true
+                                }
+                                ClipboardLogger.logAndCopy("JSON-PL", "✓ $key: ${playlistArray.length()} variants")
+                            } else {
+                                ClipboardLogger.logAndCopy("JSON-PL-FAIL", "$key không phải JSON")
                             }
-                        } catch (_: Throwable) {}
+                        } catch (t: Throwable) {
+                            ClipboardLogger.logAndCopy("JSON-PL-ERR", "$key: ${t.message?.take(60)}")
+                        }
                     }
+
+                    // 2. M3U8
                     candidateUrl.contains(".m3u8", true) -> {
+                        var ok = false
                         try {
                             val links = M3u8Helper.generateM3u8(
                                 source = name,
@@ -276,15 +279,53 @@ class VrockProvider : MainAPI() {
                                 referer = "$mainUrl/",
                                 headers = streamHeaders()
                             )
-                            links.forEach { callback(it); emitted = true }
-                            ClipboardLogger.logAndCopy("HLS", "✓ $key: ${links.size} qualities")
-                        } catch (_: Throwable) {}
+                            if (links.isNotEmpty()) {
+                                links.forEach { callback(it); emitted = true }
+                                ok = true
+                                ClipboardLogger.logAndCopy("HLS", "✓ $key: ${links.size} qualities")
+                            }
+                        } catch (t: Throwable) {
+                            ClipboardLogger.logAndCopy("HLS-FAIL", "$key: ${t.message?.take(60)}")
+                        }
+                        if (!ok) {
+                            callback(newExtractorLink(
+                                name, "$name • $key", candidateUrl, ExtractorLinkType.M3U8
+                            ) {
+                                this.referer = "$mainUrl/"
+                                this.headers = streamHeaders()
+                            })
+                            emitted = true
+                            ClipboardLogger.logAndCopy("HLS-RAW", "✓ $key: emit raw")
+                        }
                     }
+
+                    // 3. MP4
                     candidateUrl.contains(".mp4", true) -> {
-                        callback(newExtractorLink(name, "$name • $key", candidateUrl, ExtractorLinkType.VIDEO) {
-                            this.referer = "$mainUrl/"; this.headers = streamHeaders()
+                        callback(newExtractorLink(
+                            name, "$name • $key", candidateUrl, ExtractorLinkType.VIDEO
+                        ) {
+                            this.referer = "$mainUrl/"
+                            this.headers = streamHeaders()
                         })
                         emitted = true
+                        ClipboardLogger.logAndCopy("MP4", "✓ $key")
+                    }
+
+                    // 4. Iframe
+                    candidateUrl.startsWith("http") -> {
+                        ClipboardLogger.logAndCopy("IFRAME", "Phát hiện iframe: ${candidateUrl.take(80)}")
+                        val streamUrl = extractFromIframe(candidateUrl)
+                        if (streamUrl != null) {
+                            callback(newExtractorLink(
+                                name, "$name • $key (Iframe)", streamUrl,
+                                if (streamUrl.contains(".mp4", true)) ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
+                            ) {
+                                this.referer = "$mainUrl/"
+                                this.headers = streamHeaders()
+                            })
+                            emitted = true
+                            ClipboardLogger.logAndCopy("IFRAME-OK", "✓ $key")
+                        }
                     }
                 }
             }
@@ -298,7 +339,7 @@ class VrockProvider : MainAPI() {
         }
 
         // ============================================
-        // BƯỚC 2: SUBTITLE SAU (fail-safe, không crash video)
+        // BƯỚC 2: SUBTITLE SAU (fail-safe)
         // ============================================
         try {
             var title: String? = null
@@ -357,8 +398,7 @@ class VrockProvider : MainAPI() {
             val ciphertext = data.copyOfRange(ivLen, data.size - tagLen)
             if (tagLen > 0 && ciphertext.isEmpty()) return null
 
-            val cipher = if (tagLen > 0) Cipher.getInstance("AES/GCM/NoPadding")
-                         else Cipher.getInstance("AES/CBC/PKCS5Padding")
+            val cipher = if (tagLen > 0) Cipher.getInstance("AES/GCM/NoPadding") else Cipher.getInstance("AES/CBC/PKCS5Padding")
             val spec = if (tagLen > 0) GCMParameterSpec(128, iv) else IvParameterSpec(iv)
             cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), spec)
 
@@ -370,7 +410,7 @@ class VrockProvider : MainAPI() {
     }
 
     // ============================================================
-    // TRÍCH XUẤT IFRAME BẰNG WEBVIEW
+    // TRÍCH XUẤT TỪ IFRAME BẰNG WEBVIEW
     // ============================================================
     @SuppressLint("SetJavaScriptEnabled")
     private suspend fun extractFromIframe(iframeUrl: String): String? {
