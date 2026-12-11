@@ -2,8 +2,6 @@ package com.vrock
 
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
-import com.lagradost.cloudstream3.newSubtitleFile
-import com.lagradost.cloudstream3.utils.SubtitleHelper
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
@@ -20,7 +18,7 @@ object VrockSubtitleFetcher {
     private const val OPENSUBTITLES_API_KEY = "OHFlEutMFovpvfcNEgdZ34pPIB2IptP6"
     private const val SUBDL_API_KEY = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"
     private const val WYZIE_API_KEY = "wyzie-nqcqvfbyn1usfhn97uzkidw4rzqmvxwh"
-
+    
     private const val MAX_TOTAL = 2
     private const val MAX_DOWNLOAD_ATTEMPTS = 6
     private const val MAX_SUB_BYTES = 3 * 1024 * 1024
@@ -92,9 +90,9 @@ object VrockSubtitleFetcher {
         ClipboardLogger.logAndCopy("SUBS", "→ Emit ${selected.size} phụ đề (đã giải nén + host local)")
         selected.forEach { (lang, localUrl) ->
             try {
-                subtitleCallback.invoke(newSubtitleFile(
-                    SubtitleHelper.fromTwoLettersToLanguage(lang) ?: lang, localUrl
-                ))
+                // Dùng constructor SubtitleFile trực tiếp — tương thích mọi version CloudStream
+                val label = if (lang == "vi") "Tiếng Việt" else "English"
+                subtitleCallback.invoke(SubtitleFile(label, localUrl))
                 ClipboardLogger.logAndCopy("SUBS-EMIT", "✓ $lang → $localUrl")
             } catch (e: Exception) {
                 ClipboardLogger.logAndCopy("SUBS-EMIT", "✗ $lang: ${e.message?.take(60)}")
