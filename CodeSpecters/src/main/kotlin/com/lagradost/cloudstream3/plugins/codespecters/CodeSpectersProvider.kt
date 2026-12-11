@@ -60,6 +60,7 @@ private object WebViewStreamBridge {
     private val capturedUrls = Collections.synchronizedList(mutableListOf<String>())
     private val capturedDomIframes = Collections.synchronizedList(mutableListOf<String>())
     private val capturedSubtitles = Collections.synchronizedList(mutableListOf<String>())
+    private val capturedDebugNet = Collections.synchronizedList(mutableListOf<String>())
     private val capturedApiHeaders = ConcurrentHashMap<String, String>()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val workerPool = Executors.newCachedThreadPool()
@@ -67,11 +68,15 @@ private object WebViewStreamBridge {
     @Volatile
     private var activeWebView: WebView? = null
 
+    @Volatile
+    private var lastUserAgent: String = ""
+
     val lastButtons = mutableListOf<String>()
 
     fun getCapturedApiHeaders(): Map<String, String> = HashMap(capturedApiHeaders)
     fun getCapturedDomIframes(): List<String> = synchronized(capturedDomIframes) { capturedDomIframes.toList() }
     fun getCapturedSubtitles(): List<String> = synchronized(capturedSubtitles) { capturedSubtitles.toList() }
+    fun getLastUserAgent(): String = lastUserAgent
 
     private class JsBridge {
         @JavascriptInterface
@@ -125,8 +130,10 @@ private object WebViewStreamBridge {
                     capturedUrls.clear()
                     capturedDomIframes.clear()
                     capturedSubtitles.clear()
+                    capturedDebugNet.clear()
                     capturedApiHeaders.clear()
                     lastButtons.clear()
+                    lastUserAgent = ""
                     val pageLatch = CountDownLatch(1)
 
                     mainHandler.post {
@@ -170,6 +177,23 @@ private object WebViewStreamBridge {
                                 val isBlockedHost = blockedHosts.any { bh ->
                                     reqHost == bh || reqHost.endsWith(".$bh") || u.contains(bh, ignoreCase = true)
                                 }
+                                val isStaticAsset = cleanU.endsWith(".css") || cleanU.endsWith(".png") ||
+                                    cleanU.endsWith(".jpg") || cleanU.endsWith(".jpeg") ||
+                                    cleanU.endsWith(".webp") || cleanU.endsWith(".svg") ||
+                                    cleanU.endsWith(".gif") || cleanU.endsWith(".ico") ||
+                                    cleanU.endsWith(".woff") || cleanU.endsWith(".woff2") ||
+                                    cleanU.endsWith(".ttf")
+                                val isTracker = u.contains("histats.com", true) ||
+                                    u.contains("fonts.googleapis", true) ||
+                                    u.contains("fonts.gstatic", true) ||
+                                    u.contains("image.tmdb.org", true)
+                                if (u.startsWith("http") && !isStaticAsset && !isTracker) {
+                                    synchronized(capturedDebugNet) {
+                                        if (capturedDebugNet.size < 40 && !capturedDebugNet.contains(u)) {
+                                            capturedDebugNet.add(u)
+                                        }
+                                    }
+                                }
                                 val isSub = cleanU.endsWith(".vtt") || cleanU.endsWith(".srt") ||
                                     cleanU.endsWith(".ass") || cleanU.endsWith(".ssa") ||
                                     u.contains("/vtt/", true) || u.contains("/subtitle/", true) || u.contains("/msubt/", true)
@@ -178,8 +202,9 @@ private object WebViewStreamBridge {
                                         if (!capturedSubtitles.contains(u)) capturedSubtitles.add(u)
                                     }
                                 }
-                                val isMediaOrApi = !isSub && u.startsWith("http") &&
+                                val isMediaOrApi = !isSub && !isStaticAsset && u.startsWith("http") &&
                                     (u.contains("/api/", true) ||
+                                        u.contains("/ajax/", true) ||
                                         Regex("\\.(m3u8|mp4|mpd|mkv|webm)(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(u) ||
                                         u.contains("dash-mpd", true) ||
                                         u.contains("nextclickcdn", true) ||
@@ -201,7 +226,8 @@ private object WebViewStreamBridge {
                                             (k.equals("x-player-key", true) ||
                                                 k.startsWith("x-", true) ||
                                                 k.equals("authorization", true) ||
-                                                (u.contains("/api/", true) && (k.equals("referer", true) || k.equals("origin", true))))
+                                                k.equals("referer", true) ||
+                                                k.equals("origin", true))
                                         ) {
                                             capturedApiHeaders[k] = v
                                         }
@@ -246,7 +272,7 @@ private object WebViewStreamBridge {
                         Thread.sleep(600L)
                         val infoLatch = CountDownLatch(1)
                         val infoRef = AtomicReference("")
-                        val shouldClickPlay = attempt == 1 || attempt == 4
+                        val shouldClickPlay = attempt == 1 || attempt == 4 || attempt == 8
                         mainHandler.post {
                             val wv = activeWebView
                             if (wv == null) {
@@ -258,16 +284,18 @@ private object WebViewStreamBridge {
                                         "var allB=Array.from(document.querySelectorAll('button,[role=button],a.btn,a[class*=btn]'));" +
                                         "var disB=allB.find(function(x){var t=(x.innerText||x.textContent||'').toLowerCase();return (t.indexOf('disabled')!==-1||t.indexOf('continue')!==-1||t.indexOf('proceed')!==-1||t.indexOf('i have')!==-1)&&t.indexOf('reload')===-1;});" +
                                         "if(disB){disB.click();}" +
-                                        "var pb=document.querySelector('video,.play,[class*=play-btn],[class*=playBtn],button[aria-label*=play i],.vjs-big-play-button,.plyr__control--overlaid');" +
+                                        "var pb=document.querySelector('video,.play,[class*=play-btn],[class*=playBtn],[class*=play-button],#play,button[aria-label*=play i],.vjs-big-play-button,.plyr__control--overlaid');" +
                                         "if(pb){pb.click();}" +
                                         "}"
                                 } else ""
                                 val js = "(function(){try{$clickPart" +
                                     "var vids=Array.from(document.querySelectorAll('video,source')).map(function(v){return v.currentSrc||v.src||'';}).filter(Boolean);" +
                                     "var ifrs=Array.from(document.querySelectorAll('iframe')).map(function(f){return f.src||f.getAttribute('data-src')||'';}).filter(Boolean);" +
-                                    "var btns=Array.from(document.querySelectorAll('button,[role=button],select option')).map(function(b){return (b.innerText||b.textContent||'').trim();}).filter(function(s){return s.length>0&&s.length<40;});" +
+                                    "var scrs=Array.from(document.querySelectorAll('script[src]')).map(function(s){return s.src||'';}).filter(Boolean);" +
+                                    "var btns=Array.from(document.querySelectorAll('button,[role=button],[data-server],[data-id],[class*=server],[class*=play],select option')).map(function(b){return (b.innerText||b.textContent||b.getAttribute('aria-label')||b.id||b.className||'').toString().trim();}).filter(function(s){return s.length>0&&s.length<45;});" +
                                     "var res=(window.performance&&performance.getEntriesByType)?performance.getEntriesByType('resource').map(function(e){return e.name;}):[];" +
-                                    "return JSON.stringify({title:document.title||'',vids:vids,ifrs:ifrs.slice(0,10),btns:btns.slice(0,12),res:res.slice(0,30)});}catch(e){return '';}})();"
+                                    "var inlineHint='';if(!vids.length&&!ifrs.length){inlineHint=Array.from(document.querySelectorAll('script:not([src])')).map(function(s){return s.textContent||'';}).join(' ').replace(/\\s+/g,' ').slice(0,400);}" +
+                                    "return JSON.stringify({ua:navigator.userAgent||'',title:document.title||'',vids:vids,ifrs:ifrs.slice(0,10),scrs:scrs.slice(0,10),btns:btns.slice(0,12),res:res.slice(0,30),hint:inlineHint});}catch(e){return '';}})();"
                                 wv.evaluateJavascript(js) { raw ->
                                     infoRef.set(raw.orEmpty())
                                     infoLatch.countDown()
@@ -281,6 +309,8 @@ private object WebViewStreamBridge {
                                 val unquoted = if (rawInfo.startsWith("\"")) JSONObject("{\"v\":$rawInfo}").getString("v") else rawInfo
                                 val parsed = JSONObject(unquoted)
                                 infoObj = parsed
+                                val uaVal = parsed.optString("ua")
+                                if (uaVal.isNotBlank()) lastUserAgent = uaVal
                                 val t = parsed.optString("title")
                                 if (t.isNotBlank()) {
                                     lastTitle = t
@@ -350,6 +380,12 @@ private object WebViewStreamBridge {
                     if (domIframes.isNotEmpty()) {
                         trace.appendLine("WebView DOM iframes: ${domIframes.joinToString()}")
                     }
+                    infoObj?.optJSONArray("scrs")?.let { scrs ->
+                        val scrList = (0 until scrs.length()).mapNotNull { scrs.optString(it).takeIf { s -> s.isNotBlank() } }
+                        if (scrList.isNotEmpty()) {
+                            trace.appendLine("WebView DOM scripts: ${scrList.joinToString()}")
+                        }
+                    }
                     infoObj?.optJSONArray("btns")?.let { btns ->
                         for (i in 0 until btns.length()) {
                             val b = btns.optString(i)
@@ -358,6 +394,14 @@ private object WebViewStreamBridge {
                     }
                     if (lastButtons.isNotEmpty()) {
                         trace.appendLine("WebView DOM buttons: ${lastButtons.joinToString()}")
+                    }
+                    val dbgNet = synchronized(capturedDebugNet) { capturedDebugNet.toList() }
+                    if (dbgNet.isNotEmpty()) {
+                        trace.appendLine("WebView net (${dbgNet.size}): ${dbgNet.take(15).joinToString()}")
+                    }
+                    val hintStr = infoObj?.optString("hint").orEmpty()
+                    if (hintStr.isNotBlank() && domIframes.isEmpty()) {
+                        trace.appendLine("WebView inline JS hint: ${hintStr.take(350)}")
                     }
                     if (capturedApiHeaders.isNotEmpty()) {
                         trace.appendLine("WebView captured API headers: $capturedApiHeaders")
@@ -1530,7 +1574,7 @@ class CodeSpectersProvider : MainAPI() {
                 }
             }
 
-            if (discoveredStreams.isEmpty() && true) {
+            if (discoveredStreams.isEmpty()) {
                 doc.select("iframe[src], iframe[data-src]").forEach { iframe ->
                     val frameSrc = iframe.attr("src").ifBlank { iframe.attr("data-src") }
                     if (frameSrc.isNotBlank() && !frameSrc.startsWith("about:")) {
@@ -1639,10 +1683,13 @@ class CodeSpectersProvider : MainAPI() {
                 trace.appendLine("WebView intercepted req headers: $interceptedHeaders")
                 if (sniffedUrl.isNotBlank() &&
                     sniffedUrl != resolverTarget &&
-                    !sniffedUrl.contains(".vtt", ignoreCase = true) &&
-                    !sniffedUrl.contains(".srt", ignoreCase = true)
+                    !isSubtitleUrl(sniffedUrl)
                 ) {
-                    discoveredStreams += sniffedUrl
+                    if (isLikelyEmbedPageUrl(sniffedUrl)) {
+                        if (!capturedIframes.contains(sniffedUrl)) capturedIframes.add(sniffedUrl)
+                    } else {
+                        discoveredStreams += sniffedUrl
+                    }
                 }
             }
 
@@ -1676,29 +1723,68 @@ class CodeSpectersProvider : MainAPI() {
             if (workingDirectCandidates.isEmpty()) {
                 val ctx = appContext
                 if (ctx != null) {
+                    val targetHost = Regex("https?://([^/:?#]+)", RegexOption.IGNORE_CASE)
+                        .find(webViewTargetUrl)?.groupValues?.getOrNull(1)?.lowercase().orEmpty()
                     val blockedHosts = failedCandidates.filter { (failedUrl, _, _) ->
-                        !isLikelyEmbedPageUrl(failedUrl) && !visitedEmbedPages.contains(failedUrl)
+                        !isLikelyEmbedPageUrl(failedUrl) &&
+                            !visitedEmbedPages.contains(failedUrl) &&
+                            !failedUrl.contains("embedmaster", true) &&
+                            !failedUrl.contains("embdmstrplayer", true) &&
+                            !failedUrl.contains("codespecters", true)
                     }.mapNotNull { (failedUrl, _, _) ->
                         Regex("https?://([^/:?#]+)", RegexOption.IGNORE_CASE)
                             .find(failedUrl)?.groupValues?.getOrNull(1)?.lowercase()
-                    }.toSet()
+                    }.filter { it != targetHost }.toSet()
                     if (blockedHosts.isNotEmpty()) {
                         trace.appendLine("WebView blocked failed hosts: ${blockedHosts.joinToString()}")
                     }
-                    val bridgeUrls = runCatching {
-                        WebViewStreamBridge.prepare(
-                            context = ctx,
-                            embedUrl = webViewTargetUrl,
-                            trace = trace,
-                            blockedHosts = blockedHosts,
-                            pageReferer = webViewPageReferer
-                        )
-                    }.getOrDefault(emptyList())
-                    WebViewStreamBridge.getCapturedDomIframes().forEach { domIframe ->
-                        if (!capturedIframes.contains(domIframe)) capturedIframes.add(domIframe)
+                    val wvVisitedTargets = linkedSetOf<String>()
+                    val wvQueue = mutableListOf(webViewTargetUrl to webViewPageReferer)
+                    val allCollectedBridgeUrls = mutableListOf<String>()
+                    var wvIdx = 0
+                    while (wvIdx < wvQueue.size && wvVisitedTargets.size < 3) {
+                        val (curWvUrl, curWvRef) = wvQueue[wvIdx++]
+                        if (!wvVisitedTargets.add(curWvUrl)) continue
+                        if (wvIdx > 1) {
+                            trace.appendLine("Following DOM iframe in WebView: $curWvUrl")
+                        }
+                        val passUrls = runCatching {
+                            WebViewStreamBridge.prepare(
+                                context = ctx,
+                                embedUrl = curWvUrl,
+                                trace = trace,
+                                blockedHosts = blockedHosts,
+                                pageReferer = curWvRef
+                            )
+                        }.getOrDefault(emptyList())
+                        passUrls.forEach { u ->
+                            if (!allCollectedBridgeUrls.contains(u)) allCollectedBridgeUrls.add(u)
+                        }
+                        WebViewStreamBridge.getCapturedDomIframes().forEach { domIframe ->
+                            if (!capturedIframes.contains(domIframe)) capturedIframes.add(domIframe)
+                            if (!wvVisitedTargets.contains(domIframe) &&
+                                wvQueue.none { it.first == domIframe } &&
+                                !domIframe.contains("histats", true) &&
+                                !domIframe.contains("google", true)
+                            ) {
+                                wvQueue.add(domIframe to curWvUrl)
+                            }
+                        }
+                        WebViewStreamBridge.getCapturedSubtitles().forEach { subUrl ->
+                            discoveredSubtitles.putIfAbsent(subUrl, "")
+                        }
+                        val hasDirectMediaInPass = passUrls.any { u ->
+                            val cu = u.substringBefore('?').lowercase()
+                            !isSubtitleUrl(u) &&
+                                (cu.endsWith(".m3u8") || cu.endsWith(".mp4") || cu.endsWith(".mpd") ||
+                                    u.contains("dash-mpd", true) || u.contains("/hls/", true) || u.contains("/m3u8", true))
+                        }
+                        if (hasDirectMediaInPass) break
                     }
-                    WebViewStreamBridge.getCapturedSubtitles().forEach { subUrl ->
-                        discoveredSubtitles.putIfAbsent(subUrl, "")
+                    val bridgeUrls = allCollectedBridgeUrls
+                    val wvUa = WebViewStreamBridge.getLastUserAgent()
+                    if (wvUa.isNotBlank()) {
+                        interceptedHeaders["User-Agent"] = wvUa
                     }
 
                     val bridgeApiHeaders = linkedMapOf<String, String>().apply {
@@ -2069,6 +2155,8 @@ class CodeSpectersProvider : MainAPI() {
             return false
         }
         return url.contains("embedmaster", true) ||
+            url.contains("embdmstrplayer", true) ||
+            (!clean.contains("/api/") && Regex("/v[12]/[a-z0-9_-]{16,}/?$", RegexOption.IGNORE_CASE).containsMatchIn(clean)) ||
             clean.contains("/embed/") ||
             clean.contains("/movie/") ||
             clean.contains("/tv/") ||
