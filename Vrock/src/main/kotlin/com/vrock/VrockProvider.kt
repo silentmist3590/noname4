@@ -270,7 +270,12 @@ class VrockProvider : MainAPI() {
                     }
                     candidateUrl.contains(".m3u8", true) -> {
                         try {
-                            val links = M3u8Helper.generateM3u8(name, candidateUrl, "$mainUrl/", streamHeaders())
+                            val links = M3u8Helper.generateM3u8(
+                                source = name,
+                                streamUrl = candidateUrl,
+                                referer = "$mainUrl/",
+                                headers = streamHeaders()
+                            )
                             links.forEach { callback(it); emitted = true }
                             ClipboardLogger.logAndCopy("HLS", "✓ $key: ${links.size} qualities")
                         } catch (_: Throwable) {}
