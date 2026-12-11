@@ -171,13 +171,20 @@ class VrockProvider : MainAPI() {
         val season = if (isTv) Regex("""/tv/\d+/(\d+)/""").find(data)?.groupValues?.get(1)?.toIntOrNull() else null
         val episode = if (isTv) Regex("""/tv/\d+/\d+/(\d+)""").find(data)?.groupValues?.get(1)?.toIntOrNull() else null
 
-        withTimeoutOrNull(8_000L) {
-            val title = try {
+                // Tăng timeout lên 15 giây để kịp gọi cả 2 API phụ đề
+        withTimeoutOrNull(15_000L) {
+            var title: String? = null
+            var year: Int? = null
+            try {
                 val type = if (isTv) "tv" else "movie"
                 val meta = app.get("$tmdbApi/$type/$tmdbId?api_key=$tmdbKey", headers = tmdbHeaders()).parsedSafe<TmdbDetail>()
-                meta?.title ?: meta?.name
-            } catch (_: Throwable) { null }
-            VrockSubtitleFetcher.fetchSubtitles(title, null, subtitleCallback)
+                title = meta?.title ?: meta?.name
+                year = (meta?.releaseDate ?: meta?.firstAirDate)?.take(4)?.toIntOrNull()
+            } catch (t: Throwable) {
+                ClipboardLogger.logAndCopy("SUBS-META", "✗ Không lấy được metadata: ${t.message?.take(60)}")
+            }
+            // Truyền đủ 4 tham số: title, year, tmdbId, callback
+            VrockSubtitleFetcher.fetchSubtitles(title, year, tmdbId, subtitleCallback)
         }
 
         val itemType = if (isTv) "tv" else "movie"
