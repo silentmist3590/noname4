@@ -16,7 +16,7 @@ object VrockSubtitleFetcher {
     private const val OPENSUBTITLES_API_KEY = "OHFlEutMFovpvfcNEgdZ34pPIB2IptP6"
     private const val SUBDL_API_KEY = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"
     // Lấy key miễn phí tại: https://sub.wyzie.io/redeem
-    private const val WYZIE_API_KEY = "YOUR_WYZIE_API_KEY"
+    private const val WYZIE_API_KEY = "wyzie-nqcqvfbyn1usfhn97uzkidw4rzqmvxwh"
 
     private const val MAX_TOTAL = 2 // Tổng số sub tối đa (ưu tiên Việt)
     private const val MAX_DOWNLOAD_ATTEMPTS = 6 // Tránh rate limit OS
