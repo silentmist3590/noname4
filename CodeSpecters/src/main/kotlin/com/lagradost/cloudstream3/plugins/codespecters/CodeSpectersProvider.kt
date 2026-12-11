@@ -137,6 +137,27 @@ private object WebViewStreamBridge {
                     lastButtons.clear()
                     lastUserAgent = ""
                     val pageLatch = CountDownLatch(1)
+                    fun isNoisyAdUrl(u: String): Boolean =
+                        u.contains("palledanswer", true) ||
+                        u.contains("profitablecpmratenetwork", true) ||
+                        u.contains("flushpersist", true) ||
+                        u.contains("realizationnewestfangs", true) ||
+                        u.contains("workdeadlinededicate", true) ||
+                        u.contains("protrafficinspector", true) ||
+                        u.contains("portalfluently", true) ||
+                        u.contains("tynt.com", true) ||
+                        u.contains("dtscout.com", true) ||
+                        u.contains("dtscdn.com", true) ||
+                        u.contains("onaudience.com", true) ||
+                        u.contains("newshinyd.com", true) ||
+                        u.contains("ozlinedsp.com", true) ||
+                        u.contains("mrktmtrcs.net", true) ||
+                        u.contains("histats.com", true) ||
+                        (!embedUrl.contains("codespecters", true) && (
+                            u.contains("doubleclick", true) ||
+                            u.contains("googlesyndication", true) ||
+                            u.contains("cloudflareinsights", true)
+                        ))
 
                     mainHandler.post {
                         runCatching {
@@ -155,27 +176,6 @@ private object WebViewStreamBridge {
                         CookieManager.getInstance().setAcceptCookie(true)
                         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
                         wv.addJavascriptInterface(JsBridge(), "CS4WVBridge")
-                        fun isNoisyAdUrl(u: String): Boolean =
-                            u.contains("palledanswer", true) ||
-                            u.contains("profitablecpmratenetwork", true) ||
-                            u.contains("flushpersist", true) ||
-                            u.contains("realizationnewestfangs", true) ||
-                            u.contains("workdeadlinededicate", true) ||
-                            u.contains("protrafficinspector", true) ||
-                            u.contains("portalfluently", true) ||
-                            u.contains("tynt.com", true) ||
-                            u.contains("dtscout.com", true) ||
-                            u.contains("dtscdn.com", true) ||
-                            u.contains("onaudience.com", true) ||
-                            u.contains("newshinyd.com", true) ||
-                            u.contains("ozlinedsp.com", true) ||
-                            u.contains("mrktmtrcs.net", true) ||
-                            u.contains("histats.com", true) ||
-                            (!embedUrl.contains("codespecters", true) && (
-                                u.contains("doubleclick", true) ||
-                                u.contains("googlesyndication", true) ||
-                                u.contains("cloudflareinsights", true)
-                            ))
                         wv.webChromeClient = object : WebChromeClient() {
                             override fun onCreateWindow(
                                 view: WebView?,
