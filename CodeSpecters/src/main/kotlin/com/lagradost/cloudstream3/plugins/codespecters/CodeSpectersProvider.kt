@@ -67,6 +67,12 @@ private object WebViewStreamBridge {
     private val capturedSubtitles = Collections.synchronizedList(mutableListOf<String>())
     private val capturedApiResponses = ConcurrentHashMap<String, String>()
     fun getCapturedApiResponses(): Map<String, String> = HashMap(capturedApiResponses)
+    private val capturedApiDiagnostics = Collections.synchronizedList(mutableListOf<String>())
+    fun getCapturedApiDiagnostics(): List<String> =
+        synchronized(capturedApiDiagnostics) { capturedApiDiagnostics.toList() }
+    private fun safeApiLogUrl(raw: String): String =
+        raw.substringBefore('?').substringBefore('#')
+            .replace(Regex("/[A-Za-z0-9_-]{40,}"), "/<redacted-token>")
     private val capturedDebugNet = Collections.synchronizedList(mutableListOf<String>())
     private val capturedApiHeaders = ConcurrentHashMap<String, String>()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -122,24 +128,39 @@ private object WebViewStreamBridge {
             }
         }
                 @JavascriptInterface
-        fun onApiResponse(url: String?, body: String?) {
-            if (url.isNullOrBlank() || body.isNullOrBlank()) return
-            if (body.length < 20) return
+        fun onApiResponse(url: String?, body: String?, status: Int, contentType: String?) {
+            if (url.isNullOrBlank()) return
+            val responseBody = body.orEmpty()
+            val safeUrl = safeApiLogUrl(url)
+            if (capturedApiDiagnostics.size < 80) {
+                capturedApiDiagnostics.add(
+                    "JS response: HTTP $status ct=${contentType.orEmpty()} len=${responseBody.length} url=$safeUrl"
+                )
+            }
             if (capturedApiResponses.size >= 30) return
-            // MỞ RỘNG: capture cả resolve.php và sources endpoint
             val shouldCapture = url.contains("/api/", true) ||
                 url.contains("sources", true) ||
-                url.contains("resolve.php", true) ||     // ← THÊM
+                url.contains("resolve.php", true) ||
                 url.contains("stream", true) ||
-                body.contains(".m3u8", true) ||
-                body.contains(".mp4", true) ||
-                body.contains("stream_url", true) ||       // ← THÊM
-                body.contains("\"sources\"", true) ||
-                body.contains("\"url\"", true)
+                responseBody.contains(".m3u8", true) ||
+                responseBody.contains(".mp4", true) ||
+                responseBody.contains("stream_url", true) ||
+                responseBody.contains("\"sources\"", true) ||
+                responseBody.contains("\"url\"", true)
             if (shouldCapture) {
-                val maxLen = if (body.length > 200_000) 200_000 else body.length
-                capturedApiResponses[url] = body.substring(0, maxLen)
-                Log.d("CS4ApiHook", "Captured API response: $url (len=${body.length})")
+                val maxLen = minOf(responseBody.length, 200_000)
+                capturedApiResponses[url] = responseBody.substring(0, maxLen)
+                Log.d("CS4ApiHook", "Captured API response: $safeUrl status=$status ct=${contentType.orEmpty()} len=${responseBody.length}")
+            }
+        }
+
+        @JavascriptInterface
+        fun onWorkerCreated(url: String?, workerType: String?) {
+            if (url.isNullOrBlank()) return
+            if (capturedApiDiagnostics.size < 80) {
+                capturedApiDiagnostics.add(
+                    "Worker created: type=${workerType.orEmpty()} url=${safeApiLogUrl(url)}"
+                )
             }
         }
     }
@@ -159,6 +180,7 @@ private object WebViewStreamBridge {
                     capturedDomIframes.clear()
                     capturedSubtitles.clear()
                     capturedApiResponses.clear()
+                    capturedApiDiagnostics.clear()
                     capturedDebugNet.clear()
                     capturedApiHeaders.clear()
                     lastButtons.clear()
@@ -297,6 +319,14 @@ private object WebViewStreamBridge {
                                     synchronized(capturedUrls) {
                                         if (!capturedUrls.contains(u)) capturedUrls.add(u)
                                     }
+                                    val safeRequestUrl = safeApiLogUrl(u)
+                                    val requestHeaderNames = request?.requestHeaders?.keys
+                                        ?.sorted()?.joinToString(",").orEmpty()
+                                    if (capturedApiDiagnostics.size < 80) {
+                                        capturedApiDiagnostics.add(
+                                            "WebView request: $reqMethod $safeRequestUrl headerNames=[$requestHeaderNames]"
+                                        )
+                                    }
                                     request?.requestHeaders?.forEach { (k, v) ->
                                         if (v.isNotBlank() &&
                                             (k.equals("x-player-key", true) ||
@@ -331,15 +361,17 @@ private object WebViewStreamBridge {
                                     "var oF=window.fetch;if(oF){window.fetch=function(){" +
                                     "var u=(arguments[0]&&arguments[0].url)||arguments[0]||'';" +
                                     "return oF.apply(this,arguments).then(function(r){" +
-                                    "try{if(typeof u==='string'&&(u.indexOf('/api/')!==-1||u.indexOf('sources')!==-1||u.indexOf('stream')!==-1||u.indexOf('resolve.php')!==-1)){r.clone().text().then(function(t){try{window.CS4WVBridge.onApiResponse(u,t);}catch(e){}}).catch(function(){});}}catch(e){}" +
+                                    "try{if(typeof u==='string'&&(u.indexOf('/api/')!==-1||u.indexOf('sources')!==-1||u.indexOf('stream')!==-1||u.indexOf('resolve.php')!==-1)){r.clone().text().then(function(t){try{window.CS4WVBridge.onApiResponse(u,t,r.status,r.headers.get('content-type')||'');}catch(e){}}).catch(function(){});}}catch(e){}" +
                                     "return r;});};}" +
                                     // Hook XHR
                                     "var oX=XMLHttpRequest.prototype.open;" +
                                     "XMLHttpRequest.prototype.open=function(m,u){" +
                                     "var s=this;this.addEventListener('load',function(){" +
-                                    "try{if(typeof u==='string'&&(u.indexOf('/api/')!==-1||u.indexOf('sources')!==-1||u.indexOf('stream')!==-1||u.indexOf('resolve.php')!==-1)){window.CS4WVBridge.onApiResponse(u,s.responseText||'');}}catch(e){}" +
+                                    "try{if(typeof u==='string'&&(u.indexOf('/api/')!==-1||u.indexOf('sources')!==-1||u.indexOf('stream')!==-1||u.indexOf('resolve.php')!==-1)){var t='';try{if(s.responseType===''||s.responseType==='text')t=s.responseText||'';}catch(e){}window.CS4WVBridge.onApiResponse(u,t,s.status,s.getResponseHeader('content-type')||'');}}catch(e){}" +
                                     "});return oX.apply(this,arguments);};" +
-                                    "})();"
+                                    // Observe workers to identify requests that bypass the main-window fetch/XHR hooks.
+                                    "try{var NativeWorker=window.Worker;if(NativeWorker&&!NativeWorker.__cs4Wrapped){var WrappedWorker=function(u,o){try{window.CS4WVBridge.onWorkerCreated(String(u),(o&&o.type)||'classic');}catch(e){}return new NativeWorker(u,o);};WrappedWorker.prototype=NativeWorker.prototype;WrappedWorker.__cs4Wrapped=true;window.Worker=WrappedWorker;}}catch(e){}" +
+                                    "})();"                                    "})();"
                                 try { view?.evaluateJavascript(hookJs, null) } catch (_: Throwable) {}
                             }
 
@@ -596,6 +628,11 @@ private object WebViewStreamBridge {
                     }
                     if (fullPlayerScript.isNotBlank() && domIframes.isEmpty()) {
                         trace.appendLine("WebView inline JS full (${fullPlayerScript.length}): $fullPlayerScript")
+                    }
+                    val apiDiagnostics = getCapturedApiDiagnostics()
+                    if (apiDiagnostics.isNotEmpty()) {
+                        trace.appendLine("WebView API diagnostics (${apiDiagnostics.size}):")
+                        apiDiagnostics.forEach { trace.appendLine("  $it") }
                     }
                     if (capturedApiHeaders.isNotEmpty()) {
                         trace.appendLine("WebView captured API headers: $capturedApiHeaders")
@@ -2110,7 +2147,11 @@ class CodeSpectersProvider : MainAPI() {
                         var targetApiUrl = apiUrl
                         var apiProbe = WebViewStreamBridge.fetchAsync(targetApiUrl, extraHeaders = bridgeApiHeaders)
                         var apiBody = if (apiProbe.bytes.isNotEmpty()) String(apiProbe.bytes, Charsets.UTF_8).replace("\\/", "/") else ""
-                        trace.appendLine("WebView API [${targetApiUrl.removePrefix(mainUrl)}] -> HTTP ${apiProbe.status}: ${apiBody.take(700).replace("\n", " ")}")
+                        val safeApiUrl = targetApiUrl.substringBefore('?').substringBefore('#')
+                            .replace(Regex("/[A-Za-z0-9_-]{40,}"), "/<redacted-token>")
+                        trace.appendLine(
+                            "WebView API [$safeApiUrl] -> HTTP ${apiProbe.status} (ct=${apiProbe.contentType}, len=${apiProbe.bytes.size}, err=${apiProbe.error.orEmpty()}): ${apiBody.take(700).replace("\n", " ")}"
+                        )
                         if ((apiProbe.status == 401 || apiProbe.status == 403) &&
                             (apiBody.contains("Demo key", true) || apiBody.contains("expired", true))
                         ) {
