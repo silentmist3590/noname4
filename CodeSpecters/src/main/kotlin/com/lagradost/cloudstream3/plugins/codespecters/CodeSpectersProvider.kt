@@ -98,6 +98,13 @@ private object WebViewStreamBridge {
             val wv = activeWebView
             activeWebView = null
             if (wv != null) {
+                runCatching {
+                    wv.evaluateJavascript(
+                        "(window.__cs4WorkerInstances||[]).forEach(function(w){try{w.terminate();}catch(e){}});" +
+                            "(window.__cs4WorkerBlobUrls||[]).forEach(function(u){try{URL.revokeObjectURL(u);}catch(e){}});",
+                        null
+                    )
+                }
                 runCatching { wv.stopLoading() }
                 runCatching { wv.onPause() }
                 runCatching { wv.loadUrl("about:blank") }
@@ -399,7 +406,25 @@ private object WebViewStreamBridge {
                                     "if(window.MutationObserver&&document.documentElement){new MutationObserver(__cs4SilenceMedia).observe(document.documentElement,{childList:true,subtree:true});}" +
                                     "}}catch(e){}" +
                                     // Observe workers to identify requests that bypass the main-window fetch/XHR hooks.
-                                    "try{var NativeWorker=window.Worker;if(NativeWorker&&!NativeWorker.__cs4Wrapped){var WrappedWorker=function(u,o){try{window.CS4WVBridge.onWorkerCreated(String(u),(o&&o.type)||'classic');}catch(e){}return new NativeWorker(u,o);};WrappedWorker.prototype=NativeWorker.prototype;WrappedWorker.__cs4Wrapped=true;window.Worker=WrappedWorker;}}catch(e){}" +
+                                    "try{var NativeWorker=window.Worker;if(NativeWorker&&!NativeWorker.__cs4Wrapped){var WrappedWorker=function(u,o){" +
+                                    "var workerUrl=String(u),opts=o||{},launchUrl=workerUrl,bridge=false;" +
+                                    "if(workerUrl.indexOf('blob:')===0&&(!opts.type||opts.type==='classic')){try{" +
+                                    "var prelude=" +
+                                    JSONObject.quote(
+                                        "var __cs4Emit=function(url,status,ct,body){try{if(typeof url==='string'&&(url.indexOf('/api/')!==-1||url.indexOf('sources')!==-1||url.indexOf('resolve.php')!==-1||url.indexOf('stream')!==-1)){self.postMessage({__cs4WorkerApiCapture:1,url:url,status:status||0,contentType:ct||'',body:String(body||'').slice(0,200000)});}}catch(e){};" +
+                                        "var __cs4NativeFetch=self.fetch;if(__cs4NativeFetch&&!self.__cs4FetchWrapped){self.fetch=function(){var a=arguments[0],u=(a&&a.url)||a||'';try{u=String(u);}catch(e){u='';}return __cs4NativeFetch.apply(this,arguments).then(function(r){try{var ct=r.headers&&r.headers.get?r.headers.get('content-type')||'':'';r.clone().text().then(function(t){__cs4Emit(u,r.status,ct,t);}).catch(function(){});}catch(e){}return r;});};self.__cs4FetchWrapped=true;}" +
+                                        "try{var __cs4Open=XMLHttpRequest.prototype.open,__cs4Send=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.open=function(m,u){this.__cs4Url=String(u||'');return __cs4Open.apply(this,arguments);};XMLHttpRequest.prototype.send=function(){var x=this;x.addEventListener('load',function(){try{var t='';if(x.responseType===''||x.responseType==='text')t=x.responseText||'';else if(x.responseType==='json'&&x.response)t=JSON.stringify(x.response);var ct=x.getResponseHeader('content-type')||'';__cs4Emit(x.__cs4Url,x.status,ct,t);}catch(e){}},{once:true});return __cs4Send.apply(this,arguments);};}catch(e){}"
+                                    ) +
+                                    ";" +
+                                    "var source=null;try{var sx=new XMLHttpRequest();sx.open('GET',workerUrl,false);sx.send(null);if((sx.status===0||sx.status===200)&&typeof sx.responseText==='string'&&sx.responseText.length<800000)source=sx.responseText;}catch(e){}" +
+                                    "var wrapped=prelude+(source!==null?'\\n'+source:'\\nimportScripts('+JSON.stringify(workerUrl)+');');" +
+                                    "var proxyUrl=URL.createObjectURL(new Blob([wrapped],{type:'application/javascript'}));launchUrl=proxyUrl;bridge=true;" +
+                                    "window.__cs4WorkerBlobUrls=window.__cs4WorkerBlobUrls||[];window.__cs4WorkerBlobUrls.push(proxyUrl);" +
+                                    "}catch(e){try{window.CS4WVBridge.onWorkerCreated(workerUrl,'classic+capture-setup-failed:'+String(e));}catch(_e){}}}" +
+                                    "var worker=new NativeWorker(launchUrl,o);" +
+                                    "if(bridge){worker.addEventListener('message',function(ev){var d=ev&&ev.data;if(d&&d.__cs4WorkerApiCapture===1){try{ev.stopImmediatePropagation();}catch(e){}try{window.CS4WVBridge.onApiResponse(d.url,d.body,d.status,d.contentType);}catch(e){}}},true);window.__cs4WorkerInstances=window.__cs4WorkerInstances||[];window.__cs4WorkerInstances.push(worker);}" +
+                                    "try{window.CS4WVBridge.onWorkerCreated(workerUrl,bridge?'classic+response-capture':'classic+capture-unavailable');}catch(e){}return worker;};" +
+                                    "WrappedWorker.prototype=NativeWorker.prototype;try{Object.setPrototypeOf(WrappedWorker,NativeWorker);}catch(e){}WrappedWorker.__cs4Wrapped=true;window.Worker=WrappedWorker;}}catch(e){}" +
                                     "})();"
                                 try { view?.evaluateJavascript(hookJs, null) } catch (_: Throwable) {}
                             }
