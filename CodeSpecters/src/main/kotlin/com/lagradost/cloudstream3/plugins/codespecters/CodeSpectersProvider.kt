@@ -91,6 +91,25 @@ private object WebViewStreamBridge {
     fun getCapturedSubtitles(): List<String> = synchronized(capturedSubtitles) { capturedSubtitles.toList() }
     fun getLastUserAgent(): String = lastUserAgent
 
+    // Stop the hidden player completely after extraction so an iframe/ad cannot
+    // continue playing audio behind CloudStream's native player.
+    fun cleanup() {
+        mainHandler.post {
+            val wv = activeWebView
+            activeWebView = null
+            if (wv != null) {
+                runCatching { wv.stopLoading() }
+                runCatching { wv.onPause() }
+                runCatching { wv.loadUrl("about:blank") }
+                runCatching {
+                    (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+                }
+                runCatching { wv.removeAllViews() }
+                runCatching { wv.destroy() }
+            }
+        }
+    }
+
     private class JsBridge {
         @JavascriptInterface
         fun onOk(id: Long, status: Int, ct: String?, range: String?, srv: String?, b64: String?) {
@@ -2441,7 +2460,8 @@ class CodeSpectersProvider : MainAPI() {
             copyLogToClipboard(
                 tag = if (emittedCount == 0 || hasHttpFailure) "loadLinks_ERROR" else "loadLinks_OK",
                 content = trace.toString(),
-                showToastNotice = (emittedCount == 0 || hasHttpFailure)
+                // Confirm every copy; previously successful link extraction hid the toast.
+                showToastNotice = true
             )
 
             emittedCount > 0
@@ -2449,6 +2469,8 @@ class CodeSpectersProvider : MainAPI() {
             trace.appendLine("Exception: ${t.message}")
             copyErrorToClipboard("loadLinks", t, trace.toString())
             throw ErrorLoadingException("CodeSpecters LoadLinks failed: ${t.message}")
+        } finally {
+            WebViewStreamBridge.cleanup()
         }
     }
 
