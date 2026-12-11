@@ -1669,25 +1669,61 @@ class CodeSpectersProvider : MainAPI() {
             val apiQueue = mutableListOf<String>()
             val visitedApi = linkedSetOf<String>()
 
-            fun parseApiJsonBody(body: String, targetStreams: MutableList<String>) {
+            fun parseApiJsonBody(body: String, targetStreams: MutableList<String>): Int {
                 streamRegex.findAll(body).forEach { m ->
                     if (!isSubtitleUrl(m.value) && !discoveredStreams.contains(m.value) && !targetStreams.contains(m.value)) {
                         targetStreams += m.value
                     }
                 }
-                val trimmed = body.trimStart()
-                if (trimmed.startsWith("{")) {
-                    runCatching {
-                        parseApiJsonNode(JSONObject(trimmed), csEmbedOrigin, targetStreams, discoveredStreams, discoveredSubtitles)
+
+                // Accept a normal JSON document first, then fall back to NDJSON/SSE:
+                // one JSON object or array per non-empty line.
+                fun parseJsonRecord(rawText: String): Boolean {
+                    var candidate = rawText.trim().removePrefix("\uFEFF").trim()
+                    if (candidate.startsWith(")]}',")) {
+                        candidate = candidate.substringAfter(',', "").trim()
                     }
-                } else if (trimmed.startsWith("[")) {
-                    runCatching {
-                        parseApiJsonNode(JSONArray(trimmed), csEmbedOrigin, targetStreams, discoveredStreams, discoveredSubtitles)
+                    if (candidate.startsWith("data:", ignoreCase = true)) {
+                        candidate = candidate.substringAfter(':').trim()
+                    }
+                    return when {
+                        candidate.startsWith("{") -> runCatching {
+                            parseApiJsonNode(
+                                JSONObject(candidate),
+                                csEmbedOrigin,
+                                targetStreams,
+                                discoveredStreams,
+                                discoveredSubtitles
+                            )
+                        }.isSuccess
+                        candidate.startsWith("[") -> runCatching {
+                            parseApiJsonNode(
+                                JSONArray(candidate),
+                                csEmbedOrigin,
+                                targetStreams,
+                                discoveredStreams,
+                                discoveredSubtitles
+                            )
+                        }.isSuccess
+                        else -> false
                     }
                 }
-                Regex("https?://[^\\s\"'<>\\\\]+?\\.(?:vtt|srt|ass)(?:\\?[^\\s\"'<>\\\\]*)?", RegexOption.IGNORE_CASE)
+
+                val trimmed = body.removePrefix("\uFEFF").trim()
+                var parsedRecords = 0
+                if ((trimmed.startsWith("{") || trimmed.startsWith("[")) && parseJsonRecord(trimmed)) {
+                    parsedRecords = 1
+                } else {
+                    body.lineSequence().forEach { rawLine ->
+                        if (parseJsonRecord(rawLine)) parsedRecords++
+                    }
+                }
+
+                Regex("https?://[^\\s\\"'<>\\\\]+?\\.(?:vtt|srt|ass)(?:\\?[^\\s\\"'<>\\\\]*)?", RegexOption.IGNORE_CASE)
                     .findAll(body)
                     .forEach { m -> discoveredSubtitles.putIfAbsent(m.value, "") }
+
+                return parsedRecords
             }
 
             if (isCodeSpectersTarget && csApiUrlInitial.isNotBlank()) {
@@ -2079,13 +2115,16 @@ class CodeSpectersProvider : MainAPI() {
                         val apiResMap = WebViewStreamBridge.getCapturedApiResponses()
                         trace.appendLine("Captured API responses: ${apiResMap.size}")
                         apiResMap.forEach { (apiUrl, apiBody) ->
-                            trace.appendLine("API resp [${apiUrl.take(120)}] len=${apiBody.length}: ${apiBody.take(600).replace("\n", " ")}")
+                            val visibleHead = apiBody.removePrefix("\uFEFF").trimStart().take(600).replace("\n", " ")
+                            val nonBlankLines = apiBody.lineSequence().count { it.isNotBlank() }
+                            val firstVisibleCode = apiBody.firstOrNull { !it.isWhitespace() }
+                                ?.let { "U+" + it.code.toString(16).uppercase() } ?: "none"
+                            trace.appendLine("API resp [${apiUrl.take(120)}] len=${apiBody.length}, nonBlankLines=$nonBlankLines, firstVisible=$firstVisibleCode: $visibleHead")
                             val tempStreams = mutableListOf<String>()
-                            // Parse JSON response (có thể chứa stream_url / sources)
+                            // Parse a whole JSON document or newline-delimited JSON records.
                             try {
-                                if (apiBody.trimStart().startsWith("{") || apiBody.trimStart().startsWith("[")) {
-                                    parseApiJsonBody(apiBody, tempStreams)
-                                }
+                                val parsedRecords = parseApiJsonBody(apiBody, tempStreams)
+                                trace.appendLine("  API JSON records parsed=$parsedRecords; candidates=${tempStreams.size}")
                             } catch (t: Throwable) {
                                 trace.appendLine("  parse error: ${t.message}")
                             }
