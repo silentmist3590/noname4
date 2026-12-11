@@ -1576,7 +1576,7 @@ class CodeSpectersProvider : MainAPI() {
                     }.getOrNull()
                     if (apiRes != null) {
                         val body = apiRes.text.replace("\\/", "/")
-                        trace.appendLine("API [${csApiUrl.removePrefix(csEmbedOrigin)}] -> HTTP ${apiRes.code}: ${body.take(900).replace("\n", " ")}")
+                        trace.appendLine("API [${csApiUrl.removePrefix(csEmbedOrigin)}] -> HTTP ${apiRes.code}, len=${body.length}: ${body.take(2500).replace("\n", " ")}")
                         if (apiRes.code in 200..299 && body.isNotBlank()) {
                             parseApiJsonBody(body, discoveredStreams)
                             if (discoveredStreams.isNotEmpty()) break
@@ -1607,7 +1607,7 @@ class CodeSpectersProvider : MainAPI() {
                             app.get(url = csApiUrl, headers = retryHdrs, cookies = activeCookies, timeout = 8L)
                         }.onSuccess { retryRes ->
                             val retryBody = retryRes.text.replace("\\/", "/")
-                            trace.appendLine("API Retry [${csApiUrl.removePrefix(csEmbedOrigin)}] -> HTTP ${retryRes.code}: ${retryBody.take(900).replace("\n", " ")}")
+                            trace.appendLine("API Retry [${csApiUrl.removePrefix(csEmbedOrigin)}] -> HTTP ${retryRes.code}, len=${retryBody.length}: ${retryBody.take(2500).replace("\n", " ")}")
                             if (retryRes.code in 200..299 && retryBody.isNotBlank()) {
                                 parseApiJsonBody(retryBody, discoveredStreams)
                             }
@@ -1771,9 +1771,43 @@ class CodeSpectersProvider : MainAPI() {
             }
 
             if (discoveredStreams.isEmpty()) {
-                val resolverTarget = webViewTargetUrl
-                val skipGenericResolver = resolverTarget.contains("embedmaster", true) ||
-                    resolverTarget.contains("embdmstrplayer", true)
+    // FALLBACK 1: Dùng WebViewStreamBridge để load player thật và bắt m3u8/mp4
+    val ctx = appContext
+    if (ctx != null) {
+        trace.appendLine("API parse empty → trying WebViewStreamBridge on: $webViewTargetUrl")
+        val bridgeUrls = runCatching {
+            WebViewStreamBridge.prepare(
+                context = ctx,
+                embedUrl = webViewTargetUrl,
+                trace = trace,
+                blockedHosts = emptySet(),
+                pageReferer = webViewPageReferer
+            )
+        }.getOrDefault(emptyList())
+        bridgeUrls.forEach { u ->
+            if (!isSubtitleUrl(u) && !discoveredStreams.contains(u) &&
+                !isLikelyEmbedPageUrl(u) &&
+                (u.contains(".m3u8", true) || u.contains(".mp4", true) ||
+                    u.contains(".mpd", true) || u.contains("/api/stream/", true))
+            ) {
+                discoveredStreams += u
+                trace.appendLine("WebViewBridge captured stream: $u")
+            }
+        }
+        WebViewStreamBridge.getCapturedSubtitles().forEach { subUrl ->
+            discoveredSubtitles.putIfAbsent(subUrl, "")
+        }
+        if (discoveredStreams.isNotEmpty()) {
+            trace.appendLine("WebViewBridge found ${discoveredStreams.size} streams")
+        }
+    }
+
+    // FALLBACK 2: WebViewResolver (nếu Bridge không có gì)
+    if (discoveredStreams.isEmpty()) {
+        val resolverTarget = webViewTargetUrl
+        val skipGenericResolver = resolverTarget.contains("embedmaster", true) ||
+            resolverTarget.contains("embdmstrplayer", true)
+        if (skipGenericResolver) {
                 if (skipGenericResolver) {
                     trace.appendLine("Skipping WebViewResolver for interactive embed: $resolverTarget")
                 } else {
@@ -1827,7 +1861,8 @@ class CodeSpectersProvider : MainAPI() {
                     }
                 }
             }
-
+        }
+    }
             trace.appendLine("Discovered streams (${discoveredStreams.size}): ${discoveredStreams.joinToString()}")
 
             val workingDirectCandidates = mutableListOf<Triple<String, String, Pair<String, Map<String, String>>>>()
@@ -2302,70 +2337,114 @@ class CodeSpectersProvider : MainAPI() {
     }
 
     private fun parseApiJsonNode(
-        node: Any?,
-        originRoot: String,
-        targetStreams: MutableList<String>,
-        existingStreams: List<String>,
-        discoveredSubtitles: MutableMap<String, String>,
-        inSubContext: Boolean = false
-    ) {
-        when (node) {
-            is JSONArray -> {
-                for (i in 0 until node.length()) {
-                    parseApiJsonNode(node.opt(i), originRoot, targetStreams, existingStreams, discoveredSubtitles, inSubContext)
+    node: Any?,
+    originRoot: String,
+    targetStreams: MutableList<String>,
+    existingStreams: List<String>,
+    discoveredSubtitles: MutableMap<String, String>,
+    inSubContext: Boolean = false
+) {
+    when (node) {
+        is JSONArray -> {
+            for (i in 0 until node.length()) {
+                parseApiJsonNode(node.opt(i), originRoot, targetStreams, existingStreams, discoveredSubtitles, inSubContext)
+            }
+        }
+        is JSONObject -> {
+            val itemLabel = node.optString("label")
+                .ifBlank { node.optString("lang") }
+                .ifBlank { node.optString("language") }
+                .ifBlank { node.optString("name") }
+                .trim()
+            val looksLikeSubObj = inSubContext ||
+                node.has("srclang") || node.has("lang") || node.has("language") ||
+                node.optString("kind").equals("captions", true) ||
+                node.optString("kind").equals("subtitles", true)
+
+            // MỞ RỘNG: thêm nhiều key phổ biến của VidNext/CodeSpecters API
+            val urlKeys = listOf(
+                "url", "file", "src", "hls", "stream", "master", "playlist",
+                "link", "source", "video", "mp4", "m3u8", "mpd", "proxy",
+                "direct", "embed", "stream_url", "file_url", "hls_url",
+                "video_url", "play_url", "streamUrl", "fileUrl", "hlsUrl",
+                "source_url", "srcUrl", "playbackUrl", "contentUrl"
+            )
+            urlKeys.forEach { key ->
+                val rawVal = node.optString(key).trim()
+                if (rawVal.isBlank() || rawVal == "null" || rawVal == "undefined") return@forEach
+
+                // XỬ LÝ URL RELATIVE: nếu không bắt đầu bằng protocol, ghép với originRoot
+                val absVal = when {
+                    rawVal.startsWith("http://", true) || rawVal.startsWith("https://", true) -> rawVal
+                    rawVal.startsWith("//") -> "https:$rawVal"
+                    rawVal.startsWith("/") && (rawVal.length > 2) -> "${originRoot.trimEnd('/')}$rawVal"
+                    rawVal.startsWith("data:") || rawVal.startsWith("javascript:") ||
+                        rawVal.startsWith("#") || rawVal.startsWith("blob:") -> ""
+                    // URL relative như "api/stream/..." hoặc "cdn/..." hoặc "stream/..."
+                    rawVal.isNotBlank() && rawVal.contains("/") -> "${originRoot.trimEnd('/')}/$rawVal"
+                    else -> ""
+                }
+                if (absVal.isBlank()) return@forEach
+
+                val lowerPath = absVal.substringBefore('?').substringBefore('#').lowercase()
+                val isAsset = lowerPath.endsWith(".jpg") || lowerPath.endsWith(".jpeg") ||
+                    lowerPath.endsWith(".png") || lowerPath.endsWith(".webp") ||
+                    lowerPath.endsWith(".svg") || lowerPath.endsWith(".gif") ||
+                    lowerPath.endsWith(".css") || lowerPath.endsWith(".js") ||
+                    lowerPath.endsWith(".ico") || lowerPath.endsWith(".woff") || lowerPath.endsWith(".woff2")
+                if (isAsset) return@forEach
+
+                if (isSubtitleUrl(absVal) ||
+                    (looksLikeSubObj && !lowerPath.endsWith(".m3u8") && !lowerPath.endsWith(".mp4") && !lowerPath.endsWith(".mpd"))
+                ) {
+                    discoveredSubtitles.putIfAbsent(absVal, itemLabel)
+                } else if (!absVal.contains("/subtitles", true) &&
+                    !existingStreams.contains(absVal) && !targetStreams.contains(absVal)
+                ) {
+                    targetStreams += absVal
+                    android.util.Log.d("CodeSpecters", "Parsed stream from key '$key': $absVal")
                 }
             }
-            is JSONObject -> {
-                val itemLabel = node.optString("label")
-                    .ifBlank { node.optString("lang") }
-                    .ifBlank { node.optString("language") }
-                    .ifBlank { node.optString("name") }
-                    .trim()
-                val looksLikeSubObj = inSubContext ||
-                    node.has("srclang") || node.has("lang") || node.has("language") ||
-                    node.optString("kind").equals("captions", true) ||
-                    node.optString("kind").equals("subtitles", true)
 
-                listOf("url", "file", "src", "hls", "stream", "master", "playlist", "link", "source", "video", "mp4", "m3u8", "mpd", "proxy", "direct", "embed").forEach { key ->
-                    val rawVal = node.optString(key).trim()
-                    if (rawVal.isBlank() || rawVal == "null") return@forEach
+            val subContainerKeys = setOf("subtitles", "tracks", "captions", "subs")
+            val keys = node.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val child = node.opt(k)
+                if (child is JSONObject || child is JSONArray) {
+                    val nextInSub = inSubContext || subContainerKeys.contains(k.lowercase())
+                    parseApiJsonNode(child, originRoot, targetStreams, existingStreams, discoveredSubtitles, nextInSub)
+                } else if (child is String && child.length in 8..2048 &&
+                    (child.contains(".m3u8", true) || child.contains(".mp4", true) ||
+                        child.contains(".mpd", true) || child.startsWith("/api/") ||
+                        child.startsWith("http"))
+                ) {
+                    // XỬ LÝ TRƯỜNG HỢP: value của key bất kỳ là URL string (không nằm trong urlKeys)
                     val absVal = when {
-                        rawVal.startsWith("http://", true) || rawVal.startsWith("https://", true) -> rawVal
-                        rawVal.startsWith("//") -> "https:$rawVal"
-                        rawVal.startsWith("/") && (rawVal.length > 2) -> "${originRoot.trimEnd('/')}$rawVal"
+                        child.startsWith("http://", true) || child.startsWith("https://", true) -> child
+                        child.startsWith("//") -> "https:$child"
+                        child.startsWith("/") -> "${originRoot.trimEnd('/')}$child"
+                        child.contains("/") -> "${originRoot.trimEnd('/')}/$child"
                         else -> ""
                     }
-                    if (absVal.isBlank()) return@forEach
-                    val lowerPath = absVal.substringBefore('?').substringBefore('#').lowercase()
-                    val isAsset = lowerPath.endsWith(".jpg") || lowerPath.endsWith(".jpeg") ||
-                        lowerPath.endsWith(".png") || lowerPath.endsWith(".webp") ||
-                        lowerPath.endsWith(".svg") || lowerPath.endsWith(".gif") ||
-                        lowerPath.endsWith(".css") || lowerPath.endsWith(".js") ||
-                        lowerPath.endsWith(".ico") || lowerPath.endsWith(".woff") || lowerPath.endsWith(".woff2")
-                    if (isAsset) return@forEach
-
-                    if (isSubtitleUrl(absVal) || (looksLikeSubObj && !lowerPath.endsWith(".m3u8") && !lowerPath.endsWith(".mp4") && !lowerPath.endsWith(".mpd"))) {
-                        discoveredSubtitles.putIfAbsent(absVal, itemLabel)
-                    } else if (!absVal.contains("/subtitles", true) &&
-                        !existingStreams.contains(absVal) && !targetStreams.contains(absVal)
+                    if (absVal.isNotBlank() &&
+                        !isSubtitleUrl(absVal) &&
+                        !existingStreams.contains(absVal) &&
+                        !targetStreams.contains(absVal) &&
+                        (absVal.contains(".m3u8", true) ||
+                            absVal.contains(".mp4", true) ||
+                            absVal.contains(".mpd", true) ||
+                            absVal.contains("/api/stream/", true) ||
+                            absVal.contains("/stream/", true))
                     ) {
                         targetStreams += absVal
-                    }
-                }
-
-                val subContainerKeys = setOf("subtitles", "tracks", "captions", "subs")
-                val keys = node.keys()
-                while (keys.hasNext()) {
-                    val k = keys.next()
-                    val child = node.opt(k)
-                    if (child is JSONObject || child is JSONArray) {
-                        val nextInSub = inSubContext || subContainerKeys.contains(k.lowercase())
-                        parseApiJsonNode(child, originRoot, targetStreams, existingStreams, discoveredSubtitles, nextInSub)
+                        android.util.Log.d("CodeSpecters", "Parsed stream from arbitrary key '$k': $absVal")
                     }
                 }
             }
         }
     }
+}
 
     private suspend fun refreshCodeSpectersDemoKey(
         embedUrl: String,
