@@ -2055,6 +2055,41 @@ class CodeSpectersProvider : MainAPI() {
                     if (wvUa.isNotBlank()) {
                         interceptedHeaders["User-Agent"] = wvUa
                     }
+                                        // === FALLBACK: Thử fetch resolve.php qua WebViewStreamBridge với X-EM-Ticket ===
+                    if (discoveredStreams.isEmpty()) {
+                        val xemTicket = interceptedHeaders["X-EM-Ticket"]
+                            ?: interceptedHeaders["x-em-ticket"]
+                        val resolveUrls = bridgeUrls.filter {
+                            it.contains("/v2/api/resolve.php", true)
+                        } + capturedResources.filter {
+                            it.contains("/v2/api/resolve.php", true)
+                        }
+                        trace.appendLine("Fallback resolve.php: ticket=${xemTicket?.take(20) ?: "none"}, targets=${resolveUrls.size}")
+                        if (xemTicket != null && resolveUrls.isNotEmpty()) {
+                            val resolveHeaders = mapOf(
+                                "X-EM-Ticket" to xemTicket,
+                                "X-EM-Player" to "1",
+                                "Origin" to "https://embdmstrplayer.com",
+                                "Referer" to (bridgeUrls.firstOrNull { it.contains("/v2/") } ?: "https://embdmstrplayer.com/")
+                            )
+                            resolveUrls.take(3).forEach { resolveUrl ->
+                                val probe = WebViewStreamBridge.fetchAsync(resolveUrl, extraHeaders = resolveHeaders)
+                                val body = if (probe.bytes.isNotEmpty()) String(probe.bytes, Charsets.UTF_8) else ""
+                                trace.appendLine("Resolve.php [$resolveUrl] -> HTTP ${probe.status}, len=${body.length}: ${body.take(400).replace("\n", " ")}")
+                                if (probe.status in 200..299 && body.isNotBlank()) {
+                                    val tempStreams = mutableListOf<String>()
+                                    try { parseApiJsonBody(body, tempStreams) } catch (_: Throwable) {}
+                                    Regex("https?://[^\\s\"'<>\\\\]+?\\.(?:m3u8|mp4|mpd)(?:\\?[^\\s\"'<>\\\\]*)?", RegexOption.IGNORE_CASE)
+                                        .findAll(body).forEach { m -> if (!tempStreams.contains(m.value)) tempStreams.add(m.value) }
+                                    Regex("https://[a-z0-9-]+\\.workers\\.dev/[^\\s\"'<>\\\\]+?\\.txt(?:\\?[^\\s\"'<>\\\\]*)?", RegexOption.IGNORE_CASE)
+                                        .findAll(body).forEach { m -> if (!tempStreams.contains(m.value)) tempStreams.add(m.value) }
+                                    tempStreams.forEach { s ->
+                                        if (!discoveredStreams.contains(s)) discoveredStreams += s
+                                    }
+                                }
+                            }
+                        }
+                    }
 
                     val bridgeApiHeaders = linkedMapOf<String, String>().apply {
                         if (!playerKey.isNullOrBlank()) put("x-player-key", playerKey!!)
