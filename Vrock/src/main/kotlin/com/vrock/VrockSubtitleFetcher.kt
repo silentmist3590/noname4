@@ -6,155 +6,103 @@ import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.utils.SubtitleHelper
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
 
 object VrockSubtitleFetcher {
 
-    // ⚠️ BẮT BUỘC ĐIỀN API KEY
-    private const val OPENSUBTITLES_API_KEY = "OHFlEutMFovpvfcNEgdZ34pPIB2IptP6" // <-- Thay key của bạn
-    private const val SUBDL_API_KEY = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"                 // <-- Thay key của bạn
+    // ⚠️ ĐIỀN API KEY CỦA BẠN
+    private const val OPENSUBTITLES_API_KEY = "OHFlEutMFovpvfcNEgdZ34pPIB2IptP6"
+    private const val SUBDL_API_KEY = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"
+    // Lấy key miễn phí tại: https://sub.wyzie.io/redeem
+    private const val WYZIE_API_KEY = "YOUR_WYZIE_API_KEY"
 
-    private const val LANGUAGES = "vi,en"
-    private const val MAX_VI = 2
-    private const val MAX_EN = 1
+    private const val MAX_TOTAL = 2 // Tổng số sub tối đa (ưu tiên Việt)
+    private const val MAX_DOWNLOAD_ATTEMPTS = 6 // Tránh rate limit OS
+
+    private data class Candidate(
+        val lang: String,       // "vi" / "en"
+        val source: String,     // "os" / "sdl" / "wyzie"
+        val fileId: Int?,       // cho OS
+        val directUrl: String?, // cho SDL / Wyzie
+        val downloads: Int
+    )
 
     suspend fun fetchSubtitles(
         title: String?,
         year: Int?,
         tmdbId: String?,
+        season: Int?,
+        episode: Int?,
         subtitleCallback: (SubtitleFile) -> Unit
     ) {
-        ClipboardLogger.logAndCopy("SUBS-START", "title=$title | year=$year | tmdbId=$tmdbId")
+        ClipboardLogger.logAndCopy("SUBS-START", "title=$title | year=$year | tmdb=$tmdbId | S${season}E${episode}")
 
-        val osKeyMissing = OPENSUBTITLES_API_KEY.startsWith("YOUR_") || OPENSUBTITLES_API_KEY.isBlank()
-        val sdlKeyMissing = SUBDL_API_KEY.startsWith("YOUR_") || SUBDL_API_KEY.isBlank()
-        
-        if (osKeyMissing && sdlKeyMissing) {
-            ClipboardLogger.logAndCopy("SUBS-ERR", "❌ CHƯA ĐIỀN API KEY — sửa OPENSUBTITLES_API_KEY / SUBDL_API_KEY")
+        val candidates = mutableListOf<Candidate>()
+
+        // 1. OpenSubtitles
+        if (OPENSUBTITLES_API_KEY.isNotBlank() && !OPENSUBTITLES_API_KEY.startsWith("YOUR_")) {
+            candidates.addAll(fetchOpenSubtitles(tmdbId, title, year, season, episode))
+        }
+
+        // 2. SubDL
+        if (SUBDL_API_KEY.isNotBlank() && !SUBDL_API_KEY.startsWith("YOUR_")) {
+            candidates.addAll(fetchSubDL(tmdbId, title, year, season, episode))
+        }
+
+        // 3. Wyzie Subs (tổng hợp nhiều nguồn)
+        if (WYZIE_API_KEY.isNotBlank() && !WYZIE_API_KEY.startsWith("YOUR_")) {
+            candidates.addAll(fetchWyzieSubs(tmdbId, season, episode))
+        }
+
+        if (candidates.isEmpty()) {
+            ClipboardLogger.logAndCopy("SUBS", "❌ Không có candidate nào từ bất kỳ nguồn nào")
             return
         }
-        if (title.isNullOrBlank() && tmdbId.isNullOrBlank()) {
-            ClipboardLogger.logAndCopy("SUBS-ERR", "Không có title và cũng không có tmdbId")
-            return
-        }
 
-        val collected = mutableListOf<Pair<String, String>>()
-        var viCount = 0
-        var enCount = 0
+        // Sắp xếp: Việt trước, Anh sau; cùng lang thì ưu tiên nhiều download
+        candidates.sortWith(compareBy(
+            { if (it.lang == "vi") 0 else 1 },
+            { -it.downloads }
+        ))
+        ClipboardLogger.logAndCopy(
+            "SUBS",
+            "Top 5: " + candidates.take(5).joinToString(" | ") { "${it.lang}(${it.source},dl=${it.downloads})" }
+        )
 
-        // ================== OPENSUBTITLES ==================
-        if (!osKeyMissing) {
-            try {
-                val params = buildString {
-                    append("languages=$LANGUAGES")
-                    if (!tmdbId.isNullOrBlank()) {
-                        append("&tmdb_id=$tmdbId")
-                    } else if (!title.isNullOrBlank()) {
-                        append("&query=${URLEncoder.encode(title, "UTF-8")}")
-                        if (year != null) append("&year=$year")
-                    }
-                }
-                val url = "https://api.opensubtitles.com/api/v1/subtitles?$params"
-                ClipboardLogger.logAndCopy("SUBS-OS", "GET $url")
+        // Chọn tối đa MAX_TOTAL, ưu tiên Việt
+        val selected = mutableListOf<Pair<String, String>>()
+        var osAttempts = 0
 
-                val response = app.get(
-                    url,
-                    headers = mapOf(
-                        "Api-Key" to OPENSUBTITLES_API_KEY,
-                        "User-Agent" to "Vrock v1.0",
-                        "Accept" to "application/json"
-                    )
-                ).text
-                ClipboardLogger.logAndCopy("SUBS-OS", "resp=${response.take(200)}")
+        for (c in candidates) {
+            if (selected.size >= MAX_TOTAL) break
 
-                val dataArray = JSONObject(response).optJSONArray("data")
-                if (dataArray == null) {
-                    ClipboardLogger.logAndCopy("SUBS-OS", "✗ Không có mảng 'data' (response lỗi?)")
-                } else {
-                    ClipboardLogger.logAndCopy("SUBS-OS", "found ${dataArray.length()} results")
-                    for (i in 0 until dataArray.length()) {
-                        if (viCount >= MAX_VI && enCount >= MAX_EN) break
-                        val subObj = dataArray.optJSONObject(i) ?: continue
-                        val attributes = subObj.optJSONObject("attributes") ?: continue
-                        val lang = attributes.optString("language", "").lowercase()
-                        if (lang != "vi" && lang != "en") continue
-                        if (lang == "vi" && viCount >= MAX_VI) continue
-                        if (lang == "en" && enCount >= MAX_EN) continue
-
-                        val files = attributes.optJSONArray("files") ?: continue
-                        if (files.length() == 0) continue
-                        val fileId = files.optJSONObject(0)?.optInt("file_id") ?: continue
-
-                        val downloadUrl = getOpenSubtitlesDownloadUrl(fileId)
-                        if (downloadUrl == null) {
-                            ClipboardLogger.logAndCopy("SUBS-OS", "✗ download fail fileId=$fileId")
-                            continue
-                        }
-                        collected.add(lang to downloadUrl)
-                        if (lang == "vi") viCount++ else enCount++
-                        ClipboardLogger.logAndCopy("SUBS-OS", "✓ $lang (tổng=${collected.size})")
-                    }
-                }
-            } catch (e: Exception) {
-                ClipboardLogger.logAndCopy("SUBS-OS", "✗ Exception: ${e.message?.take(100)}")
-            }
-        }
-
-        // ================== SUBDL ==================
-        if (!sdlKeyMissing) {
-            try {
-                val params = buildString {
-                    append("api_key=$SUBDL_API_KEY")
-                    append("&languages=$LANGUAGES")
-                    if (!tmdbId.isNullOrBlank()) {
-                        append("&tmdb_id=$tmdbId")
-                    } else if (!title.isNullOrBlank()) {
-                        append("&film_name=${URLEncoder.encode(title, "UTF-8")}")
-                        if (year != null) append("&year=$year")
-                    }
-                }
-                val url = "https://api.subdl.com/api/v1/subtitles?$params"
-                ClipboardLogger.logAndCopy("SUBS-SDL", "GET $url")
-
-                val response = app.get(url).text
-                ClipboardLogger.logAndCopy("SUBS-SDL", "resp=${response.take(200)}")
-                val json = JSONObject(response)
-
-                if (!json.optBoolean("status", false)) {
-                    ClipboardLogger.logAndCopy("SUBS-SDL", "✗ status=false (key sai hoặc hết quota)")
-                } else {
-                    val subtitles = json.optJSONArray("subtitles")
-                    if (subtitles == null) {
-                        ClipboardLogger.logAndCopy("SUBS-SDL", "✗ Không có mảng 'subtitles'")
+            val url: String? = when (c.source) {
+                "os" -> {
+                    if (osAttempts >= MAX_DOWNLOAD_ATTEMPTS) {
+                        ClipboardLogger.logAndCopy("SUBS-OS-DL", "⚠ Đã $osAttempts lần, skip")
+                        null
                     } else {
-                        ClipboardLogger.logAndCopy("SUBS-SDL", "found ${subtitles.length()} results")
-                        for (i in 0 until subtitles.length()) {
-                            if (viCount >= MAX_VI && enCount >= MAX_EN) break
-                            val sub = subtitles.optJSONObject(i) ?: continue
-                            val lang = sub.optString("language", "").lowercase()
-                            if (lang != "vi" && lang != "en") continue
-                            if (lang == "vi" && viCount >= MAX_VI) continue
-                            if (lang == "en" && enCount >= MAX_EN) continue
-
-                            val urlPath = sub.optString("url", "")
-                            if (urlPath.isBlank()) continue
-                            val downloadUrl = "https://dl.subdl.com$urlPath"
-                            collected.add(lang to downloadUrl)
-                            if (lang == "vi") viCount++ else enCount++
-                            ClipboardLogger.logAndCopy("SUBS-SDL", "✓ $lang (tổng=${collected.size})")
-                        }
+                        osAttempts++
+                        c.fileId?.let { getOpenSubtitlesDownloadUrl(it) }
                     }
                 }
-            } catch (e: Exception) {
-                ClipboardLogger.logAndCopy("SUBS-SDL", "✗ Exception: ${e.message?.take(100)}")
+                "sdl", "wyzie" -> c.directUrl
+                else -> null
             }
+            if (url == null) continue
+
+            selected.add(c.lang to url)
+            ClipboardLogger.logAndCopy(
+                "SUBS-PICK",
+                "✓ ${c.lang} từ ${c.source} (đã chọn ${selected.size}/$MAX_TOTAL)"
+            )
         }
 
-        val sorted = collected.sortedBy { if (it.first == "vi") 0 else 1 }
-        ClipboardLogger.logAndCopy("SUBS", "→ Emit ${sorted.size} phụ đề")
-
-        sorted.forEach { (lang, url) ->
+        // Emit
+        ClipboardLogger.logAndCopy("SUBS", "→ Emit ${selected.size} phụ đề")
+        selected.forEach { (lang, url) ->
             try {
                 subtitleCallback.invoke(
                     newSubtitleFile(
@@ -169,21 +117,180 @@ object VrockSubtitleFetcher {
         }
     }
 
+    // ================== OPENSUBTITLES ==================
+    private suspend fun fetchOpenSubtitles(
+        tmdbId: String?, title: String?, year: Int?, season: Int?, episode: Int?
+    ): List<Candidate> {
+        val out = mutableListOf<Candidate>()
+        try {
+            val params = buildString {
+                append("languages=vi,en")
+                if (!tmdbId.isNullOrBlank()) append("&tmdb_id=$tmdbId")
+                else if (!title.isNullOrBlank()) {
+                    append("&query=${URLEncoder.encode(title, "UTF-8")}")
+                    if (year != null) append("&year=$year")
+                }
+                if (season != null && episode != null) {
+                    append("&season_number=$season&episode_number=$episode")
+                }
+            }
+            val url = "https://api.opensubtitles.com/api/v1/subtitles?$params"
+            val resp = app.get(
+                url,
+                headers = mapOf(
+                    "Api-Key" to OPENSUBTITLES_API_KEY,
+                    "User-Agent" to "Vrock v1.0",
+                    "Accept" to "application/json"
+                )
+            ).text
+
+            if (!resp.trimStart().startsWith("{")) {
+                ClipboardLogger.logAndCopy("SUBS-OS", "✗ Trả HTML: ${resp.take(80)}")
+                return out
+            }
+            val arr = JSONObject(resp).optJSONArray("data") ?: return out
+            var vi = 0; var en = 0
+            for (i in 0 until arr.length()) {
+                val attr = arr.optJSONObject(i)?.optJSONObject("attributes") ?: continue
+                val lang = attr.optString("language", "").lowercase()
+                if (lang != "vi" && lang != "en") continue
+                val files = attr.optJSONArray("files") ?: continue
+                if (files.length() == 0) continue
+                val fileId = files.optJSONObject(0)?.optInt("file_id") ?: continue
+                val downloads = attr.optInt("download_count", 0)
+                out.add(Candidate(lang, "os", fileId, null, downloads))
+                if (lang == "vi") vi++ else en++
+            }
+            ClipboardLogger.logAndCopy("SUBS-OS", "→ $vi vi, $en en")
+        } catch (e: Exception) {
+            ClipboardLogger.logAndCopy("SUBS-OS", "✗ ${e.message?.take(100)}")
+        }
+        return out
+    }
+
+    // ================== SUBDL ==================
+    private suspend fun fetchSubDL(
+        tmdbId: String?, title: String?, year: Int?, season: Int?, episode: Int?
+    ): List<Candidate> {
+        val out = mutableListOf<Candidate>()
+        try {
+            val params = buildString {
+                append("api_key=$SUBDL_API_KEY")
+                append("&languages=vi,en")
+                if (!tmdbId.isNullOrBlank()) append("&tmdb_id=$tmdbId")
+                else if (!title.isNullOrBlank()) {
+                    append("&film_name=${URLEncoder.encode(title, "UTF-8")}")
+                    if (year != null) append("&year=$year")
+                }
+                if (season != null && episode != null) {
+                    append("&type=tv&season_number=$season&episode_number=$episode")
+                } else append("&type=movie")
+            }
+            val url = "https://api.subdl.com/api/v1/subtitles?$params"
+            val resp = app.get(url).text
+
+            if (!resp.trimStart().startsWith("{")) {
+                ClipboardLogger.logAndCopy("SUBS-SDL", "✗ Trả HTML: ${resp.take(80)}")
+                return out
+            }
+            val json = JSONObject(resp)
+            if (!json.optBoolean("status", false)) {
+                ClipboardLogger.logAndCopy("SUBS-SDL", "✗ status=false")
+                return out
+            }
+            val subs = json.optJSONArray("subtitles") ?: return out
+            var vi = 0; var en = 0
+            for (i in 0 until subs.length()) {
+                val sub = subs.optJSONObject(i) ?: continue
+                val lang = sub.optString("lang", sub.optString("language", "")).lowercase()
+                if (lang != "vi" && lang != "en") continue
+                val rawUrl = sub.optString("url", "")
+                if (rawUrl.isBlank()) continue
+                val fullUrl = if (rawUrl.startsWith("http")) rawUrl else "https://dl.subdl.com$rawUrl"
+                out.add(Candidate(lang, "sdl", null, fullUrl, 0))
+                if (lang == "vi") vi++ else en++
+            }
+            ClipboardLogger.logAndCopy("SUBS-SDL", "→ $vi vi, $en en")
+        } catch (e: Exception) {
+            ClipboardLogger.logAndCopy("SUBS-SDL", "✗ ${e.message?.take(100)}")
+        }
+        return out
+    }
+
+    // ================== WYZIE SUBS ==================
+    private suspend fun fetchWyzieSubs(
+        tmdbId: String?, season: Int?, episode: Int?
+    ): List<Candidate> {
+        val out = mutableListOf<Candidate>()
+        if (tmdbId.isNullOrBlank()) {
+            ClipboardLogger.logAndCopy("SUBS-WYZIE", "✗ Cần tmdbId để tìm")
+            return out
+        }
+        try {
+            val params = buildString {
+                append("key=$WYZIE_API_KEY")
+                append("&id=$tmdbId")
+                append("&language=vi,en")
+                if (season != null && episode != null) {
+                    append("&season=$season&episode=$episode")
+                }
+            }
+            val url = "https://sub.wyzie.io/search?$params"
+            ClipboardLogger.logAndCopy("SUBS-WYZIE", "GET $url")
+
+            val resp = app.get(url).text
+            if (!resp.trimStart().startsWith("[")) {
+                ClipboardLogger.logAndCopy("SUBS-WYZIE", "✗ Trả về không phải JSON array: ${resp.take(100)}")
+                return out
+            }
+            val arr = JSONArray(resp)
+            var vi = 0; var en = 0
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val lang = obj.optString("language", "").lowercase()
+                if (lang != "vi" && lang != "en") continue
+                val directUrl = obj.optString("url", "")
+                if (directUrl.isBlank()) continue
+                val downloads = obj.optInt("downloadCount", 0)
+                out.add(Candidate(lang, "wyzie", null, directUrl, downloads))
+                if (lang == "vi") vi++ else en++
+            }
+            ClipboardLogger.logAndCopy("SUBS-WYZIE", "→ $vi vi, $en en")
+        } catch (e: Exception) {
+            ClipboardLogger.logAndCopy("SUBS-WYZIE", "✗ ${e.message?.take(100)}")
+        }
+        return out
+    }
+
+    // ================== DOWNLOAD OS ==================
     private suspend fun getOpenSubtitlesDownloadUrl(fileId: Int): String? {
         return try {
             val body = """{"file_id": $fileId}"""
-            val response = app.post(
+            val resp = app.post(
                 "https://api.opensubtitles.com/api/v1/download",
                 headers = mapOf(
                     "Api-Key" to OPENSUBTITLES_API_KEY,
                     "Content-Type" to "application/json",
+                    "Accept" to "application/json",
                     "User-Agent" to "Vrock v1.0"
                 ),
                 requestBody = body.toRequestBody("application/json".toMediaType())
             ).text
-            JSONObject(response).optString("link", null)
+
+            if (!resp.trimStart().startsWith("{")) {
+                ClipboardLogger.logAndCopy("SUBS-OS-DL", "✗ Không phải JSON: ${resp.take(80)}")
+                return null
+            }
+            val json = JSONObject(resp)
+            val link = json.optString("link", "")
+            if (link.isBlank()) {
+                val msg = json.optString("message", json.optString("error", ""))
+                ClipboardLogger.logAndCopy("SUBS-OS-DL", "✗ Không có link. msg=$msg")
+                return null
+            }
+            link
         } catch (e: Exception) {
-            ClipboardLogger.logAndCopy("SUBS-OS-DL", "✗ ${e.message?.take(60)}")
+            ClipboardLogger.logAndCopy("SUBS-OS-DL", "✗ ${e.message?.take(80)}")
             null
         }
     }
