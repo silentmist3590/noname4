@@ -500,9 +500,13 @@ private object WebViewStreamBridge {
                                     !u.contains("tropascdn", true) &&
                                     !cu.endsWith(".vtt") && !cu.endsWith(".srt") &&
                                     (cu.endsWith(".m3u8") || cu.endsWith(".mp4") || cu.endsWith(".mpd") ||
-                                        u.contains("hakunaymatata", true) || u.contains("dash-mpd", true) || u.contains("nextclickcdn", true))
+                                         cu.endsWith(".txt") || cu.endsWith(".php") ||
+                                         u.contains("workers.dev", true) ||
+                                         u.contains("hakunaymatata", true) ||
+                                         u.contains("dash-mpd", true) ||
+                                         u.contains("nextclickcdn", true))
+                                   }
                             }
-                        }
                         if (hasNonBlockedVideo) break
                         attempt++
                     }
@@ -2070,25 +2074,28 @@ class CodeSpectersProvider : MainAPI() {
                     }
 
                     bridgeUrls.filter {
-                        val lowerPath = it.substringBefore('?').substringBefore('#').lowercase()
-                        val isStaticAsset = lowerPath.endsWith(".js") || lowerPath.endsWith(".css") ||
-                            lowerPath.endsWith(".json") || lowerPath.endsWith(".png") ||
-                            lowerPath.endsWith(".jpg") || lowerPath.endsWith(".jpeg") ||
-                            lowerPath.endsWith(".svg") || lowerPath.endsWith(".ico") ||
-                            lowerPath.endsWith(".woff") || lowerPath.endsWith(".woff2") ||
-                            lowerPath.endsWith(".html")
-                        !isSubtitleUrl(it) && !isStaticAsset &&
-                            (Regex("\\.(m3u8|mp4|mpd)(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(it) ||
-                                it.contains("dash-mpd", true) ||
-                                it.contains("/m3u8", true) ||
-                                it.contains("/hls/", true) ||
-                                it.contains("playlist", true) ||
-                                it.contains("hakunaymatata", true) ||
-                                it.contains("nextclickcdn", true)) &&
-                            !discoveredStreams.contains(it) &&
-                            !extraStreamsFromBridge.contains(it)
+                         val lowerPath = it.substringBefore('?').substringBefore('#').lowercase()
+                         val isStaticAsset = lowerPath.endsWith(".js") || lowerPath.endsWith(".css") ||
+                             lowerPath.endsWith(".json") || lowerPath.endsWith(".png") ||
+                             lowerPath.endsWith(".jpg") || lowerPath.endsWith(".jpeg") ||
+                             lowerPath.endsWith(".svg") || lowerPath.endsWith(".ico") ||
+                             lowerPath.endsWith(".woff") || lowerPath.endsWith(".woff2") ||
+                             lowerPath.endsWith(".html")
+    // MỞ RỘNG: chấp nhận .txt, .php, workers.dev, hakunaymatata, nextclickcdn
+                         val isMediaLike = Regex("\\.(m3u8|mp4|mpd|txt|php)(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(it) ||
+                             it.contains("dash-mpd", true) ||
+                             it.contains("/m3u8", true) ||
+                             it.contains("/hls/", true) ||
+                             it.contains("playlist", true) ||
+                             it.contains("hakunaymatata", true) ||
+                             it.contains("nextclickcdn", true) ||
+                             it.contains("workers.dev", true) ||
+                             it.contains("/embed/api/", true)
+                         !isSubtitleUrl(it) && !isStaticAsset && isMediaLike &&
+                             !discoveredStreams.contains(it) &&
+                             !extraStreamsFromBridge.contains(it)
                     }.forEach { extraUrl ->
-                        extraStreamsFromBridge += extraUrl
+                         extraStreamsFromBridge += extraUrl
                     }
 
                     val effectiveKey = bridgeApiHeaders["x-player-key"] ?: playerKey
@@ -2137,49 +2144,84 @@ class CodeSpectersProvider : MainAPI() {
             workingDirectCandidates.forEach { (streamUrl, label, refAndHdrs) ->
                 val (workingReferer, workingHeaders) = refAndHdrs
                 val cleanExtraHeaders = workingHeaders.filterKeys { !it.equals("Referer", ignoreCase = true) }
-                val isHls = streamUrl.contains(".m3u8", ignoreCase = true) || detectedHlsUrls.contains(streamUrl)
-                val isDash = !isHls && (streamUrl.contains(".mpd", ignoreCase = true) || capturedMpdBodies.containsKey(streamUrl))
+                val lowerUrl = streamUrl.substringBefore('?').lowercase()
+                val hasM3u8 = streamUrl.contains(".m3u8", ignoreCase = true) || detectedHlsUrls.contains(streamUrl)
+                val hasMp4 = lowerUrl.endsWith(".mp4")
+                val hasMpd = lowerUrl.endsWith(".mpd") || capturedMpdBodies.containsKey(streamUrl)
+    // URL không rõ loại: .txt, .php, workers.dev...
+                val unknownType = !hasM3u8 && !hasMp4 && !hasMpd
 
-                if (isHls) {
-                    emittedCount += emitM3u8WithQualities(
-                        sourceLabel = label,
+                if (hasM3u8) {
+                   emittedCount += emitM3u8WithQualities(
+                   sourceLabel = label,
+                   masterUrl = streamUrl,
+                   refererUrl = workingReferer,
+                   playbackHeaders = workingHeaders,
+                   cleanExtraHeaders = cleanExtraHeaders,
+                   callback = callback
+                   )
+                } else if (hasMpd) {
+                   val mpdBody = capturedMpdBodies[streamUrl].orEmpty()
+                   val mpdPointsToDeadCdn = mpdBody.contains("nextclickcdn", ignoreCase = true)
+                   val needsCookieProxy = mpdPointsToDeadCdn || cleanExtraHeaders.containsKey("Cookie")
+                   if (needsCookieProxy) {
+                      emitDashProxyLink(label, streamUrl, workingHeaders, callback)
+                      emittedCount++
+                   if (!mpdPointsToDeadCdn) {
+                      emitDashDirectLink(label, streamUrl, workingReferer, cleanExtraHeaders, callback)
+                      emittedCount++
+                   }
+                   } else {
+                      emitDashDirectLink(label, streamUrl, workingReferer, cleanExtraHeaders, callback)
+                      emittedCount++
+                   }
+                } else if (unknownType) {
+        // URL .txt / .php / workers.dev → có thể là HLS ẩn hoặc MP4 trực tiếp
+        // Emit cả 2 loại để ExoPlayer tự thử
+                    val hlsOk = try {
+                        emitM3u8WithQualities(
+                        sourceLabel = "$label [HLS]",
                         masterUrl = streamUrl,
                         refererUrl = workingReferer,
                         playbackHeaders = workingHeaders,
                         cleanExtraHeaders = cleanExtraHeaders,
                         callback = callback
-                    )
-                } else if (isDash) {
-                    val mpdBody = capturedMpdBodies[streamUrl].orEmpty()
-                    val mpdPointsToDeadCdn = mpdBody.contains("nextclickcdn", ignoreCase = true)
-                    val needsCookieProxy = mpdPointsToDeadCdn || cleanExtraHeaders.containsKey("Cookie")
-                    if (needsCookieProxy) {
-                        // Proxy trước để đảm bảo Cookie: Edge-Cache-Cookie được gửi kèm mọi segment và sửa BaseURL tương đối
-                        emitDashProxyLink(label, streamUrl, workingHeaders, callback)
-                        emittedCount++
-                        if (!mpdPointsToDeadCdn) {
-                            emitDashDirectLink(label, streamUrl, workingReferer, cleanExtraHeaders, callback)
-                            emittedCount++
-                        }
-                    } else {
-                        emitDashDirectLink(label, streamUrl, workingReferer, cleanExtraHeaders, callback)
-                        emittedCount++
-                    }
-                } else {
-                    callback.invoke(
+                        )
+                    } catch (_: Throwable) { 0 }
+                        emittedCount += hlsOk
+
+        // Emit MP4 fallback — ExoPlayer sẽ thử nếu HLS fail
+                    try {
+                        callback.invoke(
                         newExtractorLink(
-                            source = label,
-                            name = "$label [Direct]",
-                            url = streamUrl,
-                            type = ExtractorLinkType.VIDEO
-                        ) {
+                              source = label,
+                              name = "$label [MP4 Fallback]",
+                              url = streamUrl,
+                             type = ExtractorLinkType.VIDEO
+                         ) {
+                         this.referer = workingReferer
+                         this.headers = cleanExtraHeaders
+                         this.quality = Qualities.Unknown.value
+                         }
+                       )
+                       emittedCount++
+                     } catch (_: Throwable) {}
+                  } else {
+        // MP4 hoặc loại khác
+                      callback.invoke(
+                      newExtractorLink(
+                          source = label,
+                          name = "$label [Direct]",
+                          url = streamUrl,
+                          type = if (hasMp4) ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
+                          ) {
                             this.referer = workingReferer
                             this.headers = cleanExtraHeaders
                             this.quality = Qualities.Unknown.value
-                        }
-                    )
-                    emittedCount++
-                }
+                          }
+                        )
+                        emittedCount++
+                  }
             }
 
             if (emittedCount == 0 && workingProxyCandidates.isNotEmpty()) {
