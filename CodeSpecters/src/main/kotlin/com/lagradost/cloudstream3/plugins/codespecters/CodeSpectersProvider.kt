@@ -369,6 +369,16 @@ private object WebViewStreamBridge {
                                     "var s=this;this.addEventListener('load',function(){" +
                                     "try{if(typeof u==='string'&&(u.indexOf('/api/')!==-1||u.indexOf('sources')!==-1||u.indexOf('stream')!==-1||u.indexOf('resolve.php')!==-1)){var t='';try{if(s.responseType===''||s.responseType==='text')t=s.responseText||'';}catch(e){}window.CS4WVBridge.onApiResponse(u,t,s.status,s.getResponseHeader('content-type')||'');}}catch(e){}" +
                                     "});return oX.apply(this,arguments);};" +
+                                    // Mute and pause all media in the hidden embed WebView.
+                                    "var __cs4SilenceMedia=function(){try{document.querySelectorAll('video,audio').forEach(function(m){try{m.pause();m.muted=true;m.volume=0;m.autoplay=false;}catch(e){}});}catch(e){}};" +
+                                    "window.__cs4SilenceMedia=__cs4SilenceMedia;__cs4SilenceMedia();" +
+                                    "try{if(!window.__cs4MediaMuteInstalled){window.__cs4MediaMuteInstalled=true;" +
+                                    "var __cs4MediaProto=window.HTMLMediaElement&&HTMLMediaElement.prototype;" +
+                                    "if(__cs4MediaProto&&!__cs4MediaProto.__cs4MuteWrapped){var __cs4OriginalPlay=__cs4MediaProto.play;" +
+                                    "__cs4MediaProto.play=function(){try{this.muted=true;this.volume=0;}catch(e){}return __cs4OriginalPlay.apply(this,arguments);};" +
+                                    "__cs4MediaProto.__cs4MuteWrapped=true;}" +
+                                    "if(window.MutationObserver&&document.documentElement){new MutationObserver(__cs4SilenceMedia).observe(document.documentElement,{childList:true,subtree:true});}" +
+                                    "}}catch(e){}" +
                                     // Observe workers to identify requests that bypass the main-window fetch/XHR hooks.
                                     "try{var NativeWorker=window.Worker;if(NativeWorker&&!NativeWorker.__cs4Wrapped){var WrappedWorker=function(u,o){try{window.CS4WVBridge.onWorkerCreated(String(u),(o&&o.type)||'classic');}catch(e){}return new NativeWorker(u,o);};WrappedWorker.prototype=NativeWorker.prototype;WrappedWorker.__cs4Wrapped=true;window.Worker=WrappedWorker;}}catch(e){}" +
                                     "})();"
@@ -376,6 +386,9 @@ private object WebViewStreamBridge {
                             }
 
                             override fun onPageFinished(view: WebView?, url: String?) {
+                                try {
+                                    view?.evaluateJavascript("window.__cs4SilenceMedia&&window.__cs4SilenceMedia();", null)
+                                } catch (_: Throwable) {}
                                 pageLatch.countDown()
                             }
                         }
@@ -586,7 +599,12 @@ private object WebViewStreamBridge {
 
                     mainHandler.post {
                         runCatching {
-                            activeWebView?.evaluateJavascript("document.querySelectorAll('video').forEach(function(v){v.pause();});", null)
+                            activeWebView?.evaluateJavascript(
+                                "(function(){try{if(window.__cs4SilenceMedia){window.__cs4SilenceMedia();}" +
+                                    "document.querySelectorAll('video,audio').forEach(function(m){try{m.pause();m.muted=true;m.volume=0;}catch(e){}});" +
+                                    "}catch(e){}})();",
+                                null
+                            )
                         }
                     }
 
@@ -2343,7 +2361,21 @@ class CodeSpectersProvider : MainAPI() {
             }
 
             val fallbackPlayableCandidates = failedCandidates.filter { (candUrl, _, _) ->
-                !isLikelyEmbedPageUrl(candUrl)
+                val cleanCandidate = candUrl.substringBefore('?').substringBefore('#').lowercase()
+                val host = Regex("https?://([^/:?#]+)", RegexOption.IGNORE_CASE)
+                    .find(candUrl)?.groupValues?.getOrNull(1)?.lowercase().orEmpty()
+                val unverifiedWorkerText = host.endsWith(".workers.dev") && cleanCandidate.endsWith(".txt")
+                !isLikelyEmbedPageUrl(candUrl) &&
+                    !unverifiedWorkerText &&
+                    !cleanCandidate.endsWith(".txt")
+            }
+            failedCandidates.filter { (candUrl, _, _) ->
+                val cleanCandidate = candUrl.substringBefore('?').substringBefore('#').lowercase()
+                val host = Regex("https?://([^/:?#]+)", RegexOption.IGNORE_CASE)
+                    .find(candUrl)?.groupValues?.getOrNull(1)?.lowercase().orEmpty()
+                host.endsWith(".workers.dev") && cleanCandidate.endsWith(".txt")
+            }.forEach { (candUrl, _, _) ->
+                trace.appendLine("Skipped unverified workers.dev text endpoint; not exposing it to ExoPlayer: ${candUrl.substringBefore('?').take(160)}")
             }
             if (emittedCount == 0 && fallbackPlayableCandidates.isNotEmpty()) {
                 hasHttpFailure = true
@@ -2565,11 +2597,10 @@ class CodeSpectersProvider : MainAPI() {
             clean.endsWith(".mp4") || clean.endsWith(".m4v") ||
                 clean.endsWith(".webm") || clean.endsWith(".mkv")
             ) && (type == "application/octet-stream" || isVideoMime)
-        val isWorkerTextStream = clean.endsWith(".txt") &&
-            Regex("https?://([a-z0-9-]+\\.)?workers\\.dev", RegexOption.IGNORE_CASE).containsMatchIn(url) &&
-            body.isNotBlank() && !text.startsWith("{") && !text.startsWith("[")
+        // Generic workers.dev .txt content is not a playable stream by itself.
+        // HLS/DASH signatures and real video MIME types are recognized above.
 
-        return isHls || isDash || isVideoMime || isBinaryVideoFile || isWorkerTextStream
+        return isHls || isDash || isVideoMime || isBinaryVideoFile
     }
 
     private fun isLikelyEmbedPageUrl(url: String): Boolean {
@@ -3208,16 +3239,31 @@ class CodeSpectersProvider : MainAPI() {
     private fun copyLogToClipboard(tag: String, content: String, showToastNotice: Boolean = false) {
         val report = "[CS4 CodeSpecters] [$tag]\n$content"
         Log.d(LOG_TAG, report)
-        val ctx = appContext ?: return
+        val ctx = appContext
+        if (ctx == null) {
+            Log.e(LOG_TAG, "Clipboard copy skipped: appContext is null for [$tag]")
+            return
+        }
         Handler(Looper.getMainLooper()).post {
-            runCatching {
+            try {
                 val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                clipboard?.setPrimaryClip(ClipData.newPlainText("CS4_Log", report))
-                if (showToastNotice) {
-                    Toast.makeText(ctx, "CS4: Đã copy log [$tag] vào Clipboard", Toast.LENGTH_SHORT).show()
+                if (clipboard == null) {
+                    Log.e(LOG_TAG, "Clipboard copy failed: ClipboardManager unavailable for [$tag]")
+                    if (showToastNotice) {
+                        Toast.makeText(ctx, "CS4: Không truy cập được Clipboard", Toast.LENGTH_LONG).show()
+                    }
+                    return@post
                 }
-            }.onFailure { err ->
-                Log.e(LOG_TAG, "Clipboard copy failed", err)
+                clipboard.setPrimaryClip(ClipData.newPlainText("CS4_Log", report))
+                Log.i(LOG_TAG, "Clipboard copy completed: tag=$tag, chars=${report.length}")
+                if (showToastNotice) {
+                    Toast.makeText(ctx, "CS4: Đã copy log [$tag] vào Clipboard", Toast.LENGTH_LONG).show()
+                }
+            } catch (err: Throwable) {
+                Log.e(LOG_TAG, "Clipboard copy failed for [$tag]", err)
+                if (showToastNotice) {
+                    Toast.makeText(ctx, "CS4: Copy log thất bại - xem Logcat", Toast.LENGTH_LONG).show()
+                }
             }
         }
     }
