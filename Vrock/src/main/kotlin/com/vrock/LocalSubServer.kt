@@ -5,10 +5,6 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 
-/**
- * HTTP server nhỏ trên 127.0.0.1 để phục vụ phụ đề đã giải nén cho player.
- * Tránh việc player phải đọc file nén .gz/.zip (gây crash).
- */
 object LocalSubServer {
     private var server: ServerSocket? = null
     @Volatile private var port: Int = 0
