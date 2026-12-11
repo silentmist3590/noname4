@@ -1719,7 +1719,7 @@ class CodeSpectersProvider : MainAPI() {
                     }
                 }
 
-                Regex("https?://[^\\s\\"'<>\\\\]+?\\.(?:vtt|srt|ass)(?:\\?[^\\s\\"'<>\\\\]*)?", RegexOption.IGNORE_CASE)
+                Regex("https?://[^\\s\"'<>\\\\]+?\\.(?:vtt|srt|ass)(?:\\?[^\\s\"'<>\\\\]*)?", RegexOption.IGNORE_CASE)
                     .findAll(body)
                     .forEach { m -> discoveredSubtitles.putIfAbsent(m.value, "") }
 
