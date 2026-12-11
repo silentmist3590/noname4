@@ -2009,7 +2009,7 @@ class CodeSpectersProvider : MainAPI() {
                                 if (!tempStreams.contains(u)) tempStreams.add(u)
                             }
                             tempStreams.forEach { streamUrl ->
-                                if (!isSubtitleUrl(streamUrl) &&
+                                if (isLikelyMediaUrl(streamUrl) &&
                                     !isLikelyEmbedPageUrl(streamUrl) &&
                                     !discoveredStreams.contains(streamUrl)
                                 ) {
@@ -2052,17 +2052,22 @@ class CodeSpectersProvider : MainAPI() {
                     if (wvUa.isNotBlank()) {
                         interceptedHeaders["User-Agent"] = wvUa
                     }
-                                        // === FALLBACK: Thử fetch resolve.php qua WebViewStreamBridge với X-EM-Ticket ===
+                                        val bridgeApiHeaders = linkedMapOf<String, String>().apply {
+                        if (!playerKey.isNullOrBlank()) put("x-player-key", playerKey!!)
+                        putAll(WebViewStreamBridge.getCapturedApiHeaders())
+                    }
+
+                    // Use the ticket observed on the normal WebView request.
+                    val resolvedMediaUrls = mutableListOf<String>()
                     if (discoveredStreams.isEmpty()) {
-                        val xemTicket = interceptedHeaders["X-EM-Ticket"]
-                            ?: interceptedHeaders["x-em-ticket"]
-                        val resolveUrls = bridgeUrls.filter {
+                        val xemTicket = bridgeApiHeaders.entries
+                            .firstOrNull { it.key.equals("X-EM-Ticket", ignoreCase = true) }
+                            ?.value
+                        val resolveUrls = (bridgeUrls + capturedResources).filter {
                             it.contains("/v2/api/resolve.php", true)
-                        } + capturedResources.filter {
-                            it.contains("/v2/api/resolve.php", true)
-                        }
-                        trace.appendLine("Fallback resolve.php: ticket=${xemTicket?.take(20) ?: "none"}, targets=${resolveUrls.size}")
-                        if (xemTicket != null && resolveUrls.isNotEmpty()) {
+                        }.distinct()
+                        trace.appendLine("Fallback resolve.php: ticketCaptured=${!xemTicket.isNullOrBlank()}, targets=${resolveUrls.size}")
+                        if (!xemTicket.isNullOrBlank() && resolveUrls.isNotEmpty()) {
                             val resolveHeaders = mapOf(
                                 "X-EM-Ticket" to xemTicket,
                                 "X-EM-Player" to "1",
@@ -2072,29 +2077,27 @@ class CodeSpectersProvider : MainAPI() {
                             resolveUrls.take(3).forEach { resolveUrl ->
                                 val probe = WebViewStreamBridge.fetchAsync(resolveUrl, extraHeaders = resolveHeaders)
                                 val body = if (probe.bytes.isNotEmpty()) String(probe.bytes, Charsets.UTF_8) else ""
-                                trace.appendLine("Resolve.php [$resolveUrl] -> HTTP ${probe.status}, len=${body.length}: ${body.take(400).replace("\n", " ")}")
+                                trace.appendLine("Resolve.php [${resolveUrl.substringBefore('?')}] -> HTTP ${probe.status}, len=${body.length}: ${body.take(400).replace("\\n", " ")}")
                                 if (probe.status in 200..299 && body.isNotBlank()) {
                                     val tempStreams = mutableListOf<String>()
-                                    try { parseApiJsonBody(body, tempStreams) } catch (_: Throwable) {}
+                                    try { parseApiJsonBody(body, tempStreams) } catch (err: Throwable) {
+                                        trace.appendLine("Resolve.php JSON parse error: ${err.message}")
+                                    }
                                     Regex("https?://[^\\s\"'<>\\\\]+?\\.(?:m3u8|mp4|mpd)(?:\\?[^\\s\"'<>\\\\]*)?", RegexOption.IGNORE_CASE)
                                         .findAll(body).forEach { m -> if (!tempStreams.contains(m.value)) tempStreams.add(m.value) }
                                     Regex("https://[a-z0-9-]+\\.workers\\.dev/[^\\s\"'<>\\\\]+?\\.txt(?:\\?[^\\s\"'<>\\\\]*)?", RegexOption.IGNORE_CASE)
                                         .findAll(body).forEach { m -> if (!tempStreams.contains(m.value)) tempStreams.add(m.value) }
-                                    tempStreams.forEach { s ->
-                                        if (!discoveredStreams.contains(s)) discoveredStreams += s
+                                    tempStreams.filter { isLikelyMediaUrl(it) }.forEach { mediaUrl ->
+                                        if (!resolvedMediaUrls.contains(mediaUrl)) resolvedMediaUrls += mediaUrl
+                                        trace.appendLine("Resolve.php returned media candidate: ${mediaUrl.take(160)}")
                                     }
                                 }
                             }
                         }
                     }
 
-                    val bridgeApiHeaders = linkedMapOf<String, String>().apply {
-                        if (!playerKey.isNullOrBlank()) put("x-player-key", playerKey!!)
-                        putAll(WebViewStreamBridge.getCapturedApiHeaders())
-                    }
-
                     // Đọc JSON của các endpoint /api/ hoặc /sources qua same-origin fetch
-                    val extraStreamsFromBridge = mutableListOf<String>()
+                    val extraStreamsFromBridge = resolvedMediaUrls.toMutableList()
                     val wvOrigin = Regex("https?://[^/]+").find(webViewTargetUrl)?.value.orEmpty()
                     val allBridgeApiTargets = (bridgeUrls.filter {
                         it.startsWith("$mainUrl/api/", ignoreCase = true) ||
@@ -2127,27 +2130,10 @@ class CodeSpectersProvider : MainAPI() {
                     }
 
                     bridgeUrls.filter {
-                         val lowerPath = it.substringBefore('?').substringBefore('#').lowercase()
-                         val isStaticAsset = lowerPath.endsWith(".js") || lowerPath.endsWith(".css") ||
-                             lowerPath.endsWith(".json") || lowerPath.endsWith(".png") ||
-                             lowerPath.endsWith(".jpg") || lowerPath.endsWith(".jpeg") ||
-                             lowerPath.endsWith(".svg") || lowerPath.endsWith(".ico") ||
-                             lowerPath.endsWith(".woff") || lowerPath.endsWith(".woff2") ||
-                             lowerPath.endsWith(".html")
-    // MỞ RỘNG: chấp nhận .txt, .php, workers.dev, hakunaymatata, nextclickcdn
-                         val isMediaLike = Regex("\\.(m3u8|mp4|mpd|txt|php)(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(it) ||
-                             it.contains("dash-mpd", true) ||
-                             it.contains("/m3u8", true) ||
-                             it.contains("/hls/", true) ||
-                             it.contains("playlist", true) ||
-                             it.contains("hakunaymatata", true) ||
-                             it.contains("nextclickcdn", true) ||
-                             it.contains("workers.dev", true) ||
-                             it.contains("/embed/api/", true)
-                         !isSubtitleUrl(it) && !isStaticAsset && isMediaLike &&
+                         isLikelyMediaUrl(it) &&
                              !discoveredStreams.contains(it) &&
                              !extraStreamsFromBridge.contains(it)
-                    }.forEach { extraUrl ->
+                     }.forEach { extraUrl ->
                          extraStreamsFromBridge += extraUrl
                     }
 
@@ -2182,10 +2168,12 @@ class CodeSpectersProvider : MainAPI() {
                             trace.appendLine(
                                 "WebView fetch(stream) -> HTTP ${wvProbe.status} (srv=${wvProbe.server}, ct=${wvProbe.contentType}, len=${wvProbe.bytes.size}$wvErrPart)"
                             )
-                            if (wvProbe.status in 200..299 && wvProbe.bytes.isNotEmpty()) {
+                            val wvBody = if (wvProbe.bytes.isNotEmpty()) String(wvProbe.bytes, Charsets.UTF_8) else ""
+                            if (wvProbe.status in 200..299 && wvProbe.status != 204 &&
+                                isPlayableMediaResponse(candidateUrl, wvProbe.contentType, wvBody)
+                            ) {
                                 val label = serverHints.getOrElse(idx) { "$name Server #${idx + 1}" }
-                                val bodyStr = String(wvProbe.bytes, Charsets.UTF_8)
-                                workingProxyCandidates += Triple(candidateUrl, label, bodyStr)
+                                workingProxyCandidates += Triple(candidateUrl, label, wvBody)
                                 break
                             }
                         }
@@ -2481,6 +2469,60 @@ class CodeSpectersProvider : MainAPI() {
             clean.endsWith(".ass") || clean.endsWith(".ssa") ||
             clean.endsWith(".sub") || clean.endsWith(".ttml") ||
             clean.contains("/vtt/") || clean.contains("/subtitle/") || clean.contains("/msubt/")
+    }
+
+    private fun isLikelyMediaUrl(url: String): Boolean {
+        if (!url.startsWith("http", ignoreCase = true) || isSubtitleUrl(url)) return false
+
+        val clean = url.substringBefore('?').substringBefore('#').lowercase()
+        val host = Regex("https?://([^/:?#]+)", RegexOption.IGNORE_CASE)
+            .find(url)?.groupValues?.getOrNull(1)?.lowercase().orEmpty()
+        val trackerHosts = setOf(
+            "yamaexchange.com", "usrpubtrck.com", "luugy.com",
+            "histats.com", "llvpn.com"
+        )
+        if (trackerHosts.any { host == it || host.endsWith(".$it") }) return false
+
+        if (clean.endsWith(".php") || clean.endsWith(".json") ||
+            clean.endsWith(".html") || clean.endsWith(".js")
+        ) return false
+
+        val hasMediaExtension = Regex(
+            "\\.(m3u8|mp4|mpd|m4v|webm|mkv|m4s|ts)$",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(clean)
+        val hasMediaPath = url.contains("dash-mpd", true) ||
+            url.contains("/m3u8", true) ||
+            url.contains("/hls/", true) ||
+            url.contains("nextclickcdn", true) ||
+            url.contains("hakunaymatata", true)
+        val isWorkerPlaylist = host.endsWith(".workers.dev") && clean.endsWith(".txt")
+
+        return hasMediaExtension || hasMediaPath || isWorkerPlaylist
+    }
+
+    private fun isPlayableMediaResponse(url: String, contentType: String, body: String): Boolean {
+        val clean = url.substringBefore('?').substringBefore('#').lowercase()
+        val type = contentType.substringBefore(';').trim().lowercase()
+        val text = body.trimStart()
+
+        if (type == "application/json" || type.endsWith("+json") ||
+            type == "text/html" || text.startsWith("<!doctype html", true) ||
+            text.startsWith("<html", true) || text.contains("<title>Just a moment", true)
+        ) return false
+
+        val isHls = type.contains("mpegurl") || text.startsWith("#EXTM3U", true)
+        val isDash = type.contains("dash") || text.contains("<MPD", true)
+        val isVideoMime = type.startsWith("video/")
+        val isBinaryVideoFile = (
+            clean.endsWith(".mp4") || clean.endsWith(".m4v") ||
+                clean.endsWith(".webm") || clean.endsWith(".mkv")
+            ) && (type == "application/octet-stream" || isVideoMime)
+        val isWorkerTextStream = clean.endsWith(".txt") &&
+            Regex("https?://([a-z0-9-]+\\.)?workers\\.dev", RegexOption.IGNORE_CASE).containsMatchIn(url) &&
+            body.isNotBlank() && !text.startsWith("{") && !text.startsWith("[")
+
+        return isHls || isDash || isVideoMime || isBinaryVideoFile || isWorkerTextStream
     }
 
     private fun isLikelyEmbedPageUrl(url: String): Boolean {
@@ -2934,11 +2976,10 @@ class CodeSpectersProvider : MainAPI() {
             )
             if (code in 200..299) {
                 val bodyText = res?.text.orEmpty()
-                val looksLikeHtml = ct.contains("text/html", ignoreCase = true) &&
-                    !bodyText.trimStart().startsWith("#EXTM3U") &&
-                    !bodyText.contains("<MPD", ignoreCase = true)
-                if (looksLikeHtml) {
-                    trace.appendLine("  HTML page returned (not direct stream), skipping direct emit")
+                val playableResponse = code != 204 && code != 205 &&
+                    isPlayableMediaResponse(streamUrl, ct, bodyText)
+                if (!playableResponse) {
+                    trace.appendLine("  HTTP response is not a verified media stream (ct=$ct, bodyLen=${bodyText.length}); skipping")
                     lastCode = 415
                 } else {
                     if (ct.contains("mpegurl", ignoreCase = true) || bodyText.trimStart().startsWith("#EXTM3U")) {
@@ -2948,7 +2989,7 @@ class CodeSpectersProvider : MainAPI() {
                         bodyText.contains("<MPD", ignoreCase = true)
                     ) {
                         capturedMpdBodies?.put(streamUrl, bodyText)
-                        trace.appendLine("  MPD head (${bodyText.length}B): ${bodyText.take(450).replace("\n", " ")}")
+                        trace.appendLine("  MPD head (${bodyText.length}B): ${bodyText.take(450).replace("\\n", " ")}")
                     }
                     val finalHdrs = if (mergedCookie.isNotBlank()) hdrs + ("Cookie" to mergedCookie) else hdrs
                     return Triple(ref, finalHdrs, code)
