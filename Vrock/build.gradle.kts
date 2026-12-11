@@ -11,7 +11,7 @@ cloudstream {
     language = "en"
     description = "Vrock - Video Streaming API"
     authors = listOf("YourName")
-    version = 10
+    version = 11
     status = 1
     tvTypes = listOf("Movie", "TvSeries")
 }
