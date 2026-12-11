@@ -2125,7 +2125,13 @@ class CodeSpectersProvider : MainAPI() {
                             }
                         }
                         if (apiBody.isNotBlank() && apiProbe.status in 200..299) {
-                            parseApiJsonBody(apiBody, extraStreamsFromBridge)
+                            val parsedApiStreams = mutableListOf<String>()
+                            parseApiJsonBody(apiBody, parsedApiStreams)
+                            parsedApiStreams.filter { isLikelyMediaUrl(it) }.forEach { mediaUrl ->
+                                if (!extraStreamsFromBridge.contains(mediaUrl)) {
+                                    extraStreamsFromBridge += mediaUrl
+                                }
+                            }
                         }
                     }
 
@@ -2488,7 +2494,7 @@ class CodeSpectersProvider : MainAPI() {
         ) return false
 
         val hasMediaExtension = Regex(
-            "\\.(m3u8|mp4|mpd|m4v|webm|mkv|m4s|ts)$",
+            "\\.(m3u8|mp4|mpd|m4v|webm|mkv)$",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(clean)
         val hasMediaPath = url.contains("dash-mpd", true) ||
