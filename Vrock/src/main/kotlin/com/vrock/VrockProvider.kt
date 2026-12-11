@@ -172,19 +172,29 @@ class VrockProvider : MainAPI() {
         val episode = if (isTv) Regex("""/tv/\d+/\d+/(\d+)""").find(data)?.groupValues?.get(1)?.toIntOrNull() else null
 
                 // Tăng timeout lên 15 giây để kịp gọi cả 2 API phụ đề
-        withTimeoutOrNull(15_000L) {
+        withTimeoutOrNull(25_000L) {
             var title: String? = null
             var year: Int? = null
             try {
-                val type = if (isTv) "tv" else "movie"
-                val meta = app.get("$tmdbApi/$type/$tmdbId?api_key=$tmdbKey", headers = tmdbHeaders()).parsedSafe<TmdbDetail>()
+            val type = if (isTv) "tv" else "movie"
+            val meta = app.get(
+                    "$tmdbApi/$type/$tmdbId?api_key=$tmdbKey",
+                    headers = tmdbHeaders()
+                ).parsedSafe<TmdbDetail>()
                 title = meta?.title ?: meta?.name
                 year = (meta?.releaseDate ?: meta?.firstAirDate)?.take(4)?.toIntOrNull()
             } catch (t: Throwable) {
-                ClipboardLogger.logAndCopy("SUBS-META", "✗ Không lấy được metadata: ${t.message?.take(60)}")
+                ClipboardLogger.logAndCopy("SUBS-META", "✗ ${t.message?.take(60)}")
             }
-            // Truyền đủ 4 tham số: title, year, tmdbId, callback
-            VrockSubtitleFetcher.fetchSubtitles(title, year, tmdbId, subtitleCallback)
+            // Truyền đủ 6 tham số bao gồm season và episode cho Wyzie
+            VrockSubtitleFetcher.fetchSubtitles(
+                title = title,
+                year = year,
+                tmdbId = tmdbId,
+                season = season,
+                episode = episode,
+                subtitleCallback = subtitleCallback
+            )
         }
 
         val itemType = if (isTv) "tv" else "movie"
