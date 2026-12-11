@@ -1854,59 +1854,57 @@ class CodeSpectersProvider : MainAPI() {
         val skipGenericResolver = resolverTarget.contains("embedmaster", true) ||
             resolverTarget.contains("embdmstrplayer", true)
         if (skipGenericResolver) {
-                if (skipGenericResolver) {
-                    trace.appendLine("Skipping WebViewResolver for interactive embed: $resolverTarget")
-                } else {
-                    trace.appendLine("Running WebViewResolver on: $resolverTarget")
-                    val resolver = WebViewResolver(
-                        interceptUrl = Regex("(?:\\.(m3u8|mp4|mpd)(\\?.*)?$|dash-mpd)", RegexOption.IGNORE_CASE),
-                        additionalUrls = listOf(Regex("codespecters|nexstream|vidnext|stream|cdn|hls|manifest|playlist|master|api|dash-mpd|nextclickcdn|hakunaymatata|workers\\.dev", RegexOption.IGNORE_CASE)),
-                        userAgent = null,
-                        useOkhttp = false,
-                        script = "(function(){setTimeout(function(){var btns=Array.from(document.querySelectorAll('button,[role=button],a.btn,a[class*=btn]'));var dis=btns.find(function(x){var t=(x.innerText||x.textContent||'').toLowerCase();return (t.indexOf('disabled')!==-1||t.indexOf('continue')!==-1||t.indexOf('proceed')!==-1||t.indexOf('i have')!==-1)&&t.indexOf('reload')===-1;});if(dis){dis.click();}var b=document.querySelector('video,.play,[class*=play-btn],[class*=playBtn],button[aria-label*=play i],.vjs-big-play-button,.plyr__control--overlaid');if(b)b.click();},600);var f=Array.from(document.querySelectorAll('iframe')).map(function(x){return 'IFRAME:'+(x.src||x.getAttribute('data-src')||'');});var r=(window.performance&&performance.getEntriesByType)?performance.getEntriesByType('resource').map(function(e){return 'RES:'+e.name;}):[];return f.concat(r).join('\\n');})();",
-                        scriptCallback = { res ->
-                            res.lines().map { it.trim() }.forEach { line ->
-                                when {
-                                    line.startsWith("IFRAME:http") -> {
-                                        val u = line.removePrefix("IFRAME:")
-                                        if (!capturedIframes.contains(u)) capturedIframes.add(u)
-                                    }
-                                    line.startsWith("RES:http") -> {
-                                        val u = line.removePrefix("RES:")
-                                        if (!capturedResources.contains(u)) capturedResources.add(u)
-                                    }
-                                }
+            trace.appendLine("Skipping WebViewResolver for interactive embed: $resolverTarget")
+        } else {
+            trace.appendLine("Running WebViewResolver on: $resolverTarget")
+            val resolver = WebViewResolver(
+                interceptUrl = Regex("(?:\\.(m3u8|mp4|mpd)(\\?.*)?$|dash-mpd)", RegexOption.IGNORE_CASE),
+                additionalUrls = listOf(Regex("codespecters|nexstream|vidnext|stream|cdn|hls|manifest|playlist|master|api|dash-mpd|nextclickcdn|hakunaymatata|workers\\.dev", RegexOption.IGNORE_CASE)),
+                userAgent = null,
+                useOkhttp = false,
+                script = "(function(){setTimeout(function(){var btns=Array.from(document.querySelectorAll('button,[role=button],a.btn,a[class*=btn]'));var dis=btns.find(function(x){var t=(x.innerText||x.textContent||'').toLowerCase();return (t.indexOf('disabled')!==-1||t.indexOf('continue')!==-1||t.indexOf('proceed')!==-1||t.indexOf('i have')!==-1)&&t.indexOf('reload')===-1;});if(dis){dis.click();}var b=document.querySelector('video,.play,[class*=play-btn],[class*=playBtn],button[aria-label*=play i],.vjs-big-play-button,.plyr__control--overlaid');if(b)b.click();},600);var f=Array.from(document.querySelectorAll('iframe')).map(function(x){return 'IFRAME:'+(x.src||x.getAttribute('data-src')||'');});var r=(window.performance&&performance.getEntriesByType)?performance.getEntriesByType('resource').map(function(e){return 'RES:'+e.name;}):[];return f.concat(r).join('\\n');})();",
+                scriptCallback = { res ->
+                    res.lines().map { it.trim() }.forEach { line ->
+                        when {
+                            line.startsWith("IFRAME:http") -> {
+                                val u = line.removePrefix("IFRAME:")
+                                if (!capturedIframes.contains(u)) capturedIframes.add(u)
                             }
-                        },
-                        timeout = 20_000L
-                    )
-                    val resolvedDoc = app.get(
-                        url = resolverTarget,
-                        headers = pageHeaders,
-                        cookies = activeCookies,
-                        interceptor = resolver
-                    )
-                    val sniffedUrl = resolvedDoc.url
-                    val reqHeaders = resolvedDoc.okhttpResponse.request.headers
-                    for (i in 0 until reqHeaders.size) {
-                        interceptedHeaders[reqHeaders.name(i)] = reqHeaders.value(i)
-                    }
-                    trace.appendLine("WebViewResolver URL: $sniffedUrl")
-                    trace.appendLine("WebView captured iframes: ${capturedIframes.joinToString()}")
-                    trace.appendLine("WebView resources (${capturedResources.size}): ${capturedResources.filter { !it.contains("palledanswer") && !it.contains("cloudflareinsights") }.take(10).joinToString()}")
-                    trace.appendLine("WebView intercepted req headers: $interceptedHeaders")
-                    if (sniffedUrl.isNotBlank() &&
-                        sniffedUrl != resolverTarget &&
-                        !isSubtitleUrl(sniffedUrl)
-                    ) {
-                        if (isLikelyEmbedPageUrl(sniffedUrl)) {
-                            if (!capturedIframes.contains(sniffedUrl)) capturedIframes.add(sniffedUrl)
-                        } else {
-                            discoveredStreams += sniffedUrl
+                            line.startsWith("RES:http") -> {
+                                val u = line.removePrefix("RES:")
+                                if (!capturedResources.contains(u)) capturedResources.add(u)
+                            }
                         }
                     }
+                },
+                timeout = 20_000L
+            )
+            val resolvedDoc = app.get(
+                url = resolverTarget,
+                headers = pageHeaders,
+                cookies = activeCookies,
+                interceptor = resolver
+            )
+            val sniffedUrl = resolvedDoc.url
+            val reqHeaders = resolvedDoc.okhttpResponse.request.headers
+            for (i in 0 until reqHeaders.size) {
+                interceptedHeaders[reqHeaders.name(i)] = reqHeaders.value(i)
+            }
+            trace.appendLine("WebViewResolver URL: $sniffedUrl")
+            trace.appendLine("WebView captured iframes: ${capturedIframes.joinToString()}")
+            trace.appendLine("WebView resources (${capturedResources.size}): ${capturedResources.filter { !it.contains("palledanswer") && !it.contains("cloudflareinsights") }.take(10).joinToString()}")
+            trace.appendLine("WebView intercepted req headers: $interceptedHeaders")
+            if (sniffedUrl.isNotBlank() &&
+                sniffedUrl != resolverTarget &&
+                !isSubtitleUrl(sniffedUrl)
+            ) {
+                if (isLikelyEmbedPageUrl(sniffedUrl)) {
+                    if (!capturedIframes.contains(sniffedUrl)) capturedIframes.add(sniffedUrl)
+                } else {
+                    discoveredStreams += sniffedUrl
                 }
             }
+        }
         }
     }
             trace.appendLine("Discovered streams (${discoveredStreams.size}): ${discoveredStreams.joinToString()}")
@@ -2027,7 +2025,6 @@ class CodeSpectersProvider : MainAPI() {
                             subRegex.findAll(apiBody).forEach { m ->
                                 discoveredSubtitles.putIfAbsent(m.value, "")
                             }
-                        }
                         }
                         WebViewStreamBridge.getCapturedDomIframes().forEach { domIframe ->
                             if (!capturedIframes.contains(domIframe)) capturedIframes.add(domIframe)
