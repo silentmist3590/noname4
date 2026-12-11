@@ -7,7 +7,7 @@ import com.lagradost.cloudstream3.plugins.Plugin
 @CloudstreamPlugin
 class CodeSpectersPlugin : Plugin() {
     override fun load(context: Context) {
-        CodeSpectersProvider.appContext = context.applicationContext
-        registerMainAPI(CodeSpectersProvider())
+        // Truyền context trực tiếp vào provider qua constructor
+        registerMainAPI(CodeSpectersProvider(context.applicationContext))
     }
 }
