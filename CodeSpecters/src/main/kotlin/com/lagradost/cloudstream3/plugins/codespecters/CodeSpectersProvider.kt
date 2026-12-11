@@ -7,8 +7,11 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
+import android.view.MotionEvent
+import android.view.View
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -173,6 +176,13 @@ private object WebViewStreamBridge {
                             setSupportMultipleWindows(false)
                             javaScriptCanOpenWindowsAutomatically = false
                         }
+                        wv.measure(
+                            View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.EXACTLY)
+                        )
+                        wv.layout(0, 0, 1080, 1920)
+                        wv.onResume()
+                        wv.resumeTimers()
                         CookieManager.getInstance().setAcceptCookie(true)
                         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
                         wv.addJavascriptInterface(JsBridge(), "CS4WVBridge")
@@ -208,6 +218,7 @@ private object WebViewStreamBridge {
                                 request: WebResourceRequest?
                             ): WebResourceResponse? {
                                 val u = request?.url?.toString().orEmpty()
+                                val reqMethod = request?.method.orEmpty()
                                 val reqHost = request?.url?.host?.lowercase().orEmpty()
                                 val cleanU = u.substringBefore('?').substringBefore('#').lowercase()
                                 if (isNoisyAdUrl(u)) {
@@ -227,9 +238,10 @@ private object WebViewStreamBridge {
                                     u.contains("fonts.gstatic", true) ||
                                     u.contains("image.tmdb.org", true)
                                 if (u.startsWith("http") && !isStaticAsset && !isTracker) {
+                                    val netLabel = if (reqMethod.equals("POST", true)) "POST:$u" else u
                                     synchronized(capturedDebugNet) {
-                                        if (capturedDebugNet.size < 40 && !capturedDebugNet.contains(u)) {
-                                            capturedDebugNet.add(u)
+                                        if (capturedDebugNet.size < 40 && !capturedDebugNet.contains(netLabel)) {
+                                            capturedDebugNet.add(netLabel)
                                         }
                                     }
                                 }
@@ -303,9 +315,13 @@ private object WebViewStreamBridge {
 
                     pageLatch.await(6_500L, TimeUnit.MILLISECONDS)
 
-                    // Chờ tối đa ~18s nếu gặp Cloudflare challenge, bình thường ~10.8s
+                    // Chờ tối đa ~18s nếu gặp Cloudflare/Turnstile challenge, bình thường ~10.8s
                     var infoObj: JSONObject? = null
                     var lastTitle = ""
+                    var lastLoc = ""
+                    var lastViewport = ""
+                    var lastFormHtml = ""
+                    var lastJsErrors = ""
                     var clickAttempts = 0
                     var lastClickAttempt = -10
                     var maxAttempts = 18
@@ -329,28 +345,28 @@ private object WebViewStreamBridge {
                             } else {
                                 val tryClickFlag = if (canClickNow) "true" else "false"
                                 val js = "(function(){try{" +
-                                    "var clicked=false;" +
+                                    "if(!window.__cs4ErrHook){window.__cs4ErrHook=true;window.__cs4Errs=[];window.addEventListener('error',function(e){window.__cs4Errs.push((e.message||'')+'@'+(e.lineno||0));});}" +
+                                    "var clicked=false;var tapX=-1;var tapY=-1;" +
                                     "var ttl=(document.title||'').toLowerCase();" +
                                     "var cfBusy=ttl.indexOf('just a moment')!==-1||ttl.indexOf('attention required')!==-1||ttl.indexOf('checking your browser')!==-1;" +
-                                    "if($tryClickFlag&&!cfBusy){" +
+                                    "var shownAlready=!!document.querySelector('.player-welcome-container.fading,.welcome-spinner.on');" +
+                                    "if($tryClickFlag&&!cfBusy&&!shownAlready){" +
                                     "try{window.open=function(){return null;};}catch(_){}" +
                                     "var allB=Array.from(document.querySelectorAll('button,[role=button],a.btn,a[class*=btn]'));" +
                                     "var disB=allB.find(function(x){var t=(x.innerText||x.textContent||'').toLowerCase();return (t.indexOf('disabled')!==-1||t.indexOf('continue')!==-1||t.indexOf('proceed')!==-1||t.indexOf('i have')!==-1)&&t.indexOf('reload')===-1;});" +
                                     "if(disB){try{disB.click();}catch(_){}try{disB.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,view:window}));}catch(_){}clicked=true;}" +
-                                    "var pbs=Array.from(document.querySelectorAll('.play-button,.player-play-button,#play,.play,[class*=play-btn],[class*=playBtn],button[aria-label*=play i],.vjs-big-play-button,.plyr__control--overlaid,video'));" +
-                                    "pbs.forEach(function(pb){clicked=true;try{if(typeof pb.click==='function')pb.click();}catch(_){}try{pb.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,view:window}));}catch(_){}});" +
+                                    "var pbs=Array.from(document.querySelectorAll('.player-play-button,.play-button,#play,.play,[class*=play-btn],[class*=playBtn],button[aria-label*=play i],.vjs-big-play-button,.plyr__control--overlaid,video'));" +
+                                    "pbs.forEach(function(pb){clicked=true;var r=pb.getBoundingClientRect();if(tapX<0&&r&&r.width>0&&r.height>0){tapX=r.left+r.width/2;tapY=r.top+r.height/2;}try{if(typeof pb.click==='function')pb.click();}catch(_){}try{pb.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,view:window}));}catch(_){}});" +
                                     "}" +
                                     "var vids=Array.from(document.querySelectorAll('video,source')).map(function(v){return v.currentSrc||v.src||'';}).filter(Boolean);" +
                                     "var ifrs=Array.from(document.querySelectorAll('iframe')).map(function(f){return f.src||f.getAttribute('data-src')||'';}).filter(Boolean);" +
                                     "var scrs=Array.from(document.querySelectorAll('script[src]')).map(function(s){return s.src||'';}).filter(Boolean);" +
                                     "var btns=Array.from(document.querySelectorAll('button,[role=button],[data-server],[data-id],[class*=server],[class*=play],select option')).map(function(b){return (b.innerText||b.textContent||b.getAttribute('aria-label')||b.id||b.getAttribute('class')||'').toString().trim();}).filter(function(s){return s.length>0&&s.length<45;});" +
                                     "var res=(window.performance&&performance.getEntriesByType)?performance.getEntriesByType('resource').map(function(e){return e.name;}):[];" +
-                                    "var inlineHint='';var bodyHint='';" +
-                                    "if(!vids.length&&!ifrs.length){" +
-                                    "inlineHint=Array.from(document.querySelectorAll('script:not([src])')).map(function(s){return (s.textContent||'').trim();}).filter(function(t){return t.length>0&&t.indexOf('histats')===-1&&t.indexOf('_Hasync')===-1&&t.indexOf('dtscout')===-1&&t.indexOf('tynt')===-1&&t.indexOf('gtag(')===-1&&t.indexOf('adsbygoogle')===-1&&t.indexOf(\"querySelector('.image-bg')\")===-1;}).join(' || ').replace(/\\s+/g,' ').slice(0,2400);" +
-                                    "if(document.body){var cl=document.body.cloneNode(true);Array.from(cl.querySelectorAll('script,style,svg')).forEach(function(n){n.remove();});bodyHint=(cl.innerHTML||'').replace(/\\s+/g,' ').trim().slice(0,1000);}" +
-                                    "}" +
-                                    "return JSON.stringify({ua:navigator.userAgent||'',title:document.title||'',clicked:clicked,vids:vids,ifrs:ifrs.slice(0,10),scrs:scrs.slice(0,10),btns:btns.slice(0,12),res:res.slice(0,30),hint:inlineHint,body:bodyHint});}catch(e){return '';}})();"
+                                    "var fEl=document.getElementById('welcome-play-form');" +
+                                    "var formHtml=fEl?(fEl.outerHTML||'').replace(/\\s+/g,' ').slice(0,1400):'';" +
+                                    "var hasTs=!!document.getElementById('cf-turnstile-widget')||!!document.querySelector('iframe[src*=\"challenges.cloudflare\"]');" +
+                                    "return JSON.stringify({ua:navigator.userAgent||'',loc:location.href||'',vp:(window.innerWidth||0)+'x'+(window.innerHeight||0),title:document.title||'',clicked:clicked,shown:shownAlready,tapX:tapX,tapY:tapY,hasTs:hasTs,vids:vids,ifrs:ifrs.slice(0,10),scrs:scrs.slice(0,10),btns:btns.slice(0,12),res:res.slice(0,30),form:formHtml,errs:(window.__cs4Errs||[]).slice(0,5)});}catch(e){return '';}})();"
                                 wv.evaluateJavascript(js) { raw ->
                                     infoRef.set(raw.orEmpty())
                                     infoLatch.countDown()
@@ -366,16 +382,45 @@ private object WebViewStreamBridge {
                                 infoObj = parsed
                                 val uaVal = parsed.optString("ua")
                                 if (uaVal.isNotBlank()) lastUserAgent = uaVal
+                                val locVal = parsed.optString("loc")
+                                if (locVal.isNotBlank()) lastLoc = locVal
+                                val vpVal = parsed.optString("vp")
+                                if (vpVal.isNotBlank()) lastViewport = vpVal
+                                val fVal = parsed.optString("form")
+                                if (fVal.isNotBlank()) lastFormHtml = fVal
+                                parsed.optJSONArray("errs")?.let { arr ->
+                                    if (arr.length() > 0) {
+                                        lastJsErrors = (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }.joinToString(" | ")
+                                    }
+                                }
                                 if (parsed.optBoolean("clicked", false)) {
                                     clickAttempts++
                                     lastClickAttempt = attempt
+                                    val tapX = parsed.optDouble("tapX", -1.0)
+                                    val tapY = parsed.optDouble("tapY", -1.0)
+                                    if (tapX > 0.0 && tapY > 0.0) {
+                                        mainHandler.post {
+                                            val wv = activeWebView ?: return@post
+                                            val density = wv.resources.displayMetrics.density.coerceAtLeast(1f)
+                                            val px = (tapX.toFloat() * density).coerceIn(2f, 1078f)
+                                            val py = (tapY.toFloat() * density).coerceIn(2f, 1918f)
+                                            val downTime = SystemClock.uptimeMillis()
+                                            val evDown = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, px, py, 0)
+                                            val evUp = MotionEvent.obtain(downTime, downTime + 35L, MotionEvent.ACTION_UP, px, py, 0)
+                                            wv.dispatchTouchEvent(evDown)
+                                            wv.dispatchTouchEvent(evUp)
+                                            evDown.recycle()
+                                            evUp.recycle()
+                                        }
+                                    }
                                 }
                                 val t = parsed.optString("title")
                                 if (t.isNotBlank()) {
                                     lastTitle = t
                                     if (t.contains("Just a moment", true) ||
                                         t.contains("Attention Required", true) ||
-                                        t.contains("Checking your browser", true)
+                                        t.contains("Checking your browser", true) ||
+                                        parsed.optBoolean("hasTs", false)
                                     ) {
                                         maxAttempts = 30
                                     }
@@ -426,6 +471,41 @@ private object WebViewStreamBridge {
                         attempt++
                     }
 
+                    val domIframesNow = synchronized(capturedDomIframes) { capturedDomIframes.toList() }
+                    val hasAnyStreamYet = synchronized(capturedUrls) {
+                        capturedUrls.any { u ->
+                            val cu = u.substringBefore('?').lowercase()
+                            cu.endsWith(".m3u8") || cu.endsWith(".mp4") || cu.endsWith(".mpd") ||
+                                u.contains("hakunaymatata", true) || u.contains("dash-mpd", true) || u.contains("nextclickcdn", true)
+                        }
+                    }
+                    var fullPlayerScript = ""
+                    if (!hasAnyStreamYet && domIframesNow.isEmpty()) {
+                        val dumpLatch = CountDownLatch(1)
+                        val dumpRef = AtomicReference("")
+                        mainHandler.post {
+                            val wv = activeWebView
+                            if (wv == null) {
+                                dumpLatch.countDown()
+                            } else {
+                                val dumpJs = "(function(){try{" +
+                                    "return Array.from(document.querySelectorAll('script:not([src])')).map(function(s){return (s.textContent||'').trim();}).filter(function(t){return t.length>0&&t.indexOf('histats')===-1&&t.indexOf('_Hasync')===-1&&t.indexOf('dtscout')===-1&&t.indexOf('tynt')===-1&&t.indexOf('gtag(')===-1&&t.indexOf('adsbygoogle')===-1&&t.indexOf(\"querySelector('.image-bg')\")===-1;}).join(' || ').replace(/\\s+/g,' ').slice(0,14000);" +
+                                    "}catch(e){return '';}})();"
+                                wv.evaluateJavascript(dumpJs) { raw ->
+                                    dumpRef.set(raw.orEmpty())
+                                    dumpLatch.countDown()
+                                }
+                            }
+                        }
+                        dumpLatch.await(1_800L, TimeUnit.MILLISECONDS)
+                        val rawDump = dumpRef.get().orEmpty()
+                        if (rawDump.isNotBlank() && rawDump != "null" && rawDump != "\"\"") {
+                            fullPlayerScript = runCatching {
+                                if (rawDump.startsWith("\"")) JSONObject("{\"v\":$rawDump}").getString("v") else rawDump
+                            }.getOrDefault("")
+                        }
+                    }
+
                     mainHandler.post {
                         runCatching {
                             activeWebView?.evaluateJavascript("document.querySelectorAll('video').forEach(function(v){v.pause();});", null)
@@ -434,6 +514,9 @@ private object WebViewStreamBridge {
 
                     if (lastTitle.isNotBlank()) {
                         trace.appendLine("WebView title: $lastTitle")
+                    }
+                    if (lastLoc.isNotBlank()) {
+                        trace.appendLine("WebView url: $lastLoc (vp=$lastViewport)")
                     }
                     trace.appendLine("WebView clickAttempts: $clickAttempts")
                     val domIframes = synchronized(capturedDomIframes) { capturedDomIframes.toList() }
@@ -459,13 +542,14 @@ private object WebViewStreamBridge {
                     if (dbgNet.isNotEmpty()) {
                         trace.appendLine("WebView net (${dbgNet.size}): ${dbgNet.take(15).joinToString()}")
                     }
-                    val hintStr = infoObj?.optString("hint").orEmpty()
-                    if (hintStr.isNotBlank() && domIframes.isEmpty()) {
-                        trace.appendLine("WebView inline JS hint: ${hintStr.take(2200)}")
+                    if (lastJsErrors.isNotBlank()) {
+                        trace.appendLine("WebView JS errors: $lastJsErrors")
                     }
-                    val bodyStr = infoObj?.optString("body").orEmpty()
-                    if (bodyStr.isNotBlank() && domIframes.isEmpty()) {
-                        trace.appendLine("WebView DOM body: ${bodyStr.take(900)}")
+                    if (lastFormHtml.isNotBlank() && domIframes.isEmpty()) {
+                        trace.appendLine("WebView form: $lastFormHtml")
+                    }
+                    if (fullPlayerScript.isNotBlank() && domIframes.isEmpty()) {
+                        trace.appendLine("WebView inline JS full (${fullPlayerScript.length}): $fullPlayerScript")
                     }
                     if (capturedApiHeaders.isNotEmpty()) {
                         trace.appendLine("WebView captured API headers: $capturedApiHeaders")
@@ -614,7 +698,7 @@ private object WebViewStreamBridge {
                                     "var ifr=Array.from(document.querySelectorAll('iframe')).map(function(x){return x.src||'';}).join(' ');" +
                                     "var ls='';try{ls=JSON.stringify(localStorage);}catch(e){}" +
                                     "var html=document.documentElement?(document.documentElement.innerHTML||''):'';" +
-                                    "var res=(window.performance&&performance.getEntriesByType)?performance.getEntriesByType('resource').map(function(e){return e.name;}).join(' '):'';" +
+                                    "var res=(window.performance&&performance.getEntriesByType)?performance.getEntriesByType('resource').map(function(e){return e.name;}):'';" +
                                     "return ifr+' '+ls+' '+res+' '+html.slice(0,16000);}catch(e){return '';}})();"
                                 wv.evaluateJavascript(js) { raw ->
                                     evalRef.set(raw.orEmpty())
