@@ -371,7 +371,7 @@ private object WebViewStreamBridge {
                                     "});return oX.apply(this,arguments);};" +
                                     // Observe workers to identify requests that bypass the main-window fetch/XHR hooks.
                                     "try{var NativeWorker=window.Worker;if(NativeWorker&&!NativeWorker.__cs4Wrapped){var WrappedWorker=function(u,o){try{window.CS4WVBridge.onWorkerCreated(String(u),(o&&o.type)||'classic');}catch(e){}return new NativeWorker(u,o);};WrappedWorker.prototype=NativeWorker.prototype;WrappedWorker.__cs4Wrapped=true;window.Worker=WrappedWorker;}}catch(e){}" +
-                                    "})();"                                    "})();"
+                                    "})();"
                                 try { view?.evaluateJavascript(hookJs, null) } catch (_: Throwable) {}
                             }
 
