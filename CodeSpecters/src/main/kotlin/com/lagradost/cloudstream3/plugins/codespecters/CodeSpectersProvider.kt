@@ -121,19 +121,23 @@ private object WebViewStreamBridge {
                 pf.latch.countDown()
             }
         }
+                @JavascriptInterface
         fun onApiResponse(url: String?, body: String?) {
             if (url.isNullOrBlank() || body.isNullOrBlank()) return
             if (body.length < 20) return
-            if (capturedApiResponses.size >= 20) return
+            if (capturedApiResponses.size >= 30) return
+            // MỞ RỘNG: capture cả resolve.php và sources endpoint
             val shouldCapture = url.contains("/api/", true) ||
                 url.contains("sources", true) ||
+                url.contains("resolve.php", true) ||     // ← THÊM
                 url.contains("stream", true) ||
                 body.contains(".m3u8", true) ||
                 body.contains(".mp4", true) ||
+                body.contains("stream_url", true) ||       // ← THÊM
                 body.contains("\"sources\"", true) ||
                 body.contains("\"url\"", true)
             if (shouldCapture) {
-                val maxLen = if (body.length > 100_000) 100_000 else body.length
+                val maxLen = if (body.length > 200_000) 200_000 else body.length
                 capturedApiResponses[url] = body.substring(0, maxLen)
                 Log.d("CS4ApiHook", "Captured API response: $url (len=${body.length})")
             }
@@ -320,18 +324,20 @@ private object WebViewStreamBridge {
                                 }
                                 return null
                             }
-                            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                                override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                                 val hookJs = "(function(){" +
                                     "if(window.__csApiHook)return;window.__csApiHook=true;" +
+                                    // Hook fetch
                                     "var oF=window.fetch;if(oF){window.fetch=function(){" +
                                     "var u=(arguments[0]&&arguments[0].url)||arguments[0]||'';" +
                                     "return oF.apply(this,arguments).then(function(r){" +
-                                    "try{if(typeof u==='string'&&(u.indexOf('/api/')!==-1||u.indexOf('sources')!==-1||u.indexOf('stream')!==-1)){r.clone().text().then(function(t){try{window.CS4WVBridge.onApiResponse(u,t);}catch(e){}}).catch(function(){});}}catch(e){}" +
+                                    "try{if(typeof u==='string'&&(u.indexOf('/api/')!==-1||u.indexOf('sources')!==-1||u.indexOf('stream')!==-1||u.indexOf('resolve.php')!==-1)){r.clone().text().then(function(t){try{window.CS4WVBridge.onApiResponse(u,t);}catch(e){}}).catch(function(){});}}catch(e){}" +
                                     "return r;});};}" +
+                                    // Hook XHR
                                     "var oX=XMLHttpRequest.prototype.open;" +
                                     "XMLHttpRequest.prototype.open=function(m,u){" +
                                     "var s=this;this.addEventListener('load',function(){" +
-                                    "try{if(typeof u==='string'&&(u.indexOf('/api/')!==-1||u.indexOf('sources')!==-1||u.indexOf('stream')!==-1)){window.CS4WVBridge.onApiResponse(u,s.responseText||'');}}catch(e){}" +
+                                    "try{if(typeof u==='string'&&(u.indexOf('/api/')!==-1||u.indexOf('sources')!==-1||u.indexOf('stream')!==-1||u.indexOf('resolve.php')!==-1)){window.CS4WVBridge.onApiResponse(u,s.responseText||'');}}catch(e){}" +
                                     "});return oX.apply(this,arguments);};" +
                                     "})();"
                                 try { view?.evaluateJavascript(hookJs, null) } catch (_: Throwable) {}
@@ -1970,18 +1976,23 @@ class CodeSpectersProvider : MainAPI() {
                         passUrls.forEach { u ->
                             if (!allCollectedBridgeUrls.contains(u)) allCollectedBridgeUrls.add(u)
                         }
+                        
                                                 // === PARSE CAPTURED API RESPONSES ===
+                        // === PARSE CAPTURED API RESPONSES (resolve.php + sources) ===
                         val apiResMap = WebViewStreamBridge.getCapturedApiResponses()
                         trace.appendLine("Captured API responses: ${apiResMap.size}")
                         apiResMap.forEach { (apiUrl, apiBody) ->
-                            trace.appendLine("API resp [${apiUrl.take(120)}] len=${apiBody.length}: ${apiBody.take(500).replace("\n", " ")}")
+                            trace.appendLine("API resp [${apiUrl.take(120)}] len=${apiBody.length}: ${apiBody.take(600).replace("\n", " ")}")
                             val tempStreams = mutableListOf<String>()
+                            // Parse JSON response (có thể chứa stream_url / sources)
                             try {
-                                parseApiJsonBody(apiBody, tempStreams)
+                                if (apiBody.trimStart().startsWith("{") || apiBody.trimStart().startsWith("[")) {
+                                    parseApiJsonBody(apiBody, tempStreams)
+                                }
                             } catch (t: Throwable) {
                                 trace.appendLine("  parse error: ${t.message}")
                             }
-                            // Scan regex trực tiếp trong body (fallback nếu JSON structure lạ)
+                            // Fallback: regex scan m3u8/mp4/mpd trong body (bất kể format)
                             val directUrlRegex = Regex(
                                 "https?://[^\\s\"'<>\\\\]+?\\.(?:m3u8|mp4|mpd)(?:\\?[^\\s\"'<>\\\\]*)?",
                                 RegexOption.IGNORE_CASE
@@ -1989,6 +2000,15 @@ class CodeSpectersProvider : MainAPI() {
                             directUrlRegex.findAll(apiBody).forEach { m ->
                                 val u = m.value
                                 if (!isSubtitleUrl(u) && !tempStreams.contains(u)) tempStreams.add(u)
+                            }
+                            // Cũng scan .txt (có thể là HLS encrypted) từ workers.dev
+                            val txtUrlRegex = Regex(
+                                "https://[a-z0-9-]+\\.workers\\.dev/[^\\s\"'<>\\\\]+?\\.txt(?:\\?[^\\s\"'<>\\\\]*)?",
+                                RegexOption.IGNORE_CASE
+                            )
+                            txtUrlRegex.findAll(apiBody).forEach { m ->
+                                val u = m.value
+                                if (!tempStreams.contains(u)) tempStreams.add(u)
                             }
                             tempStreams.forEach { streamUrl ->
                                 if (!isSubtitleUrl(streamUrl) &&
@@ -1999,7 +2019,7 @@ class CodeSpectersProvider : MainAPI() {
                                     trace.appendLine("  → Stream from API response: ${streamUrl.take(150)}")
                                 }
                             }
-                            // Cũng parse subtitles nếu có
+                            // Parse subtitles
                             val subRegex = Regex(
                                 "https?://[^\\s\"'<>\\\\]+?\\.(?:vtt|srt|ass)(?:\\?[^\\s\"'<>\\\\]*)?",
                                 RegexOption.IGNORE_CASE
@@ -2007,6 +2027,7 @@ class CodeSpectersProvider : MainAPI() {
                             subRegex.findAll(apiBody).forEach { m ->
                                 discoveredSubtitles.putIfAbsent(m.value, "")
                             }
+                        }
                         }
                         WebViewStreamBridge.getCapturedDomIframes().forEach { domIframe ->
                             if (!capturedIframes.contains(domIframe)) capturedIframes.add(domIframe)
