@@ -42,6 +42,10 @@ class VrockProvider : MainAPI() {
     private val tmdbKey = "c3d997893bf55c01f39f821b53781547"
     private val UA = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36"
     private val PASS_PHRASE = "x7k9mPqT2rWvY8zA5bC3nF6hJ2lK4mN9"
+    // Khoa AES-256-GCM hien tai cua vidrock.net (lay tu bundle JS, bien bZ), dang hex 64 ky tu = 32 byte.
+    // Vidrock co the doi khoa nay bat ky luc nao; neu lai bi DECRYPT-FAIL hang loat, can doc lai bundle JS moi.
+    private val AES_KEY_HEX_CURRENT = hexToBytes("7f3e9c2a8b5d1f4e6a9c3b7d2e5f8a1c4b6d9e2f5a8c1b4d7e9f2a5c8b1d4e7f")
+
     private val STREAM_UA = " "
 
     override val mainPage = mainPageOf(
@@ -197,21 +201,26 @@ class VrockProvider : MainAPI() {
             if (rawUrl.isBlank()) continue
             ClipboardLogger.logAndCopy("SERVER", "$key: ${rawUrl.take(40)}...")
 
-            // Bước 1: Thử giải mã
-            var candidateUrl: String? = null
-            val attempts = listOf(
-                Triple(passphraseKey(), 16, 16),
-                Triple(passphraseKey(), 12, 16),
-                Triple(sha256(PASS_PHRASE), 12, 16),
-                Triple(sha256(PASS_PHRASE), 16, 16),
-                Triple(md5(PASS_PHRASE), 16, 16),
-                Triple(md5(PASS_PHRASE), 12, 16)
-            )
-            for ((keyBytes, ivLen, tagLen) in attempts) {
-                candidateUrl = tryDecrypt(rawUrl, keyBytes, ivLen, tagLen)
-                if (candidateUrl != null) {
-                    ClipboardLogger.logAndCopy("DECRYPT", "✓ Thành công key=${keyBytes.size}b IV=$ivLen Tag=$tagLen")
-                    break
+            // Bước 1: Thử giải mã (AES-256-GCM, khoa co dinh dang hex - theo bundle JS hien tai cua vidrock)
+            var candidateUrl: String? = tryDecrypt(rawUrl, AES_KEY_HEX_CURRENT, 12, 16)
+            if (candidateUrl != null) {
+                ClipboardLogger.logAndCopy("DECRYPT", "✓ Thanh cong (key hien tai)")
+            } else {
+                // Du phong: thu cac to hop cu, phong khi vidrock doi lai cach cu
+                val attempts = listOf(
+                    Triple(passphraseKey(), 16, 16),
+                    Triple(passphraseKey(), 12, 16),
+                    Triple(sha256(PASS_PHRASE), 12, 16),
+                    Triple(sha256(PASS_PHRASE), 16, 16),
+                    Triple(md5(PASS_PHRASE), 16, 16),
+                    Triple(md5(PASS_PHRASE), 12, 16)
+                )
+                for ((keyBytes, ivLen, tagLen) in attempts) {
+                    candidateUrl = tryDecrypt(rawUrl, keyBytes, ivLen, tagLen)
+                    if (candidateUrl != null) {
+                        ClipboardLogger.logAndCopy("DECRYPT", "✓ Thành công key=${keyBytes.size}b IV=$ivLen Tag=$tagLen")
+                        break
+                    }
                 }
             }
 
@@ -326,6 +335,9 @@ class VrockProvider : MainAPI() {
     // CÁC HÀM HỖ TRỢ GIẢI MÃ
     // ============================================================
     private fun passphraseKey(): ByteArray = PASS_PHRASE.toByteArray(Charsets.UTF_8)
+
+    private fun hexToBytes(hex: String): ByteArray =
+        ByteArray(hex.length / 2) { i -> ((Character.digit(hex[i * 2], 16) shl 4) + Character.digit(hex[i * 2 + 1], 16)).toByte() }
 
     private fun sha256(s: String): ByteArray =
         MessageDigest.getInstance("SHA-256").digest(s.toByteArray(Charsets.UTF_8))
