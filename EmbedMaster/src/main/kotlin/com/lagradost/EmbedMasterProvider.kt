@@ -150,10 +150,10 @@ class EmbedMasterProvider : MainAPI() {
         val episodes = season?.episodes.orEmpty().mapNotNull { episode ->
             val episodeNumber = episode.episodeNumber ?: return@mapNotNull null
             newEpisode("embedmaster:tv:$tmdbId:$requestedSeason:$episodeNumber") {
-                name = episode.name?.takeIf { it.isNotBlank() } ?: "Tập $episodeNumber"
-                season = requestedSeason
-                episode = episodeNumber
-                description = episode.overview
+                this.name = episode.name?.takeIf { it.isNotBlank() } ?: "Tập $episodeNumber"
+                this.season = requestedSeason
+                this.episode = episodeNumber
+                this.description = episode.overview
             }
         }
 
