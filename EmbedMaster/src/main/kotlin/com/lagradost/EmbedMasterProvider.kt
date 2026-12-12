@@ -1,14 +1,6 @@
-@file:Suppress("DEPRECATION")
-
 package com.lagradost
 
-import com.lagradost.cloudstream3.MainAPI
-import com.lagradost.cloudstream3.MainPageRequest
-import com.lagradost.cloudstream3.HomePageResponse
-import com.lagradost.cloudstream3.LoadResponse
-import com.lagradost.cloudstream3.MovieLoadResponse
-import com.lagradost.cloudstream3.TvType
-import com.lagradost.cloudstream3.SubtitleFile
+import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.ExtractorLink
 
 class EmbedMasterProvider : MainAPI() {
@@ -19,10 +11,11 @@ class EmbedMasterProvider : MainAPI() {
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse? {
-        return HomePageResponse(emptyList(), false)
+        // Dùng factory method mới
+        return newHomePageResponse(emptyList(), false)
     }
 
-    override suspend fun search(query: String): List<com.lagradost.cloudstream3.SearchResponse>? {
+    override suspend fun search(query: String): List<SearchResponse>? {
         return emptyList()
     }
 
@@ -36,15 +29,8 @@ class EmbedMasterProvider : MainAPI() {
         id = id.takeWhile { it.isLetterOrDigit() || it == '-' }
         if (id.isBlank()) id = "unknown"
 
-        return MovieLoadResponse(
-            name = "EmbedMaster",
-            url = url,
-            apiName = this.name,
-            type = TvType.Movie,
-            dataUrl = "embedmaster:movie:$id",
-            posterUrl = null,
-            year = null
-        )
+        // Dùng factory method mới
+        return newMovieLoadResponse("EmbedMaster", url, this.name, TvType.Movie, "embedmaster:movie:$id")
     }
 
     override suspend fun loadLinks(
