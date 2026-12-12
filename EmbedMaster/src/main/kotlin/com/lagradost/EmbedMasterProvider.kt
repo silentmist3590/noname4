@@ -28,7 +28,7 @@ class EmbedMasterProvider : MainAPI() {
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val pageUrl = if (page > 1) {
             val sep = if (request.data.contains("?")) "&" else "?"
-            "$request.data$sep page=$page".replace(" ", "")
+            "${request.data}${sep}page=$page"
         } else {
             request.data
         }
@@ -45,50 +45,31 @@ class EmbedMasterProvider : MainAPI() {
 
     override suspend fun search(query: String): List<SearchResponse> {
         if (query.isBlank()) return emptyList()
-
         val encoded = URLEncoder.encode(query.trim(), "UTF-8")
         val searchUrl = "$tmdbApi/search/multi?api_key=$tmdbKey&query=$encoded"
-
         val response = runCatching {
             app.get(searchUrl, headers = tmdbHeaders()).parsedSafe<TmdbPage>()
         }.getOrNull()
-
         return response?.results.orEmpty().mapNotNull { it.toSearchResponse() }
     }
 
     private fun TmdbItem.toSearchResponse(): SearchResponse? {
         val tmdbId = id ?: return null
-        val isTv = when (mediaType) {
-            "tv" -> true
-            "movie" -> false
-            else -> name != null && title == null
-        }
-
         if (mediaType == "person") return null
-
+        val isTv = mediaType == "tv" || (name != null && title == null)
         val displayTitle = if (isTv) name ?: title else title ?: name
         if (displayTitle.isNullOrBlank()) return null
 
         val poster = posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
-        val year = (releaseDate ?: firstAirDate)?.take(4)?.toIntOrNull()
-
         return if (isTv) {
-            newTvSeriesSearchResponse(
-                displayTitle,
-                "embedmaster:tv:$tmdbId:1:1",
-                TvType.TvSeries
-            ) {
-                posterUrl = poster
-                this.year = year
+            newTvSeriesSearchResponse(displayTitle, "embedmaster:tv:$tmdbId:1:1", TvType.TvSeries) {
+                this.posterUrl = poster
+                this.year = (firstAirDate ?: releaseDate)?.take(4)?.toIntOrNull()
             }
         } else {
-            newMovieSearchResponse(
-                displayTitle,
-                "embedmaster:movie:$tmdbId",
-                TvType.Movie
-            ) {
-                posterUrl = poster
-                this.year = year
+            newMovieSearchResponse(displayTitle, "embedmaster:movie:$tmdbId", TvType.Movie) {
+                this.posterUrl = poster
+                this.year = (releaseDate ?: firstAirDate)?.take(4)?.toIntOrNull()
             }
         }
     }
@@ -99,85 +80,34 @@ class EmbedMasterProvider : MainAPI() {
         val type = if (isTv) "tv" else "movie"
 
         val details = runCatching {
-            app.get(
-                "$tmdbApi/$type/$id?api_key=$tmdbKey",
-                headers = tmdbHeaders()
-            ).parsedSafe<TmdbDetails>()
+            app.get("$tmdbApi/$type/$id?api_key=$tmdbKey", headers = tmdbHeaders()).parsedSafe<TmdbDetails>()
         }.getOrNull() ?: return null
 
         val displayTitle = details.title ?: details.name ?: "EmbedMaster"
         val poster = details.posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
-        val plot = details.overview
 
         return if (!isTv) {
-            newMovieLoadResponse(
-                displayTitle,
-                url,
-                TvType.Movie,
-                "embedmaster:movie:$id"
-            ) {
-                posterUrl = poster
+            newMovieLoadResponse(displayTitle, url, TvType.Movie, "embedmaster:movie:$id") {
+                this.posterUrl = poster
+                this.plot = details.overview
                 this.year = (details.releaseDate ?: details.firstAirDate)?.take(4)?.toIntOrNull()
-                this.plot = plot
             }
         } else {
-            newTvSeriesLoadResponse(
-                displayTitle,
-                url,
-                TvType.TvSeries,
-                listOf(newEpisode("embedmaster:tv:$id:1:1") {
-                    this.name = "Tập 1"
-                    this.season = 1
-                    this.episode = 1
-                })
-            ) {
-                posterUrl = poster
+            newTvSeriesLoadResponse(displayTitle, url, TvType.TvSeries, listOf(newEpisode("embedmaster:tv:$id:1:1") {
+                this.name = "Tập 1"; this.season = 1; this.episode = 1
+            })) {
+                this.posterUrl = poster
+                this.plot = details.overview
                 this.year = (details.releaseDate ?: details.firstAirDate)?.take(4)?.toIntOrNull()
-                this.plot = plot
             }
         }
     }
 
-    override suspend fun loadLinks(
-        data: String,
-        isCasting: Boolean,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
-    ): Boolean {
+    override suspend fun loadLinks(data: String, isCasting: Boolean, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit): Boolean {
         return EmbedMasterExtractor().invoke(data, subtitleCallback, callback)
     }
 
-    private data class TmdbPage(
-        val results: List<TmdbItem>?,
-        @JsonProperty("total_pages") val totalPages: Int?
-    )
-
-    private data class TmdbItem(
-        val id: Int?,
-        val title: String?,
-        val name: String?,
-        @JsonProperty("media_type") val mediaType: String?,
-        @JsonProperty("poster_path") val posterPath: String?,
-        @JsonProperty("release_date") val releaseDate: String?,
-        @JsonProperty("first_air_date") val firstAirDate: String?
-    )
-
-    private data class TmdbDetails(
-        val title: String?,
-        val name: String?,
-        val overview: String?,
-        @JsonProperty("poster_path") val posterPath: String?,
-        @JsonProperty("release_date") val releaseDate: String?,
-        @JsonProperty("first_air_date") val firstAirDate: String?
-    )
-
-    private data class TmdbSeason(
-        val episodes: List<TmdbEpisode>?
-    )
-
-    private data class TmdbEpisode(
-        @JsonProperty("episode_number") val episodeNumber: Int?,
-        val name: String?,
-        val overview: String?
-    )
+    private data class TmdbPage(val results: List<TmdbItem>?, @JsonProperty("total_pages") val totalPages: Int?)
+    private data class TmdbItem(val id: Int?, val title: String?, val name: String?, @JsonProperty("media_type") val mediaType: String?, @JsonProperty("poster_path") val posterPath: String?, @JsonProperty("release_date") val releaseDate: String?, @JsonProperty("first_air_date") val firstAirDate: String?)
+    private data class TmdbDetails(val title: String?, val name: String?, val overview: String?, @JsonProperty("poster_path") val posterPath: String?, @JsonProperty("release_date") val releaseDate: String?, @JsonProperty("first_air_date") val firstAirDate: String?)
 }
