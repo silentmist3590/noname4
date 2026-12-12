@@ -8,7 +8,7 @@ cloudstream {
     language = "en"
     description = "Motphimss - Phim mới, phim hay, xem vietsub"
     authors = listOf("silentmist3590 adaptation")
-    version = 1
+    version = 14
     status = 1
     tvTypes = listOf("Movie", "TvSeries")
 }
@@ -24,19 +24,6 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
-    }
-}
-
-kotlin {
-    jvmToolchain(17)
-    compilerOptions {
-        jvmTarget.set(JvmTarget.JVM_17)
-    }
-}
-
-tasks.withType<KotlinJvmCompile>().configureEach {
-    compilerOptions {
-        jvmTarget.set(JvmTarget.JVM_17)
     }
 }
 
