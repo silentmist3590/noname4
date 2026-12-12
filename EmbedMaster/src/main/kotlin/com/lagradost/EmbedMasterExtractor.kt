@@ -16,34 +16,46 @@ import org.jsoup.Jsoup
 class EmbedMasterExtractor {
     companion object {
         @Volatile var appContext: Context? = null
+        const val EMBED_BASE = "https://embedmaster.link"
         const val UA = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36"
     }
 
-    suspend fun invoke(data: String, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit): Boolean = withContext(Dispatchers.IO) {
+    suspend fun invoke(
+        data: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean = withContext(Dispatchers.IO) {
         val log = StringBuilder("EmbedMaster Log: $data\n")
         try {
-            val id = data.substringAfterLast(":")
-            val embedUrl = "https://embedmaster.link/movie/$id?skin=onyx&autoplay=on"
+            // SỬA LỖI TÁCH ID: Xóa tất cả các đường dẫn dư thừa, chỉ lấy số ID cuối
+            val id = data.split('/').last().filter { it.isDigit() }
+            
+            if (id.isBlank()) {
+                log.append("Error: ID không hợp lệ\n")
+                copyToClipboard(log.toString())
+                return@withContext false
+            }
+
+            val embedUrl = "$EMBED_BASE/movie/$id?skin=onyx&autoplay=on"
+            log.append("Embed URL: $embedUrl\n")
+            
             val headers = mapOf("Referer" to "https://embedmaster.link/", "User-Agent" to UA)
 
-            val html = Jsoup.connect(embedUrl).headers(headers).timeout(15000).get().html()
-            val regex = Regex("""https?://[^\s"'<>]+?\.(?:m3u8|mp4)(?:\?[^\s"'<>]*)?""")
-            val urls = regex.findAll(html).map { it.value.trimEnd(',', ')', ';', '"', '\'') }.distinct().take(10).toList()
+            val doc = Jsoup.connect(embedUrl).headers(headers).timeout(15000).get()
+            val regex = Regex("""https?://[^\s"'<>]+?\.(?:m3u8|mp4)""")
+            val urls = regex.findAll(doc.html()).map { it.value }.distinct().toList()
 
-            urls.forEach { url ->
-                callback(newExtractorLink("EmbedMaster", "EmbedMaster", url, null) {
-                    this.referer = embedUrl; this.quality = 1080; this.headers = headers
-                })
+            for (url in urls) {
+                callback(
+                    newExtractorLink("EmbedMaster", "EmbedMaster", url, null) {
+                        referer = embedUrl
+                        quality = 1080
+                        this.headers = headers
+                    }
+                )
             }
-
-            if (urls.isEmpty()) {
-                callback(newExtractorLink("EmbedMaster", "EmbedMaster (Web)", embedUrl, null) {
-                    this.referer = "https://embedmaster.link/"; this.quality = 0; this.headers = headers
-                })
-                log.append("Miss: Không tìm thấy link trực tiếp, trả về WebView.\n")
-                copyToClipboard(log.toString())
-            }
-            return@withContext true
+            
+            return@withContext urls.isNotEmpty()
         } catch (e: Exception) {
             log.append("Error: ${e.message}\n")
             copyToClipboard(log.toString())
