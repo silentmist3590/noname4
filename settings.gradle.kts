@@ -1,5 +1,5 @@
 include(":Vrock")
-include(":CodeSpecters")
+include(":EmbedMaster")
 
 
 pluginManagement {
