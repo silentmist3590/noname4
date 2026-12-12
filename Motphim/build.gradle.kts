@@ -27,6 +27,18 @@ android {
     }
 }
 
+// === THÊM PHẦN NÀY ĐỂ FIX LỖI JVM TARGET ===
+kotlin {
+    // Cấu hình Kotlin dùng JDK 17 tương thích với Java compileOptions
+    jvmToolchain(17)
+    
+    // Phương pháp dự phòng nếu jvmToolchain không được hỗ trợ
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
+    }
+}
+// ==============================================
+
 dependencies {
     compileOnly("com.github.recloudstream:cloudstream:-SNAPSHOT")
     implementation("org.jsoup:jsoup:1.17.2")
