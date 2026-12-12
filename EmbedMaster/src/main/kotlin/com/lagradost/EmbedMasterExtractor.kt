@@ -1,18 +1,12 @@
 package com.lagradost
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
-import android.os.Handler
-import android.os.Looper
-import android.widget.Toast
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.jsoup.Jsoup
-import org.jsoup.nodes.Document
 
 class EmbedMasterExtractor {
     companion object {
@@ -21,72 +15,123 @@ class EmbedMasterExtractor {
         const val UA = "Mozilla/5.0 (Linux; Android 7.0; SM-T500) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.0.0 Safari/537.36"
     }
 
+    private data class EmbedTarget(
+        val url: String,
+        val isTv: Boolean
+    )
+
+    private fun parseEmbedTarget(data: String): EmbedTarget? {
+        val value = data.trim()
+
+        if (value.startsWith("embedmaster:movie:")) {
+            val id = value.removePrefix("embedmaster:movie:")
+                .substringBefore(":")
+                .takeWhile { it.isLetterOrDigit() || it == '-' }
+            if (id.isBlank()) return null
+
+            return EmbedTarget(
+                "$EMBED_BASE/movie/$id?skin=onyx&welcome_page=off&autoplay=on",
+                false
+            )
+        }
+
+        if (value.startsWith("embedmaster:tv:")) {
+            val parts = value.split(":")
+            val id = parts.getOrNull(2)
+                ?.takeWhile { it.isLetterOrDigit() || it == '-' }
+                .orEmpty()
+            val season = parts.getOrNull(3)?.toIntOrNull()
+            val episode = parts.getOrNull(4)?.toIntOrNull()
+            if (id.isBlank() || season == null || episode == null || season < 0 || episode < 1) {
+                return null
+            }
+
+            return EmbedTarget(
+                "$EMBED_BASE/tv/$id/$season/$episode?skin=onyx&welcome_page=off&autoplay=on",
+                true
+            )
+        }
+
+        // Keep compatibility with older plugin data that stored a full embed URL.
+        if (value.startsWith("https://embedmaster.link/movie/") ||
+            value.startsWith("https://embedmaster.link/tv/")
+        ) {
+            return EmbedTarget(value, value.contains("/tv/"))
+        }
+
+        return null
+    }
+
     suspend fun invoke(
         data: String,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean = withContext(Dispatchers.IO) {
-        val log = StringBuilder("EmbedMaster loadLinks: $data\n")
-        var result = false
-        try {
-            var id = data.substringAfterLast(":")
-            id = id.takeWhile { it.isLetterOrDigit() || it == '-' }
-            
-            // 1. Phụ đề (Giữ nguyên logic của file gốc của bạn)
-            try {
-                // Giả sử EmbedMasterSubtitles đã có sẵn
-                EmbedMasterSubtitles.load(id, subtitleCallback)
-            } catch (e: Exception) {
-                log.append("Phụ đề lỗi: ${e.message}\n")
-            }
+        val target = parseEmbedTarget(data) ?: return@withContext false
+        val headers = mapOf(
+            "Referer" to "$EMBED_BASE/",
+            "User-Agent" to UA
+        )
 
-            // 2. Sniff video thực tế (Kết hợp logic của tôi)
-            val embedUrl = "$EMBED_BASE/movie/$id?skin=onyx&welcome_page=off&autoplay=on"
-            val headers = mapOf(
-                "Referer" to "$EMBED_BASE/",
-                "User-Agent" to UA
-            )
-
-            // Tải trang embed bằng Jsoup
-            val doc: Document = Jsoup.connect(embedUrl)
+        // The embed page is JavaScript-driven; a static scan may return no media
+        // URL. Keep the documented player URL as a fallback if sniffing fails.
+        val mediaUrls = runCatching {
+            val doc = Jsoup.connect(target.url)
                 .headers(headers)
                 .timeout(15000)
                 .get()
-            val html = doc.html()
 
-            // Regex trích xuất link video thật (.m3u8, .mp4)
-            val regex = Regex("""https?://[^\s"'<>]+?\.(?:m3u8|mp4)(?:\?[^\s"'<>]*)?""")
-            val mediaUrls = regex.findAll(html).map { it.value.trimEnd(',', ')', ';', '"', '\'') }.distinct().take(10).toList()
+            val regex = Regex(
+                """https?://[^\s"'<>]+?\.(?:m3u8|mp4)(?:\?[^\s"'<>]*)?""",
+                RegexOption.IGNORE_CASE
+            )
+            regex.findAll(doc.html())
+                .map { it.value.trimEnd(',', ')', ';', '"', '\'') }
+                .distinct()
+                .take(10)
+                .toList()
+        }.getOrDefault(emptyList())
 
-            var delivered = 0
-            for (url in mediaUrls) {
+        if (mediaUrls.isNotEmpty()) {
+            mediaUrls.forEachIndexed { index, mediaUrl ->
+                val linkName = if (target.isTv) {
+                    "EmbedMaster TV " + (index + 1)
+                } else {
+                    "EmbedMaster " + (index + 1)
+                }
                 callback(
-                    newExtractorLink("EmbedMaster", "EmbedMaster", url, null) {
-                        referer = embedUrl
+                    newExtractorLink(
+                        "EmbedMaster",
+                        linkName,
+                        mediaUrl,
+                        null
+                    ) {
+                        referer = target.url
                         quality = 1080
                         this.headers = headers
                     }
                 )
-                delivered++
             }
-
-            // Fallback (giữ nguyên để tránh trường hợp sniff trắng tay)
-            if (delivered == 0) {
-                callback(
-                    newExtractorLink("EmbedMaster", "EmbedMaster (WebView)", embedUrl, null) {
-                        referer = "https://embedmaster.link/"
-                        quality = 0
-                        this.headers = headers
-                    }
-                )
-                delivered = 1
-            }
-
-            result = delivered > 0
-        } catch (e: Exception) {
-            log.append("Lỗi: ${e.message}")
-            result = false
+            return@withContext true
         }
-        return@withContext result
+
+        val fallbackName = if (target.isTv) {
+            "EmbedMaster TV (WebView)"
+        } else {
+            "EmbedMaster (WebView)"
+        }
+        callback(
+            newExtractorLink(
+                "EmbedMaster",
+                fallbackName,
+                target.url,
+                null
+            ) {
+                referer = "$EMBED_BASE/"
+                quality = 0
+                this.headers = headers
+            }
+        )
+        true
     }
 }
