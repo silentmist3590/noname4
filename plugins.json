@@ -1,0 +1,62 @@
+[
+  {
+    "name": "Vrock",
+    "internalName": "Vrock",
+    "version": 14,
+    "status": 1,
+    "apiVersion": 1,
+    "fileSize": 60086,
+    "description": "Plugin Vrock",
+    "authors": [
+      "Silentmist3590"
+    ],
+    "repositoryUrl": "https://github.com/silentmist3590/noname4",
+    "url": "https://raw.githubusercontent.com/silentmist3590/noname4/builds/Vrock.cs3",
+    "iconUrl": "",
+    "tvTypes": [
+      "Movie",
+      "TvSeries"
+    ],
+    "language": "en"
+  },
+  {
+    "name": "Motphim",
+    "internalName": "Motphim",
+    "version": 15,
+    "status": 1,
+    "apiVersion": 1,
+    "fileSize": 15785,
+    "description": "Plugin Motphim",
+    "authors": [
+      "Silentmist3590"
+    ],
+    "repositoryUrl": "https://github.com/silentmist3590/noname4",
+    "url": "https://raw.githubusercontent.com/silentmist3590/noname4/builds/Motphim.cs3",
+    "iconUrl": "",
+    "tvTypes": [
+      "Movie",
+      "TvSeries"
+    ],
+    "language": "en"
+  },
+  {
+    "name": "EmbedMaster",
+    "internalName": "EmbedMaster",
+    "version": 9,
+    "status": 1,
+    "apiVersion": 1,
+    "fileSize": 20282,
+    "description": "Plugin EmbedMaster",
+    "authors": [
+      "Silentmist3590"
+    ],
+    "repositoryUrl": "https://github.com/silentmist3590/noname4",
+    "url": "https://raw.githubusercontent.com/silentmist3590/noname4/builds/EmbedMaster.cs3",
+    "iconUrl": "",
+    "tvTypes": [
+      "Movie",
+      "TvSeries"
+    ],
+    "language": "en"
+  }
+]
