@@ -1,11 +1,9 @@
 package com.lagradost.motphimss
 
-import com.cloudstream.app.util.Logger
+import android.util.Log
 import okhttp3.Headers
-import okhttp3.MediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.Request.Builder as RequestBuilder
 import okhttp3.Response
 import java.io.IOException
 import java.util.concurrent.TimeUnit
@@ -43,7 +41,7 @@ class MotphimssPlugin {
      * Returns list of category names with URLs
      */
     suspend fun fetchCategories(): List<CategoryItem> {
-        return tryCatch {
+        return try {
             val request = Request.Builder()
                 .url("$BASE_URL/phim")
                 .get()
@@ -52,18 +50,18 @@ class MotphimssPlugin {
 
             val response = httpClient.newCall(request).execute()
             if (!response.isSuccessful) {
-                Logger.w("Motphimss", "Failed to fetch categories: ${response.code()}")
+                Log.w("Motphimss", "Failed to fetch categories: ${response.code}")
                 return emptyList()
             }
 
             val html = response.body?.string() ?: return emptyList()
-            return parseCategories(html)
+            parseCategories(html)
         } catch (e: IOException) {
-            Logger.e("Motphimss", "IO Error fetching categories", e)
-            return emptyList()
+            Log.e("Motphimss", "IO Error fetching categories", e)
+            emptyList()
         } catch (e: Exception) {
-            Logger.e("Motphimss", "Error fetching categories", e)
-            return emptyList()
+            Log.e("Motphimss", "Error fetching categories", e)
+            emptyList()
         }
     }
 
@@ -76,9 +74,9 @@ class MotphimssPlugin {
         val pattern = """<a\s+[^>]*href="([^"]*phim[^"]*)"[^>]*>([^]+)</a>""".toRegex()
         val matches = pattern.findAll(html)
 
-        matches.forEach { match ->
-            val url = match.groupValue(1)
-            val title = match.groupValue(2).trim()
+        for (match in matches) {
+            val url = match.groupValues[1]
+            val title = match.groupValues[2].trim()
             if (url.isNotEmpty() && title.isNotEmpty() && !title.contains("Skip")) {
                 categories.add(CategoryItem(title, "$BASE_URL$url"))
             }
@@ -92,7 +90,7 @@ class MotphimssPlugin {
      * Handles infinite scroll / load more functionality
      */
     suspend fun fetchVideos(categoryUrl: String, page: Int = 1): VideoResult {
-        return tryCatch {
+        return try {
             val request = Request.Builder()
                 .url("$categoryUrl?page=$page")
                 .get()
@@ -101,18 +99,18 @@ class MotphimssPlugin {
 
             val response = httpClient.newCall(request).execute()
             if (!response.isSuccessful) {
-                Logger.w("Motphimss", "Failed to fetch videos: ${response.code()}")
+                Log.w("Motphimss", "Failed to fetch videos: ${response.code}")
                 return VideoResult(emptyList(), 0, false)
             }
 
             val html = response.body?.string() ?: return VideoResult(emptyList(), 0, false)
-            return parseVideos(html)
+            parseVideos(html)
         } catch (e: IOException) {
-            Logger.e("Motphimss", "IO Error fetching videos", e)
-            return VideoResult(emptyList(), 0, false)
+            Log.e("Motphimss", "IO Error fetching videos", e)
+            VideoResult(emptyList(), 0, false)
         } catch (e: Exception) {
-            Logger.e("Motphimss", "Error fetching videos", e)
-            return VideoResult(emptyList(), 0, false)
+            Log.e("Motphimss", "Error fetching videos", e)
+            VideoResult(emptyList(), 0, false)
         }
     }
 
@@ -125,17 +123,17 @@ class MotphimssPlugin {
 
         val videoPattern = """<article[^>]*class="[^"]*post[^"]*"[^>]*>.*?<h2[^>]*><a[^>]*href="([^"]*)"[^>]*>([^<]+)</a></h2>.*?<img[^>]*src="([^"]*)"[^>]*>""".toRegex()
 
-        val matches = videoPattern.matchAll(html)
+        val matches = videoPattern.findAll(html)
 
         var index = 0
         for (match in matches) {
-            val videoUrl = match.groupValue(1)
-            val title = match.groupValue(2).trim()
-            val thumbnail = match.groupValue(3)
+            val videoUrl = match.groupValues[1]
+            val title = match.groupValues[2].trim()
+            val thumbnail = match.groupValues[3]
 
             if (videoUrl.isNotEmpty() && title.isNotEmpty()) {
                 videos.add(VideoItem(
-                    id = index++, // Simple ID generation
+                    id = index++,
                     title = title,
                     thumbnail = thumbnail,
                     category = "motphimss"
@@ -166,15 +164,4 @@ class MotphimssPlugin {
         val count: Int,
         val hasNextPage: Boolean
     )
-}
-
-/**
- * Extension function for try-catch in suspend functions
- */
-fun <T> tryCatch(block: () -> T): T {
-    try {
-        return block()
-    } catch (e: Exception) {
-        throw e
-    }
 }
