@@ -8,11 +8,10 @@ import android.os.Looper
 import android.widget.Toast
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.utils.ExtractorLink
-import com.lagradost.cloudstream3.utils.newExtractorLink
-import com.lagradost.cloudstream3.utils.Qualities
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
 
 class EmbedMasterExtractor {
     companion object {
@@ -40,7 +39,6 @@ class EmbedMasterExtractor {
                 return@withContext false
             }
 
-            // Phụ đề (bọc try/catch: lỗi sub không làm hỏng video)
             try {
                 EmbedMasterSubtitles.load(id, subtitleCallback)
             } catch (e: Exception) {
@@ -54,8 +52,7 @@ class EmbedMasterExtractor {
                 "User-Agent" to UA
             )
 
-            // Tải trang embed bằng Jsoup
-            val doc = Jsoup.connect(embedUrl)
+            val doc: Document = Jsoup.connect(embedUrl)
                 .headers(headers)
                 .timeout(15000)
                 .get()
@@ -65,30 +62,31 @@ class EmbedMasterExtractor {
 
             var delivered = 0
             for (url in mediaUrls) {
-                // Dùng newExtractorLink đúng chuẩn API mới
                 callback(
-                    newExtractorLink(source = "EmbedMaster",
+                    ExtractorLink(
+                        source = "EmbedMaster",
                         name = "EmbedMaster",
                         url = url,
-                        type = null) {
-                        this.referer = embedUrl
-                        this.isM3u8 = url.endsWith(".m3u8", ignoreCase = true)
-                        this.headers = headers
-                    }
+                        referer = embedUrl,
+                        quality = 1080,
+                        isM3u8 = url.endsWith(".m3u8", ignoreCase = true),
+                        headers = headers
+                    )
                 )
                 delivered++
             }
 
             if (delivered == 0) {
                 callback(
-                    newExtractorLink(source = "EmbedMaster",
+                    ExtractorLink(
+                        source = "EmbedMaster",
                         name = "EmbedMaster (WebView)",
                         url = embedUrl,
-                        type = null) {
-                        this.referer = "$EMBED_BASE/"
-                        this.isM3u8 = false
-                        this.headers = headers
-                    }
+                        referer = "$EMBED_BASE/",
+                        quality = 0,
+                        isM3u8 = false,
+                        headers = headers
+                    )
                 )
                 delivered = 1
             }
