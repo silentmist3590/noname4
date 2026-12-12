@@ -1,3 +1,5 @@
+@file:Suppress("DEPRECATION")
+
 package com.lagradost
 
 import android.content.ClipData
@@ -118,6 +120,7 @@ class EmbedMasterExtractor {
             .filter { it.length > 12 }
             .distinct()
             .take(10)
+            .toList()
     }
 
     private fun copyLogToClipboard(text: String) {
