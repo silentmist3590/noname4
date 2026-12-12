@@ -11,12 +11,11 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Helper class for bypassing Cloudflare protection
- * Used by all scrapers in the motphimss plugin
  */
 object CloudflareHelper {
 
     /** Cloudflare headers */
-    private val cloudflareHeaders = mapOf(
+    private val cloudfireHeaders = mapOf(
         "User-Agent" to "Mozilla/5.0 (Linux; Android 7.0; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
         "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language" to "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
@@ -25,15 +24,10 @@ object CloudflareHelper {
         "DNT" to "1"
     )
 
-    /**
-     * Get standard Cloudflare headers
-     * @return Map of headers for Cloudflare bypass
-     */
-    fun getHeaders(): Map<String, String> {
-        return cloudfireHeaders
-    }
+    /** Get Cloudflare headers */
+    fun getHeaders(): Map<String, String> = cloudfireHeaders
 
-    /** Save cookies to SharedPreferences */
+    /** Save cookies */
     @JvmStatic
     fun saveCookies(context: android.content.Context, cookies: String?) {
         if (cookies != null && cookies.isNotEmpty()) {
@@ -51,21 +45,21 @@ object CloudflareHelper {
             .getString("cookies", null)
     }
 
-    /** Add referer header */
+    /** Add referer */
     fun addRefererHeader(baseHeaders: MutableMap<String, String>, referer: String?) {
         if (referer != null && referer.isNotEmpty()) {
             baseHeaders["Referer"] = referer
         }
     }
 
-    /** Add cookie header */
+    /** Add cookie */
     fun addCookieHeader(baseHeaders: MutableMap<String, String>, cookies: String?) {
         if (cookies != null && cookies.isNotEmpty()) {
             baseHeaders["Cookie"] = cookies
         }
     }
 
-    /** Setup OkHttp with Cloudflare support */
+    /** Setup OkHttp with Cloudflare */
     @JvmStatic
     fun setupOkHttpWithCloudflare(okHttpClient: OkHttpClient.Builder): OkHttpClient.Builder {
         okHttpClient.addNetworkInterceptor { chain ->
