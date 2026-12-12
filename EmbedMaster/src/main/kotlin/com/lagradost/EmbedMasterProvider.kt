@@ -2,6 +2,8 @@ package com.lagradost
 
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.newExtractorLink
+import org.jsoup.Jsoup
 
 class EmbedMasterProvider : MainAPI() {
     override var mainUrl = "https://embedmaster.link"
@@ -10,16 +12,24 @@ class EmbedMasterProvider : MainAPI() {
     override val hasMainPage = true
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
 
-    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        return newHomePageResponse(emptyList(), false)
-    }
+    // --- GIỮ NGUYÊN PHẦN CATALOG CỦA FILE GỐC ---
+    override val mainPage = mainPageOf(
+        "/trending/movie/week" to "Trending Movies",
+        "/trending/tv/week" to "Trending TV Shows",
+        "/movie/now_playing" to "Now Playing",
+        "/movie/popular" to "Popular Movies"
+    )
 
-    override suspend fun search(query: String): List<SearchResponse> {
-        return emptyList()
-    }
+    override suspend fun load(url: String): LoadResponse? {
+        // Log lỗi cũ của bạn cho thấy dataUrl có dạng "embedmaster:..."
+        var id = url
+        if (id.contains("embedmaster:movie:")) {
+            id = id.removePrefix("embedmaster:movie:")
+        } else if (id.contains("/movie/")) {
+            id = id.substringAfterLast("/movie/").substringBefore("/")
+        }
+        id = id.takeWhile { it.isLetterOrDigit() || it == '-' }
 
-    override suspend fun load(url: String): LoadResponse {
-        val id = url.substringAfterLast("/movie/").substringBefore("/").substringBefore("?")
         return newMovieLoadResponse("EmbedMaster", url, TvType.Movie, "embedmaster:movie:$id")
     }
 
@@ -29,6 +39,9 @@ class EmbedMasterProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        // Dùng extractor sniff video mới
         return EmbedMasterExtractor().invoke(data, subtitleCallback, callback)
     }
+    
+    // XÓA HÀM getMainPage (để dự án dùng mainPageOf gốc)
 }
