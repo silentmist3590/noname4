@@ -56,5 +56,3 @@ class EmbedMasterProvider : MainAPI() {
         return EmbedMasterExtractor().invoke(data, subtitleCallback, callback)
     }
 }
-
-@file:Suppress("DEPRECATION") // Tắt warning deprecated nếu Android Studio vẫn còn báo
