@@ -1,3 +1,5 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
 plugins {
     id("com.android.library")
     kotlin("android")
@@ -8,7 +10,7 @@ cloudstream {
     language = "en"
     description = "Motphimss - Phim mới, phim hay, xem vietsub"
     authors = listOf("silentmist3590 adaptation")
-    version = 14
+    version = 15
     status = 1
     tvTypes = listOf("Movie", "TvSeries")
 }
@@ -26,9 +28,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_1_8
     }
 }
-
-// Thêm import JvmTarget để không bị unresolved reference
-import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 kotlin {
     compilerOptions {
