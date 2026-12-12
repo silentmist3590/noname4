@@ -1,81 +1,64 @@
 package com.lagradost
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.widget.Toast
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.jsoup.Jsoup
-import org.jsoup.nodes.Document
 
 class EmbedMasterExtractor {
-    suspend fun invoke(
-        data: String,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
-    ): Boolean = withContext(Dispatchers.IO) {
+    companion object {
+        @Volatile var appContext: Context? = null
+        const val UA = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36"
+    }
+
+    suspend fun invoke(data: String, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit): Boolean = withContext(Dispatchers.IO) {
+        val log = StringBuilder("EmbedMaster Log: $data\n")
         try {
-            var id = data.substringAfterLast(":")
-            id = id.takeWhile { it.isLetterOrDigit() || it == '-' }
-            if (id.isBlank()) {
-                return@withContext false
-            }
+            val id = data.substringAfterLast(":")
+            val embedUrl = "https://embedmaster.link/movie/$id?skin=onyx&autoplay=on"
+            val headers = mapOf("Referer" to "https://embedmaster.link/", "User-Agent" to UA)
 
-            // --- PHỤ ĐỀ (Stub, có thể bổ sung WyzieSub/OpenSubtitles sau) ---
-            try {
-                // Nếu bạn có class EmbedMasterSubtitles, hãy bỏ comment dòng sau:
-                // EmbedMasterSubtitles.load(id, subtitleCallback)
-            } catch (_: Exception) {
-                // Bỏ qua lỗi phụ đề để không làm hỏng phát video
-            }
-
-            // --- LẤY LINK VIDEO THỰC TẾ TỪ IFRAME ---
-            val embedUrl = "https://embedmaster.link/movie/$id?skin=onyx&welcome_page=off&autoplay=on"
-            val headers = mapOf(
-                "Referer" to "https://embedmaster.link/",
-                "User-Agent" to "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36"
-            )
-
-            val doc: Document = Jsoup.connect(embedUrl)
-                .headers(headers)
-                .timeout(15000)
-                .get()
-            val html = doc.html()
-
+            val html = Jsoup.connect(embedUrl).headers(headers).timeout(15000).get().html()
             val regex = Regex("""https?://[^\s"'<>]+?\.(?:m3u8|mp4)(?:\?[^\s"'<>]*)?""")
-            val mediaUrls = regex.findAll(html)
-                .map { it.value.trimEnd(',', ')', ';', '"', '\'') }
-                .filter { it.length > 12 }
-                .distinct()
-                .take(10)
-                .toList()
+            val urls = regex.findAll(html).map { it.value.trimEnd(',', ')', ';', '"', '\'') }.distinct().take(10).toList()
 
-            var delivered = 0
-            for (url in mediaUrls) {
-                callback(
-                    newExtractorLink("EmbedMaster", "EmbedMaster", url, null) {
-                        referer = embedUrl
-                        quality = 1080
-                        this.headers = headers
-                    }
-                )
-                delivered++
+            urls.forEach { url ->
+                callback(newExtractorLink("EmbedMaster", "EmbedMaster", url, null) {
+                    this.referer = embedUrl; this.quality = 1080; this.headers = headers
+                })
             }
 
-            if (delivered == 0) {
-                callback(
-                    newExtractorLink("EmbedMaster", "EmbedMaster (WebView)", embedUrl, null) {
-                        referer = "https://embedmaster.link/"
-                        quality = 0
-                        this.headers = headers
-                    }
-                )
-                delivered = 1
+            if (urls.isEmpty()) {
+                callback(newExtractorLink("EmbedMaster", "EmbedMaster (Web)", embedUrl, null) {
+                    this.referer = "https://embedmaster.link/"; this.quality = 0; this.headers = headers
+                })
+                log.append("Miss: Không tìm thấy link trực tiếp, trả về WebView.\n")
+                copyToClipboard(log.toString())
             }
-
-            return@withContext delivered > 0
-        } catch (_: Exception) {
+            return@withContext true
+        } catch (e: Exception) {
+            log.append("Error: ${e.message}\n")
+            copyToClipboard(log.toString())
             return@withContext false
+        }
+    }
+
+    private fun copyToClipboard(text: String) {
+        val ctx = appContext ?: return
+        Handler(Looper.getMainLooper()).post {
+            runCatching {
+                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("embedmaster_log", text))
+                Toast.makeText(ctx, "Đã copy log lỗi", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 }
