@@ -1,3 +1,5 @@
+@file:Suppress("DEPRECATION")
+
 package com.lagradost
 
 import com.lagradost.cloudstream3.MainAPI
