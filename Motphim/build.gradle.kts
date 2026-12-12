@@ -27,9 +27,13 @@ android {
     }
 }
 
+// Thêm import JvmTarget để không bị unresolved reference
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
 kotlin {
     compilerOptions {
-        jvmTarget = "1.8"
+        // Sử dụng .set() vì jvmTarget là Property<JvmTarget>, không phải String
+        jvmTarget.set(JvmTarget.JVM_1_8)
     }
 }
 
