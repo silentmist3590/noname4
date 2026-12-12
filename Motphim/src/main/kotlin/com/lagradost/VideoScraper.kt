@@ -1,9 +1,13 @@
 package com.lagradost.motphimss
 
 import com.cloudstream.app.util.Logger
-import okhttp3.*
+import okhttp3.Headers
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Request.Builder as RequestBuilder
+import okhttp3.Response
 import java.io.IOException
-import java.util.concurrent.TimeOutException
+import java.util.concurrent.TimeUnit
 
 /**
  * Video scraper for motphimss.com
@@ -15,13 +19,6 @@ class VideoScraper {
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
-        .addInterceptor { chain ->
-            val request = chain.request()
-            val newRequest = request.newBuilder()
-                .headers(Headers.of(CloudflareHelper.getHeaders()))
-                .build()
-            chain.proceed(newRequest)
-        }
         .build()
 
     /** Base URL for motphimss */
@@ -29,16 +26,16 @@ class VideoScraper {
 
     /** Fetch videos from a category with pagination support */
     suspend fun fetchVideos(categoryUrl: String, page: Int = 1): VideoResult {
-        try {
+        return tryCatch {
             val request = Request.Builder()
                 .url("$BASE_URL$categoryUrl?page=$page")
                 .get()
-                .headers(Headers.of(CloudflareHelper.getHeaders()))
+                .headers(CloudflareHelper.getHeaders())
                 .build()
 
             val response = httpClient.newCall(request).execute()
             if (!response.isSuccessful) {
-                Logger.w("VideoScraper", "Failed to fetch videos page $page: ${response.code}")
+                Logger.w("VideoScraper", "Failed to fetch videos page $page: ${response.code()}")
                 return VideoResult(emptyList(), 0, false)
             }
 
@@ -56,14 +53,9 @@ class VideoScraper {
     /** Parse video page HTML and extract video items */
     private fun parseVideoPage(html: String): VideoResult {
         val videos = mutableListOf<VideoItem>()
-        val hasNextPage = StringBuilder()
+        val hasNextPage = false
 
-        // Pattern to find video items in the grid/list
-        val videoPattern = """<article[^>]*class="[^"]*post[^"]*"[^>]*>.*?
-                            <h2[^>]*><a[^>]*href="([^"]*)"[^>]*>([^<]+)</a></h2>.*?
-                            <img[^>]*src="([^"]*)"[^>]*>.*?
-                            <div[^>]*class="[^"]*quality[^"]*"[^>]*>([^<]+)</div>
-                        """.toRegex(VALUE_FLAGS.MULTILINE)
+        val videoPattern = """<article[^>]*class="[^"]*post[^"]*"[^>]*>.*?<h2[^>]*><a[^>]*href="([^"]*)"[^>]*>([^<]+)</a></h2>.*?<img[^>]*src="([^"]*)"[^>]*>""".toRegex()
 
         val matches = videoPattern.matchAll(html)
 
@@ -72,63 +64,55 @@ class VideoScraper {
             val videoUrl = match.groupValue(1)
             val title = match.groupValue(2)?.trim() ?: continue
             val thumbnail = match.groupValue(3)
-            val quality = match.groupValue(4)?.trim() ?: "HD"
 
             if (videoUrl.isNotEmpty() && title.isNotEmpty()) {
                 videos.add(VideoItem(
-                    id = index++, // Simple ID generation
+                    id = index++,
                     title = title,
                     thumbnail = thumbnail,
-                    quality = quality,
                     category = "motphimss"
                 ))
             }
         }
 
-        // Check for next page link
-        if (html.contains("next") || html.contains("page-numbers") || html.contains("load-more")) {
-            hasNextPage.append("true")
-        }
-
-        return VideoResult(videos, videos.size, hasNextPage.toString().toBoolean())
+        return VideoResult(videos, videos.size, hasNextPage)
     }
 
     /** Fetch stream URL for a specific video and quality */
     suspend fun fetchStreamUrl(videoId: Int, quality: String): StreamResult {
-        try {
-            // First, get the video page to find the stream URL
+        return tryCatch {
             val videoPageUrl = "$BASE_URL/phim/xem/$videoId"
             val request = Request.Builder()
                 .url(videoPageUrl)
                 .get()
-                .headers(Headers.of(CloudflareHelper.getHeaders()))
+                .headers(CloudflareHelper.getHeaders())
                 .build()
 
             val response = httpClient.newCall(request).execute()
             if (!response.isSuccessful) {
-                return StreamResult(null, "Failed to fetch video page: ${response.code}")
+                return StreamResult(null, "Failed to fetch video page: ${response.code()}")
             }
 
             val html = response.body?.string() ?: return StreamResult(null, "Empty video page")
 
-            // Extract stream URL from the video page
             val streamUrl = extractStreamUrl(html, quality)
 
             if (streamUrl.isNotEmpty()) {
-                // Follow any redirects or return direct URL
                 val streamRequest = Request.Builder()
                     .url(streamUrl)
                     .get()
-                    .headers(Headers.of(
-                        CloudflareHelper.getHeaders() + mapOf(
-                            "Referer" to "$BASE_URL/phim/$videoId"
+                    .headers(
+                        Headers.of(
+                            CloudflareHelper.cloudfireHeaders + mapOf(
+                                "Referer" to "$BASE_URL/phim/$videoId"
+                            )
                         )
-                    ))
+                    )
                     .build()
 
                 val streamResponse = httpClient.newCall(streamRequest).execute()
                 if (!streamResponse.isSuccessful) {
-                    return StreamResult(null, "Failed to fetch stream: ${streamResponse.code}")
+                    return StreamResult(null, "Failed to fetch stream: ${streamResponse.code()}")
                 }
 
                 val finalUrl = streamResponse.header("Location")
@@ -152,11 +136,10 @@ class VideoScraper {
 
     /** Extract stream URL from video page HTML */
     private fun extractStreamUrl(html: String, quality: String): String {
-        // Look for video sources in HTML5 video tags
         val patterns = listOf(
             """<source[^>]*src="([^"]*)"[^>]*type="video/mp4"""",
             """<video[^>]*src="([^"]*)"[^>]*>,
-            """<a[^>]*href="([^"]*[^"]*$quality[^"]*)"[^>]*>[^<]*</a>"""
+            """<a[^>]*href="([^"]*quality[^"]*)"[^>]*>[^<]*</a>"""
         )
 
         for (pattern in patterns) {
@@ -169,7 +152,6 @@ class VideoScraper {
             }
         }
 
-        // fallback: look for any video source
         val anySourcePattern = """<source[^>]*src="([^"]*)""".toRegex()
         val anyMatch = anySourcePattern.matchFirst(html)
         return if (anyMatch.find()) anyMatch.groupValue(1) else ""
@@ -194,3 +176,13 @@ class VideoScraper {
         val streamUrl: String?,
         val error: String?
     )
+}
+
+/** Extension function for try-catch */
+fun <T> tryCatch(block: () -> T): T {
+    try {
+        return block()
+    } catch (e: Exception) {
+        throw e
+    }
+}
