@@ -5,11 +5,6 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import java.net.URLEncoder
 
-/**
- * EmbedMaster is a player/embed service, not a public catalogue website.
- * Use the repository's TMDB proxy for discovery and metadata, then send
- * the selected TMDB ID to EmbedMaster's documented movie/TV embed URL.
- */
 class EmbedMasterProvider : MainAPI() {
     override var mainUrl = "https://embedmaster.link"
     override var name = "EmbedMaster"
@@ -19,8 +14,7 @@ class EmbedMasterProvider : MainAPI() {
 
     private val tmdbApi = "https://tmdb-proxy.silentmist3590.workers.dev/3"
     private val tmdbKey = "c3d997893bf55c01f39f821b53781547"
-    private val userAgent =
-        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36"
+    private val userAgent = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36"
 
     private fun tmdbHeaders() = mapOf("User-Agent" to userAgent)
 
@@ -31,13 +25,10 @@ class EmbedMasterProvider : MainAPI() {
         "$tmdbApi/tv/popular?api_key=$tmdbKey" to "Phim bộ phổ biến"
     )
 
-    override suspend fun getMainPage(
-        page: Int,
-        request: MainPageRequest
-    ): HomePageResponse {
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val pageUrl = if (page > 1) {
-            val separator = if (request.data.contains("?")) "&" else "?"
-            request.data + separator + "page=" + page
+            val sep = if (request.data.contains("?")) "&" else "?"
+            "$request.data$sep page=$page".replace(" ", "")
         } else {
             request.data
         }
@@ -49,16 +40,14 @@ class EmbedMasterProvider : MainAPI() {
         val items = response?.results.orEmpty().mapNotNull { it.toSearchResponse() }
         val hasNext = (response?.totalPages ?: 1) > page
 
-        // Always return a valid page object. A temporary API/network failure
-        // should show an empty category, not leave the provider view unrendered.
         return newHomePageResponse(request.name, items, hasNext = hasNext)
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
         if (query.isBlank()) return emptyList()
 
-        val searchUrl = "$tmdbApi/search/multi?api_key=$tmdbKey&query=" +
-            URLEncoder.encode(query.trim(), "UTF-8")
+        val encoded = URLEncoder.encode(query.trim(), "UTF-8")
+        val searchUrl = "$tmdbApi/search/multi?api_key=$tmdbKey&query=$encoded"
 
         val response = runCatching {
             app.get(searchUrl, headers = tmdbHeaders()).parsedSafe<TmdbPage>()
@@ -74,7 +63,7 @@ class EmbedMasterProvider : MainAPI() {
             "movie" -> false
             else -> name != null && title == null
         }
-        // The multi-search endpoint also returns people; ignore them.
+
         if (mediaType == "person") return null
 
         val displayTitle = if (isTv) name ?: title else title ?: name
@@ -86,7 +75,7 @@ class EmbedMasterProvider : MainAPI() {
         return if (isTv) {
             newTvSeriesSearchResponse(
                 displayTitle,
-                "$mainUrl/tv/$tmdbId",
+                "embedmaster:tv:$tmdbId:1:1",
                 TvType.TvSeries
             ) {
                 posterUrl = poster
@@ -95,7 +84,7 @@ class EmbedMasterProvider : MainAPI() {
         } else {
             newMovieSearchResponse(
                 displayTitle,
-                "$mainUrl/movie/$tmdbId",
+                "embedmaster:movie:$tmdbId",
                 TvType.Movie
             ) {
                 posterUrl = poster
@@ -105,67 +94,47 @@ class EmbedMasterProvider : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse? {
-        val match = Regex("""/(movie|tv)/(\d+)(?:/(\d+)/(\d+))?""")
-            .find(url) ?: return null
-
-        val type = match.groupValues[1]
-        val tmdbId = match.groupValues[2]
-        val isTv = type == "tv"
-        val requestedSeason = match.groupValues.getOrNull(3)?.toIntOrNull() ?: 1
+        val id = url.substringAfterLast(":")
+        val isTv = url.startsWith("embedmaster:tv:")
+        val type = if (isTv) "tv" else "movie"
 
         val details = runCatching {
             app.get(
-                "$tmdbApi/$type/$tmdbId?api_key=$tmdbKey",
+                "$tmdbApi/$type/$id?api_key=$tmdbKey",
                 headers = tmdbHeaders()
             ).parsedSafe<TmdbDetails>()
-        }.getOrNull()
+        }.getOrNull() ?: return null
 
-        val displayTitle = details?.title ?: details?.name ?: "EmbedMaster"
-        val poster = details?.posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
-        val year = (details?.releaseDate ?: details?.firstAirDate)?.take(4)?.toIntOrNull()
-        val plot = details?.overview
+        val displayTitle = details.title ?: details.name ?: "EmbedMaster"
+        val poster = details.posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
+        val plot = details.overview
 
-        if (!isTv) {
-            return newMovieLoadResponse(
+        return if (!isTv) {
+            newMovieLoadResponse(
                 displayTitle,
                 url,
                 TvType.Movie,
-                "embedmaster:movie:$tmdbId"
+                "embedmaster:movie:$id"
             ) {
                 posterUrl = poster
-                this.year = year
+                this.year = (details.releaseDate ?: details.firstAirDate)?.take(4)?.toIntOrNull()
                 this.plot = plot
             }
-        }
-
-        // Load the selected season (season 1 by default) so each episode
-        // carries the exact URL expected by EmbedMaster.
-        val season = runCatching {
-            app.get(
-                "$tmdbApi/tv/$tmdbId/season/$requestedSeason?api_key=$tmdbKey",
-                headers = tmdbHeaders()
-            ).parsedSafe<TmdbSeason>()
-        }.getOrNull()
-
-        val episodes = season?.episodes.orEmpty().mapNotNull { episode ->
-            val episodeNumber = episode.episodeNumber ?: return@mapNotNull null
-            newEpisode("embedmaster:tv:$tmdbId:$requestedSeason:$episodeNumber") {
-                this.name = episode.name?.takeIf { it.isNotBlank() } ?: "Tập $episodeNumber"
-                this.season = requestedSeason
-                this.episode = episodeNumber
-                this.description = episode.overview
+        } else {
+            newTvSeriesLoadResponse(
+                displayTitle,
+                url,
+                TvType.TvSeries,
+                listOf(newEpisode("embedmaster:tv:$id:1:1") {
+                    this.name = "Tập 1"
+                    this.season = 1
+                    this.episode = 1
+                })
+            ) {
+                posterUrl = poster
+                this.year = (details.releaseDate ?: details.firstAirDate)?.take(4)?.toIntOrNull()
+                this.plot = plot
             }
-        }
-
-        return newTvSeriesLoadResponse(
-            displayTitle,
-            url,
-            TvType.TvSeries,
-            episodes
-        ) {
-            posterUrl = poster
-            this.year = year
-            this.plot = plot
         }
     }
 
