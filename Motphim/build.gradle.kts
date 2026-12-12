@@ -22,15 +22,14 @@ android {
     }
 
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
+        sourceCompatibility = JavaVersion.VERSION_1_8
+        targetCompatibility = JavaVersion.VERSION_1_8
     }
 }
 
 kotlin {
-    // Cấu hình Kotlin dùng JDK 17
     compilerOptions {
-        jvmTarget = "17"
+        jvmTarget = "1.8"
     }
 }
 
