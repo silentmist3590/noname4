@@ -15,10 +15,11 @@ class EmbedMasterProvider : MainAPI() {
     override var mainUrl = "https://embedmaster.link"
     override var name = "EmbedMaster"
     override var lang = "vi"
-    override val hasMainPage = false
+    override val hasMainPage = true   // ← ĐỔI TỪ false SANG true
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse? {
+        // Trả về danh sách rỗng nhưng đủ để Cloudstream hiển thị plugin trên màn hình chính
         return newHomePageResponse(emptyList(), false)
     }
 
