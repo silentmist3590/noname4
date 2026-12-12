@@ -1,7 +1,9 @@
 package com.lagradost.motphimss
 
+import android.content.Context
 import android.util.Log
-import com.lagradost.cloudstream3.CloudstreamPlugin
+import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
+import com.lagradost.cloudstream3.plugins.Plugin
 import okhttp3.Headers
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -15,7 +17,11 @@ import java.util.concurrent.TimeUnit
  * Optimized for Android TV 1GB RAM, Android 7
  */
 @CloudstreamPlugin
-class MotphimssPlugin : CloudstreamPlugin() {
+class MotphimssPlugin : Plugin() {
+    override fun load(context: Context) {
+        // Plugin entry point - register your API here when ready
+        // registerMainAPI(MotphimssProvider())
+    }
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
