@@ -46,7 +46,7 @@ class EmbedMasterExtractor {
                 log.append("Phụ đề lỗi (bỏ qua): ${e.message}\n")
             }
 
-            // URL embed theo tài liệu
+            // URL embed theo tài liệu của EmbedMaster
             val embedUrl = "$EMBED_BASE/movie/$id?skin=onyx&welcome_page=off&autoplay=on"
             val headers = mapOf(
                 "Referer" to "$EMBED_BASE/",
@@ -54,7 +54,7 @@ class EmbedMasterExtractor {
                 "User-Agent" to UA
             )
 
-            // Tải trang embed bằng Jsoup (không cần app.get)
+            // Tải trang embed bằng Jsoup (tránh app.get không tồn tại)
             val doc: Document = Jsoup.connect(embedUrl)
                 .headers(headers)
                 .timeout(15000)
@@ -72,7 +72,7 @@ class EmbedMasterExtractor {
                         name = "EmbedMaster",
                         url = url,
                         referer = embedUrl,
-                        quality = 1080, // Int, không dùng Qualities object
+                        quality = 1080,
                         isM3u8 = url.endsWith(".m3u8", ignoreCase = true),
                         headers = headers
                     )
