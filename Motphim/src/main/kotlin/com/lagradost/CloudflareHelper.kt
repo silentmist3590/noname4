@@ -1,10 +1,9 @@
 package com.lagradost.motphimss
 
-import com.cloudstream.app.util.Logger
+import android.util.Log
 import okhttp3.Headers
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.Request.Builder as RequestBuilder
 import okhttp3.Response
 import java.io.IOException
 import java.util.concurrent.TimeUnit
@@ -15,7 +14,7 @@ import java.util.concurrent.TimeUnit
 object CloudflareHelper {
 
     /** Cloudflare headers */
-    private val cloudfireHeaders = mapOf(
+    private val cloudflareHeaders = mapOf(
         "User-Agent" to "Mozilla/5.0 (Linux; Android 7.0; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
         "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language" to "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
@@ -25,7 +24,7 @@ object CloudflareHelper {
     )
 
     /** Get Cloudflare headers */
-    fun getHeaders(): Map<String, String> = cloudfireHeaders
+    fun getHeaders(): Map<String, String> = cloudflareHeaders
 
     /** Save cookies */
     @JvmStatic
@@ -64,7 +63,7 @@ object CloudflareHelper {
     fun setupOkHttpWithCloudflare(okHttpClient: OkHttpClient.Builder): OkHttpClient.Builder {
         okHttpClient.addNetworkInterceptor { chain ->
             val request = chain.request()
-            val headersMap = request.headers().toMap()
+            val headersMap = request.headers.toMap()
             val newRequest = request.newBuilder()
                 .headers(Headers.of(headersMap))
                 .build()
