@@ -41,14 +41,12 @@ class EmbedMasterExtractor {
                 return@withContext false
             }
 
-            // Phụ đề (bọc try/catch: lỗi sub không làm hỏng video)
             try {
                 EmbedMasterSubtitles.load(id, subtitleCallback)
             } catch (e: Exception) {
                 log.append("Phụ đề lỗi (bỏ qua): ${e.message}\n")
             }
 
-            // URL embed theo tài liệu của EmbedMaster
             val embedUrl = "$EMBED_BASE/movie/$id?skin=onyx&welcome_page=off&autoplay=on"
             val headers = mapOf(
                 "Referer" to "$EMBED_BASE/",
@@ -56,14 +54,12 @@ class EmbedMasterExtractor {
                 "User-Agent" to UA
             )
 
-            // Tải trang embed bằng Jsoup (tránh app.get không tồn tại)
             val doc: Document = Jsoup.connect(embedUrl)
                 .headers(headers)
                 .timeout(15000)
                 .get()
             val html = doc.html()
 
-            // Tìm link video trong HTML
             val mediaUrls = findMediaUrls(html)
 
             var delivered = 0
@@ -82,7 +78,6 @@ class EmbedMasterExtractor {
                 delivered++
             }
 
-            // Fallback: nếu không tìm thấy stream trực tiếp, trả URL iframe để Cloudstream mở WebView
             if (delivered == 0) {
                 callback(
                     ExtractorLink(
