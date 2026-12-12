@@ -130,4 +130,40 @@ class MotphimssPlugin : CloudstreamPlugin() {
         var index = 0
         for (match in matches) {
             val videoUrl = match.groupValues[1]
-            val title
+            val title = match.groupValues[2].trim()
+            val thumbnail = match.groupValues[3]
+
+            if (videoUrl.isNotEmpty() && title.isNotEmpty()) {
+                videos.add(VideoItem(
+                    id = index++,
+                    title = title,
+                    thumbnail = thumbnail,
+                    category = "motphimss"
+                ))
+            }
+        }
+
+        return VideoResult(videos, videos.size, hasNextPage)
+    }
+
+    /** Data class for category items */
+    data class CategoryItem(
+        val title: String,
+        val url: String
+    )
+
+    /** Data class for video items */
+    data class VideoItem(
+        val id: Int,
+        val title: String,
+        val thumbnail: String?,
+        val category: String
+    )
+
+    /** Data class for video result */
+    data class VideoResult(
+        val videos: List<VideoItem>,
+        val count: Int,
+        val hasNextPage: Boolean
+    )
+}
