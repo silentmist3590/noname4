@@ -3,8 +3,6 @@ package com.lagradost.motphimss
 import android.util.Log
 import okhttp3.Headers
 import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.Response
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
@@ -25,6 +23,15 @@ object CloudflareHelper {
 
     /** Get Cloudflare headers */
     fun getHeaders(): Map<String, String> = cloudflareHeaders
+
+    /** Convert map to Headers using builder (modern OkHttp 4.x) */
+    fun headersOf(map: Map<String, String>): Headers {
+        val builder = Headers.Builder()
+        for ((key, value) in map) {
+            builder.add(key, value)
+        }
+        return builder.build()
+    }
 
     /** Save cookies */
     @JvmStatic
@@ -65,7 +72,7 @@ object CloudflareHelper {
             val request = chain.request()
             val headersMap = request.headers.toMap()
             val newRequest = request.newBuilder()
-                .headers(Headers.of(headersMap))
+                .headers(headersOf(headersMap))
                 .build()
             chain.proceed(newRequest)
         }
