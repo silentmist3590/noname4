@@ -1,6 +1,7 @@
 package com.lagradost.motphimss
 
 import android.util.Log
+import com.lagradost.cloudstream3.CloudstreamPlugin
 import okhttp3.Headers
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -13,7 +14,8 @@ import java.util.concurrent.TimeUnit
  * Cloudstream 4.5.2 compatible
  * Optimized for Android TV 1GB RAM, Android 7
  */
-class MotphimssPlugin {
+@CloudstreamPlugin
+class MotphimssPlugin : CloudstreamPlugin() {
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
@@ -128,40 +130,4 @@ class MotphimssPlugin {
         var index = 0
         for (match in matches) {
             val videoUrl = match.groupValues[1]
-            val title = match.groupValues[2].trim()
-            val thumbnail = match.groupValues[3]
-
-            if (videoUrl.isNotEmpty() && title.isNotEmpty()) {
-                videos.add(VideoItem(
-                    id = index++,
-                    title = title,
-                    thumbnail = thumbnail,
-                    category = "motphimss"
-                ))
-            }
-        }
-
-        return VideoResult(videos, videos.size, hasNextPage)
-    }
-
-    /** Data class for category items */
-    data class CategoryItem(
-        val title: String,
-        val url: String
-    )
-
-    /** Data class for video items */
-    data class VideoItem(
-        val id: Int,
-        val title: String,
-        val thumbnail: String?,
-        val category: String
-    )
-
-    /** Data class for video result */
-    data class VideoResult(
-        val videos: List<VideoItem>,
-        val count: Int,
-        val hasNextPage: Boolean
-    )
-}
+            val title
