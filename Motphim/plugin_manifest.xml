@@ -1,6 +1,4 @@
 <!-- Cloudstream Plugin Manifest for motphimss.com -->
-<!-- This file defines the plugin metadata for Cloudstream 4.5.2 -->
-
 <plugin>
     <name>motphimss</name>
     <package>com.example.cloudstream.plugin.motphimss</package>
@@ -25,7 +23,6 @@
             </intent-filter>
         </activity>
 
-        <!-- Video playback activity -->
         <activity
             android:name="com.example.cloudstream.plugin.motphimss.VideoPlayerActivity"
             android:label="Xem phim"
@@ -35,7 +32,6 @@
     </activities>
 
     <services>
-        <!-- Background scraper service -->
         <service
             android:name="com.example.cloudstream.plugin.motphimss.ScraperService"
             android:exported="false"
@@ -43,7 +39,6 @@
     </services>
 
     <receivers>
-        <!-- Broadcast receiver for clipboard log errors -->
         <receiver
             android:name="com.example.cloudstream.plugin.motphimss.ErrorLogReceiver"
             android:exported="false">
