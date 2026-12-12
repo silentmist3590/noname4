@@ -27,13 +27,11 @@ android {
     }
 }
 
-// === THÊM ĐOẠN NÀY ĐỂ FIX LỖI JVM TARGET (theo dự án của bạn) ===
-tasks.withType<KotlinJvmCompile> {
+kotlin {
     compilerOptions {
-        jvmTarget.set(JvmTarget.JVM_1_8)
+        jvmTarget = "1.8"
     }
 }
-// ============================================================
 
 dependencies {
     compileOnly("com.github.recloudstream:cloudstream:-SNAPSHOT")
