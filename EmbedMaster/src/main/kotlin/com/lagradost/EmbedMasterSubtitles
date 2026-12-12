@@ -10,7 +10,6 @@ object EmbedMasterSubtitles {
     private const val UA = "EmbedMasterCloudstream v1.0"
 
     suspend fun load(id: String, subtitleCallback: (SubtitleFile) -> Unit) = withContext(Dispatchers.IO) {
-        // WyzieSub (chỉ hoạt động với IMDb id dạng ttxxxx)
         if (id.startsWith("tt")) {
             try {
                 val url = "https://sub.wyzie.ru/search?imdb_id=${URLEncoder.encode(id.removePrefix("tt"), "UTF-8")}"
