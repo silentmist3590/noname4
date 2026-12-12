@@ -18,8 +18,6 @@ object EmbedMasterSubtitles {
                 // Ví dụ: subtitleCallback(SubtitleFile("Tiếng Việt", "https://.../sub.vtt", "vi"))
             } catch (_: Exception) {}
         }
-
         // OpenSubtitles cần API key riêng. Nếu bạn có key, hãy bổ sung ở đây.
-        // Mục tiêu: tối đa 2 sub Việt; nếu không có sub Việt thì lấy tối đa 2 sub Anh.
     }
 }
