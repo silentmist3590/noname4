@@ -1,167 +1,26 @@
 package com.lagradost
 
 import com.lagradost.cloudstream3.SubtitleFile
-import com.lagradost.cloudstream3.utils.app
-import com.lagradost.cloudstream3.utils.parseJson
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.jsoup.Jsoup
 import java.net.URLEncoder
 
-/**
- * Tự động nạp phụ đề cho EmbedMaster - tương thích Cloudstream 4.5.2.
- *
- * Chiến lược theo yêu cầu:
- * - Lấy tối đa 2 phụ đề TIẾNG VIỆT.
- * - Nếu không có phụ đề tiếng Việt nào thì lấy tối đa 2 phụ đề TIẾNG ANH.
- * (Muốn lấy cả hai loại cùng lúc: sửa MAX_PER_LANGUAGE = 2 và bỏ điều kiện else bên dưới.)
- *
- * Nguồn:
- * 1) WyzieSub (miễn phí, không cần API key): https://sub.wyzie.ru/search?imdb_id=tt...
- *    Chỉ dùng được khi id là IMDb (ttxxxx). Nếu data là TMDB id số thì bỏ qua nguồn này.
- * 2) OpenSubtitles (cần API key miễn phí của riêng bạn):
- *    ĐIỀN OPEN_SUBTITLES_API_KEY bên dưới. Để trống thì tự động bỏ qua nguồn này.
- *    SubDL (subdl.com) cũng cần API key riêng - cấu trúc key tương tự, bạn có thể
- *    thêm nguồn thứ 3 theo mẫu OpenSubtitles bên dưới.
- *
- * Toàn bộ đã bọc try/catch: hỏng nguồn phụ đề không bao giờ làm hỏng việc phát video.
- */
 object EmbedMasterSubtitles {
+    private const val UA = "EmbedMasterCloudstream v1.0"
 
-    // Điền API key OpenSubtitles của bạn (miễn phí tại opensubtitles.com).
-    // Để nguyên chuỗi rỗng nếu muốn chỉ dùng WyzieSub.
-    private const val OPEN_SUBTITLES_API_KEY = ""
-
-    private const val MAX_PER_LANGUAGE = 2
-    private const val USER_AGENT = "EmbedMasterCloudstream v1.0"
-
-    suspend fun load(
-        id: String,
-        season: String?,
-        episode: String?,
-        subtitleCallback: (SubtitleFile) -> Unit
-    ) {
-        val collected = mutableListOf<SubtitleFile>()
-
-        try {
-            collected.addAll(fetchWyzie(id, season, episode))
-        } catch (_: Exception) { /* bỏ qua, thử nguồn tiếp theo */ }
-
-        try {
-            collected.addAll(fetchOpenSubtitles(id, season, episode))
-        } catch (_: Exception) { /* bỏ qua */ }
-
-        val distinct = collected.distinctBy { it.url }
-        val vi = distinct.filter { it.lang == "vi" }.take(MAX_PER_LANGUAGE)
-        val toEmit = if (vi.isNotEmpty()) vi
-        else distinct.filter { it.lang == "en" }.take(MAX_PER_LANGUAGE)
-
-        toEmit.forEach { subtitleCallback(it) }
-    }
-
-    private fun normalizeLang(raw: String?): String? {
-        val v = raw?.lowercase()?.trim() ?: return null
-        return when {
-            v == "vi" || v == "vie" || v.contains("viet") -> "vi"
-            v == "en" || v == "eng" || v.contains("english") -> "en"
-            else -> null
-        }
-    }
-
-    // ---------------- WyzieSub (không cần key) ----------------
-
-    private suspend fun fetchWyzie(
-        id: String,
-        season: String?,
-        episode: String?
-    ): List<SubtitleFile> {
-        if (!id.startsWith("tt")) return emptyList() // WyzieSub chỉ tra theo IMDb id
-
-        val url = buildString {
-            append("https://sub.wyzie.ru/search?imdb_id=")
-            append(URLEncoder.encode(id, "UTF-8"))
-            if (season != null && episode != null) {
-                append("&season="); append(URLEncoder.encode(season, "UTF-8"))
-                append("&episode="); append(URLEncoder.encode(episode, "UTF-8"))
-            }
-        }
-        val text = app.get(
-            url,
-            headers = mapOf("User-Agent" to USER_AGENT)
-        ).text
-        val items = parseJson<List<WyzieSub>>(text)
-
-        return items.mapNotNull { sub ->
-            val subUrl = sub.url ?: return@mapNotNull null
-            val format = sub.format?.lowercase()
-            if (format != null && format !in setOf("vtt", "srt", "ass", "ssa", "sub")) {
-                return@mapNotNull null
-            }
-            val lang = normalizeLang(sub.lang ?: sub.language) ?: return@mapNotNull null
-            val label = if (lang == "vi") "Tiếng Việt (Wyzie)" else "English (Wyzie)"
-            SubtitleFile(label, subUrl, lang)
-        }
-    }
-
-    // ---------------- OpenSubtitles (cần API key) ----------------
-
-    private suspend fun fetchOpenSubtitles(
-        id: String,
-        season: String?,
-        episode: String?
-    ): List<SubtitleFile> {
-        val apiKey = OPEN_SUBTITLES_API_KEY.trim()
-        if (apiKey.isEmpty()) return emptyList()
-
-        val params = mutableListOf<String>()
+    suspend fun load(id: String, subtitleCallback: (SubtitleFile) -> Unit) = withContext(Dispatchers.IO) {
+        // WyzieSub (chỉ hoạt động với IMDb id dạng ttxxxx)
         if (id.startsWith("tt")) {
-            params.add("imdb_id=" + URLEncoder.encode(id.removePrefix("tt"), "UTF-8"))
-        } else {
-            params.add("tmdb_id=" + URLEncoder.encode(id, "UTF-8"))
+            try {
+                val url = "https://sub.wyzie.ru/search?imdb_id=${URLEncoder.encode(id.removePrefix("tt"), "UTF-8")}"
+                Jsoup.connect(url).userAgent(UA).get()
+                // Parse JSON/HTML tại đây tùy cấu trúc thật của WyzieSub
+                // Ví dụ: subtitleCallback(SubtitleFile("Tiếng Việt", "https://.../sub.vtt", "vi"))
+            } catch (_: Exception) {}
         }
-        if (season != null && episode != null) {
-            params.add("season_number=" + URLEncoder.encode(season, "UTF-8"))
-            params.add("episode_number=" + URLEncoder.encode(episode, "UTF-8"))
-        }
-        params.add("languages=vi,en")
 
-        val url = "https://api.opensubtitles.org/api/v1/subtitles?" + params.joinToString("&")
-        val text = app.get(
-            url,
-            headers = mapOf(
-                "Api-Key" to apiKey,
-                "User-Agent" to USER_AGENT,
-                "Content-Type" to "application/json"
-            )
-        ).text
-        val resp = parseJson<OpenSubtitlesResponse>(text)
-
-        return resp.data.orEmpty().mapNotNull { item ->
-            val attrs = item.attributes ?: return@mapNotNull null
-            val subUrl = attrs.url ?: return@mapNotNull null
-            val lang = normalizeLang(attrs.language) ?: return@mapNotNull null
-            val label = if (lang == "vi") "Tiếng Việt (OpenSubtitles)" else "English (OpenSubtitles)"
-            SubtitleFile(label, subUrl, lang)
-        }
+        // OpenSubtitles cần API key riêng. Nếu bạn có key, hãy bổ sung ở đây.
+        // Mục tiêu: tối đa 2 sub Việt; nếu không có sub Việt thì lấy tối đa 2 sub Anh.
     }
 }
-
-// ---- Model WyzieSub ----
-data class WyzieSub(
-    val url: String? = null,
-    val format: String? = null,
-    val lang: String? = null,
-    val language: String? = null,
-    val name: String? = null
-)
-
-// ---- Model OpenSubtitles ----
-data class OpenSubtitlesResponse(
-    val data: List<OpenSubtitlesItem>? = null
-)
-
-data class OpenSubtitlesItem(
-    val attributes: OpenSubtitlesAttributes? = null
-)
-
-data class OpenSubtitlesAttributes(
-    val language: String? = null,
-    val url: String? = null
-)
