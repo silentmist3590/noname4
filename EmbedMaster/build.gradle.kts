@@ -1,6 +1,6 @@
 plugins {
-    id("com.android.library") version "7.4.2" apply false
-    id("org.jetbrains.kotlin.android") version "1.9.22"
+    id("com.android.library")
+    id("org.jetbrains.kotlin.android")
 }
 
 android {
@@ -8,7 +8,7 @@ android {
     compileSdk = 34
 
     defaultConfig {
-        minSdk = 24 // Android 7.0 (Nougat) - tương thích Android TV 1GB RAM
+        minSdk = 24
         targetSdk = 34
         versionCode = 1
         versionName = "1.0"
