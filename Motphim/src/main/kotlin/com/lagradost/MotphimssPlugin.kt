@@ -45,7 +45,7 @@ class MotphimssPlugin {
             val request = Request.Builder()
                 .url("$BASE_URL/phim")
                 .get()
-                .headers(Headers.of(cloudfireHeaders))
+                .headers(CloudflareHelper.headersOf(cloudfireHeaders)) // FIXED
                 .build()
 
             val response = httpClient.newCall(request).execute()
@@ -94,7 +94,7 @@ class MotphimssPlugin {
             val request = Request.Builder()
                 .url("$categoryUrl?page=$page")
                 .get()
-                .headers(Headers.of(cloudfireHeaders))
+                .headers(CloudflareHelper.headersOf(cloudfireHeaders)) // FIXED
                 .build()
 
             val response = httpClient.newCall(request).execute()
