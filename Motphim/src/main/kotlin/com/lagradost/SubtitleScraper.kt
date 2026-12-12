@@ -1,9 +1,14 @@
 package com.lagradost.motphimss
 
 import com.cloudstream.app.util.Logger
-import okhttp3.*
+import okhttp3.Headers
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Request.Builder as RequestBuilder
+import okhttp3.Response
 import java.io.IOException
-import java.util.concurrent.TimeOutException
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
 
 /**
  * Subtitle scraper for motphimss plugin
@@ -15,18 +20,10 @@ class SubtitleScraper {
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
-        .addInterceptor { chain ->
-            val request = chain.request()
-            val newRequest = request.newBuilder()
-                .headers(Headers.of(CloudflareHelper.getHeaders()))
-                .build()
-            chain.proceed(newRequest)
-        }
         .build()
 
     /** Main function to fetch subtitles - returns 2 Việt + 2 Anh */
     suspend fun fetchSubtitles(videoTitle: String, videoId: Int): List<SubtitleItem> {
-        // Try Vietnamese subtitles first from all sources
         val vietSubs = mutableListOf<SubtitleItem>()
 
         // Try opensub for Vietnamese
@@ -63,7 +60,6 @@ class SubtitleScraper {
 
         val uniqueEng = engSubs.distinctBy { it.fileUrl }
 
-        // Return what we have: (2-Viet or all-Viet) + (2-Eng or all-Eng)
         val result = mutableListOf<SubtitleItem>()
 
         // Add up to 2 Vietnamese
@@ -78,7 +74,7 @@ class SubtitleScraper {
     /** Try opensubtitle API for subtitles */
     private fun tryOpensubSubtitle(videoTitle: String, lang: String): List<SubtitleItem>? {
         try {
-            val url = "https://api.opensubtitle.org/api/v1.0/subtitles?languages=$lang&query=${encode(videoTitle)}"
+            val url = "https://api.opensubtitle.org/api/v1.0/subtitles?languages=$lang&query=${URLEncoder.encode(videoTitle)}"
             val request = Request.Builder()
                 .url(url)
                 .get()
@@ -88,7 +84,6 @@ class SubtitleScraper {
             if (!response.isSuccessful) return null
 
             val json = response.body?.string()
-            // Parse JSON response from opensubtitle
             return parseOpensubResponse(json)
         } catch (e: IOException) {
             Logger.w("Subtitle", "IO Error fetching from opensubtitle: ${e.message}")
@@ -102,7 +97,7 @@ class SubtitleScraper {
     /** Try subdl API for subtitles */
     private fun trySubdlSubtitle(videoTitle: String, lang: String): List<SubtitleItem>? {
         try {
-            val url = "https://api.subdl.com/v1/search?query=${encode(videoTitle)}&language=$lang"
+            val url = "https://api.subdl.com/v1/search?query=${URLEncoder.encode(videoTitle)}&language=$lang"
             val request = Request.Builder()
                 .url(url)
                 .get()
@@ -125,7 +120,7 @@ class SubtitleScraper {
     /** Try wyzie API for subtitles */
     private fun tryWyzieSubtitle(videoTitle: String, lang: String): List<SubtitleItem>? {
         try {
-            val url = "https://api.wyziesub.com/v1/search?query=${encode(videoTitle)}&lang=$lang"
+            val url = "https://api.wyziesub.com/v1/search?query=${URLEncoder.encode(videoTitle)}&lang=$lang"
             val request = Request.Builder()
                 .url(url)
                 .get()
@@ -147,9 +142,7 @@ class SubtitleScraper {
 
     /** Parse opensubtitle response */
     private fun parseOpensubResponse(json: String?): List<SubtitleItem> {
-        // Implementation depends on actual opensubtitle API response format
         return if (json != null && json.isNotEmpty()) {
-            // Parse and return list of SubtitleItem
             emptyList()
         } else {
             emptyList()
@@ -159,7 +152,6 @@ class SubtitleScraper {
     /** Parse subdl response */
     private fun parseSubdlResponse(json: String?): List<SubtitleItem> {
         return if (json != null && json.isNotEmpty()) {
-            // Parse and return list of SubtitleItem
             emptyList()
         } else {
             emptyList()
@@ -169,16 +161,10 @@ class SubtitleScraper {
     /** Parse wyzie response */
     private fun parseWyzieResponse(json: String?): List<SubtitleItem> {
         return if (json != null && json.isNotEmpty()) {
-            // Parse and return list of SubtitleItem
             emptyList()
         } else {
             emptyList()
         }
-    }
-
-    /** Encode URL parameter */
-    private fun encode(s: String): String {
-        return java.net.URLEncoder.encode(s)
     }
 }
 
