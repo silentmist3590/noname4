@@ -11,7 +11,6 @@ class EmbedMasterProvider : MainAPI() {
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse? {
-        // Dùng factory method mới
         return newHomePageResponse(emptyList(), false)
     }
 
@@ -29,8 +28,13 @@ class EmbedMasterProvider : MainAPI() {
         id = id.takeWhile { it.isLetterOrDigit() || it == '-' }
         if (id.isBlank()) id = "unknown"
 
-        // Dùng factory method mới
-        return newMovieLoadResponse("EmbedMaster", url, this.name, TvType.Movie, "embedmaster:movie:$id")
+        return newMovieLoadResponse(name = "EmbedMaster",
+            url = url,
+            apiName = this.name,
+            type = TvType.Movie,
+            dataUrl = "embedmaster:movie:$id") {
+            // initializer (nếu cần set thêm thuộc tính sau)
+        }
     }
 
     override suspend fun loadLinks(
