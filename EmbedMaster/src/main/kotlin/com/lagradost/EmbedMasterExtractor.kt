@@ -8,6 +8,7 @@ import android.os.Looper
 import android.widget.Toast
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.jsoup.Jsoup
@@ -63,30 +64,32 @@ class EmbedMasterExtractor {
             var delivered = 0
             for (url in mediaUrls) {
                 callback(
-                    ExtractorLink(
-                        source = "EmbedMaster",
-                        name = "EmbedMaster",
-                        url = url,
-                        referer = embedUrl,
-                        quality = 1080,
-                        isM3u8 = url.endsWith(".m3u8", ignoreCase = true),
-                        headers = headers
-                    )
+                    newExtractorLink(
+                        "EmbedMaster",
+                        "EmbedMaster",
+                        url,
+                        null
+                    ) {
+                        referer = embedUrl
+                        quality = 1080
+                        this.headers = headers
+                    }
                 )
                 delivered++
             }
 
             if (delivered == 0) {
                 callback(
-                    ExtractorLink(
-                        source = "EmbedMaster",
-                        name = "EmbedMaster (WebView)",
-                        url = embedUrl,
-                        referer = "$EMBED_BASE/",
-                        quality = 0,
-                        isM3u8 = false,
-                        headers = headers
-                    )
+                    newExtractorLink(
+                        "EmbedMaster",
+                        "EmbedMaster (WebView)",
+                        embedUrl,
+                        null
+                    ) {
+                        referer = "$EMBED_BASE/"
+                        quality = 0
+                        this.headers = headers
+                    }
                 )
                 delivered = 1
             }
