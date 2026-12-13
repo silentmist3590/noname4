@@ -2,7 +2,9 @@ package com.lagradost
 
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.loadExtractor
+import com.lagradost.cloudstream3.utils.newExtractorLink
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
@@ -135,15 +137,17 @@ class MotphimssProvider : MainAPI() {
             document.select("source[src], video[src]").forEach { el ->
                 val src = el.attr("abs:src")
                 if (src.isNotBlank()) {
+                    val isM3u8 = src.contains(".m3u8", true)
                     callback(
-                        ExtractorLink(
+                        newExtractorLink(
                             source = name,
                             name = name,
                             url = src,
-                            referer = "$mainUrl/",
-                            quality = 1080,
-                            isM3u8 = src.contains(".m3u8", true)
-                        )
+                            type = if (isM3u8) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+                        ) {
+                            this.referer = "$mainUrl/"
+                            this.quality = 1080
+                        }
                     )
                     emitted = true
                 }
@@ -154,14 +158,15 @@ class MotphimssProvider : MainAPI() {
             m3u8Regex.findAll(document.html()).forEach { match ->
                 val src = match.groupValues[1]
                 callback(
-                    ExtractorLink(
+                    newExtractorLink(
                         source = name,
                         name = name,
                         url = src,
-                        referer = "$mainUrl/",
-                        quality = 1080,
-                        isM3u8 = true
-                    )
+                        type = ExtractorLinkType.M3U8
+                    ) {
+                        this.referer = "$mainUrl/"
+                        this.quality = 1080
+                    }
                 )
                 emitted = true
             }
@@ -170,7 +175,7 @@ class MotphimssProvider : MainAPI() {
             try {
                 val title = document.selectFirst("h1, .title")?.text()?.trim()
                 if (!title.isNullOrBlank()) {
-                    SubtitleScraper.fetchSubtitles(title).forEach { sub ->
+                    SubtitleScraper().fetchSubtitles(title, data.hashCode()).forEach { sub ->
                         subtitleCallback(SubtitleFile(sub.language, sub.fileUrl))
                     }
                 }
@@ -181,17 +186,34 @@ class MotphimssProvider : MainAPI() {
         return emitted
     }
 
+    // ============================================================
+    // Chuyển Element HTML thành SearchResponse
+    // ============================================================
     private fun Element.toSearchResult(): SearchResponse? {
-        val href = selectFirst("a[href]")?.attr("abs:href") ?: return null
-        val title = selectFirst("h2, h3, .title")?.text()?.trim()
-            ?: selectFirst("a[href]")?.attr("title")?.trim()
-            ?: return null
-        val poster = selectFirst("img")?.attr("abs:src")
-        val year = Regex("""\((\d{4})\)""").find(title)?.groupValues?.get(1)?.toIntOrNull()
+        val href = selectFirst("a")?.attr("abs:href")?.trim().orEmpty()
+        if (href.isBlank()) return null
 
-        return newMovieSearchResponse(title, href, TvType.Movie) {
-            this.posterUrl = poster
-            this.year = year
+        val title = selectFirst("h2, h3, .title, .film-title")?.text()?.trim()
+            ?: selectFirst("a")?.attr("title")?.trim()
+            ?: return null
+
+        val poster = selectFirst("img")?.attr("abs:src")
+            ?: selectFirst("img")?.attr("abs:data-src")
+
+        val year = selectFirst(".year, .film-year")?.text()?.take(4)?.toIntOrNull()
+
+        val isTv = href.contains("/phim-bo/") || selectFirst(".episode, .status")?.text()?.contains("Tập", true) == true
+
+        return if (isTv) {
+            newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
+                this.posterUrl = poster
+                this.year = year
+            }
+        } else {
+            newMovieSearchResponse(title, href, TvType.Movie) {
+                this.posterUrl = poster
+                this.year = year
+            }
         }
     }
 }
