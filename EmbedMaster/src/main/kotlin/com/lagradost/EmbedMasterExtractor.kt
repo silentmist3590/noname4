@@ -27,23 +27,20 @@ class EmbedMasterExtractor {
     ): Boolean = withContext(Dispatchers.IO) {
         val log = StringBuilder("EmbedMaster Log: $data\n")
         try {
-            // SỬA LỖI TÁCH ID: Xóa tất cả các đường dẫn dư thừa, chỉ lấy số ID cuối
-            val id = data.split('/').last().filter { it.isDigit() }
+            // SỬA LỖI TÁCH ID TRIỆT ĐỂ: Lấy chuỗi số cuối cùng xuất hiện trong data
+            val id = data.split(Regex("[^0-9]")).last { it.isNotBlank() }
             
-            if (id.isBlank()) {
-                log.append("Error: ID không hợp lệ\n")
-                copyToClipboard(log.toString())
-                return@withContext false
-            }
-
             val embedUrl = "$EMBED_BASE/movie/$id?skin=onyx&autoplay=on"
-            log.append("Embed URL: $embedUrl\n")
+            log.append("Cleaned ID: $id | Final Embed URL: $embedUrl\n")
             
             val headers = mapOf("Referer" to "https://embedmaster.link/", "User-Agent" to UA)
 
             val doc = Jsoup.connect(embedUrl).headers(headers).timeout(15000).get()
+            val html = doc.html()
+            
+            // Regex bắt link media
             val regex = Regex("""https?://[^\s"'<>]+?\.(?:m3u8|mp4)""")
-            val urls = regex.findAll(doc.html()).map { it.value }.distinct().toList()
+            val urls = regex.findAll(html).map { it.value }.distinct().toList()
 
             for (url in urls) {
                 callback(
@@ -55,7 +52,19 @@ class EmbedMasterExtractor {
                 )
             }
             
-            return@withContext urls.isNotEmpty()
+            if (urls.isEmpty()) {
+                log.append("Không tìm thấy stream, trả fallback WebView.\n")
+                callback(
+                    newExtractorLink("EmbedMaster", "EmbedMaster (WebView)", embedUrl, null) {
+                        referer = "https://embedmaster.link/"
+                        quality = 0
+                        this.headers = headers
+                    }
+                )
+                return@withContext true // Vẫn trả true để Cloudstream hiển thị WebView
+            }
+            
+            return@withContext true
         } catch (e: Exception) {
             log.append("Error: ${e.message}\n")
             copyToClipboard(log.toString())
