@@ -19,7 +19,7 @@ import java.util.concurrent.TimeUnit
 @CloudstreamPlugin
 class MotphimssPlugin : Plugin() {
     override fun load(context: Context) {
-        // Plugin entry point - không có registerMainAPI nếu chưa có Provider
+        // Plugin entry point - không có registerMainAPI (an toàn, build chắc)
     }
 
     private val httpClient = OkHttpClient.Builder()
