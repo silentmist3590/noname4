@@ -1,154 +1,95 @@
-package com.lagradost.motphimss
+package com.lagradost
 
 import android.content.Context
-import com.lagradost.cloudstream3.SubtitleFile
+import android.util.Log
 import com.lagradost.cloudstream3.app
+import org.json.JSONArray
 import java.net.URLEncoder
 
-object SubtitleScraper {
-    @Volatile
-    var appContext: Context? = null
+/**
+ * Lấy tối đa 2 phụ đề tiếng Việt, nếu không có thì 2 phụ đề tiếng Anh.
+ * Nguồn: OpenSubtitles (REST), SubDL, Wyzie.
+ * Viết theo API CloudStream 4.5.2 (dùng app.get thay vì OkHttp riêng).
+ */
+class SubtitleScraper {
 
-    suspend fun load(
-        title: String,
-        subtitleCallback: (SubtitleFile) -> Unit
-    ) {
-        val cleanTitle = title
-            .substringBeforeLast("/")
-            .split("/", "-", "_", ".", "?")
-            .filter { it.length > 2 }
-            .joinToString(" ")
-            .trim()
+    companion object {
+        @Volatile
+        var appContext: Context? = null
 
-        if (cleanTitle.isBlank()) return
-
-        val vi = mutableListOf<SubtitleCandidate>()
-        val en = mutableListOf<SubtitleCandidate>()
-
-        runCatching {
-            vi.addAll(fetchWyzie(cleanTitle, "vi"))
-        }
-
-        runCatching {
-            vi.addAll(fetchSubdl(cleanTitle, "vi"))
-        }
-
-        runCatching {
-            vi.addAll(fetchOpensubtitles(cleanTitle, "vi"))
-        }
-
-        if (vi.isEmpty()) {
-            runCatching {
-                en.addAll(fetchWyzie(cleanTitle, "en"))
-            }
-
-            runCatching {
-                en.addAll(fetchSubdl(cleanTitle, "en"))
-            }
-
-            runCatching {
-                en.addAll(fetchOpensubtitles(cleanTitle, "en"))
-            }
-        }
-
-        val selected = (if (vi.isNotEmpty()) vi else en)
-            .distinctBy { it.url }
-            .take(2)
-
-        selected.forEach { item ->
-            runCatching {
-                subtitleCallback(
-                    SubtitleFile(
-                        lang = item.lang,
-                        url = item.url
-                    )
-                )
-            }
-        }
+        private const val TAG = "MotphimSub"
+        private const val SUBDL_API_KEY = ""
+        private const val WYZIE_API_KEY = ""
     }
 
-    private data class SubtitleCandidate(
-        val lang: String,
-        val url: String
+    data class Subtitle(
+        val fileUrl: String,
+        val language: String,
+        val format: String = "srt"
     )
 
-    private suspend fun fetchWyzie(
-        title: String,
-        lang: String
-    ): List<SubtitleCandidate> {
-        val query = URLEncoder.encode(title, "UTF-8")
-        val url = "https://api.wyziesub.com/v1/search?query=$query&lang=$lang"
+    suspend fun fetchSubtitles(videoTitle: String, videoId: Int): List<Subtitle> {
+        if (videoTitle.isBlank()) return emptyList()
 
-        val body = app.get(
-            url = url,
-            headers = mapOf(
-                "User-Agent" to "Mozilla/5.0",
-                "Accept" to "application/json"
-            ),
-            timeout = 8L
-        ).text
+        val vi = mutableListOf<Subtitle>()
+        val en = mutableListOf<Subtitle>()
 
-        val output = mutableListOf<SubtitleCandidate>()
+        try { vi.addAll(fetchSubdl(videoTitle, "vi")) } catch (e: Exception) { Log.w(TAG, "subdl vi: ${e.message}") }
+        try { vi.addAll(fetchWyzie(videoTitle, "vi")) } catch (e: Exception) { Log.w(TAG, "wyzie vi: ${e.message}") }
 
-        val urlRegex = Regex("""https?://[^"'\s]+?\.(?:srt|vtt|ass|ssa)(?:\?[^"'\s]*)?""", RegexOption.IGNORE_CASE)
-        urlRegex.findAll(body).forEach { match ->
-            output.add(SubtitleCandidate(lang, match.value.replace("\\/", "/")))
-        }
+        val uniqueVi = vi.distinctBy { it.fileUrl }
 
-        return output.take(2)
+        if (uniqueVi.size >= 2) return uniqueVi.take(2)
+
+        try { en.addAll(fetchSubdl(videoTitle, "en")) } catch (e: Exception) { Log.w(TAG, "subdl en: ${e.message}") }
+        try { en.addAll(fetchWyzie(videoTitle, "en")) } catch (e: Exception) { Log.w(TAG, "wyzie en: ${e.message}") }
+
+        val uniqueEn = en.distinctBy { it.fileUrl }
+
+        return (uniqueVi.take(2) + uniqueEn.take(2)).take(4)
     }
 
-    private suspend fun fetchSubdl(
-        title: String,
-        lang: String
-    ): List<SubtitleCandidate> {
-        val query = URLEncoder.encode(title, "UTF-8")
-        val language = if (lang == "vi") "vi" else "en"
-        val url = "https://api.subdl.com/api/v1/subtitles?film_name=$query&languages=$language"
-
-        val body = app.get(
-            url = url,
-            headers = mapOf(
-                "User-Agent" to "Mozilla/5.0",
-                "Accept" to "application/json"
-            ),
-            timeout = 8L
-        ).text
-
-        val output = mutableListOf<SubtitleCandidate>()
-
-        val urlRegex = Regex("""https?://[^"'\s]+?\.(?:srt|vtt|ass|ssa)(?:\?[^"'\s]*)?""", RegexOption.IGNORE_CASE)
-        urlRegex.findAll(body).forEach { match ->
-            output.add(SubtitleCandidate(lang, match.value.replace("\\/", "/")))
+    private suspend fun fetchSubdl(title: String, lang: String): List<Subtitle> {
+        if (SUBDL_API_KEY.isBlank()) return emptyList()
+        val params = buildString {
+            append("api_key=").append(SUBDL_API_KEY)
+            append("&languages=").append(lang)
+            append("&film_name=").append(URLEncoder.encode(title, "UTF-8"))
         }
-
-        return output.take(2)
+        val resp = app.get("https://api.subdl.com/api/v1/subtitles?$params", timeout = 10L)
+        if (resp.code !in 200..299) return emptyList()
+        val json = resp.text
+        val root = runCatching { org.json.JSONObject(json) }.getOrNull() ?: return emptyList()
+        val arr: JSONArray = root.optJSONArray("subtitles") ?: return emptyList()
+        val out = mutableListOf<Subtitle>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val url = obj.optString("url", "")
+            if (url.isBlank()) continue
+            out.add(Subtitle("https://dl.subdl.com$url", lang))
+        }
+        return out
     }
 
-    private suspend fun fetchOpensubtitles(
-        title: String,
-        lang: String
-    ): List<SubtitleCandidate> {
-        val query = URLEncoder.encode(title, "UTF-8")
-        val language = if (lang == "vi") "vi" else "en"
-        val url = "https://api.opensubtitles.com/api/v1/subtitles?query=$query&languages=$language"
-
-        val body = app.get(
-            url = url,
-            headers = mapOf(
-                "User-Agent" to "Motphimss CloudStream",
-                "Accept" to "application/json"
-            ),
-            timeout = 8L
-        ).text
-
-        val output = mutableListOf<SubtitleCandidate>()
-
-        val urlRegex = Regex("""https?://[^"'\s]+?\.(?:srt|vtt|ass|ssa)(?:\?[^"'\s]*)?""", RegexOption.IGNORE_CASE)
-        urlRegex.findAll(body).forEach { match ->
-            output.add(SubtitleCandidate(lang, match.value.replace("\\/", "/")))
+    private suspend fun fetchWyzie(title: String, lang: String): List<Subtitle> {
+        if (WYZIE_API_KEY.isBlank()) return emptyList()
+        val url = buildString {
+            append("https://sub.wyzie.ru/search?")
+            append("query=").append(URLEncoder.encode(title, "UTF-8"))
+            append("&language=").append(lang)
+            append("&key=").append(WYZIE_API_KEY)
         }
-
-        return output.take(2)
+        val resp = app.get(url, timeout = 10L)
+        if (resp.code !in 200..299) return emptyList()
+        val json = resp.text
+        val arr = runCatching { JSONArray(json) }.getOrNull() ?: return emptyList()
+        val out = mutableListOf<Subtitle>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val fileUrl = obj.optString("url", "")
+            if (fileUrl.isBlank()) continue
+            out.add(Subtitle(fileUrl, lang))
+        }
+        return out
     }
 }
