@@ -61,4 +61,3 @@ class MotphimssPlugin : Plugin() {
         val count: Int,
         val hasNextPage: Boolean
     )
-}
