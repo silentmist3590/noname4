@@ -18,15 +18,15 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import kotlinx.coroutines.suspendCancellableCoroutine
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
-import kotlin.coroutines.suspendCancellableCoroutine
 
-/* ================= LOG + CLIPBOARD (yêu cầu của bạn) ================= */
+/* ================= LOG + CLIPBOARD ================= */
 private object MotLog {
     private var last = ""
     fun log(tag: String, msg: String) {
@@ -92,7 +92,11 @@ class MotphimssProvider : MainAPI() {
     private suspend fun webViewFetch(url: String, referer: String): String? =
         suspendCancellableCoroutine { cont ->
             val ctx = CloudflareHelper.appContext
-            if (ctx == null) { MotLog.log("WV", "no context"); cont.resume(null); return@suspendCancellableCoroutine }
+            if (ctx == null) {
+                MotLog.log("WV", "no context")
+                cont.resume(null)
+                return@suspendCancellableCoroutine
+            }
             val handler = Handler(Looper.getMainLooper())
             handler.post {
                 var wv: WebView? = null
@@ -101,7 +105,10 @@ class MotphimssProvider : MainAPI() {
                 fun persist() {
                     runCatching {
                         val ck = CookieManager.getInstance().getCookie(mainUrl)
-                        if (!ck.isNullOrBlank()) { CloudflareHelper.saveCookies(ck); cfSolved = true }
+                        if (!ck.isNullOrBlank()) {
+                            CloudflareHelper.saveCookies(ck)
+                            cfSolved = true
+                        }
                         CookieManager.getInstance().flush()
                     }
                 }
@@ -109,13 +116,19 @@ class MotphimssProvider : MainAPI() {
                     if (!finished.compareAndSet(false, true)) return
                     persist()
                     handler.post {
-                        runCatching { wv?.let { it.stopLoading(); (it.parent as? ViewGroup)?.removeView(it); it.destroy() } }
+                        runCatching {
+                            wv?.let {
+                                it.stopLoading()
+                                (it.parent as? ViewGroup)?.removeView(it)
+                                it.destroy()
+                            }
+                        }
                     }
                     MotLog.log("WV", if (html != null) "OK len=${html.length}" else "TIMEOUT/FAIL")
-                    if (cont.isActive) cont.resume(html)
+                    if (!cont.isCompleted) cont.resume(html)
                 }
                 val watchdog = Runnable { finish(null) }
-                handler.postDelayed(watchdog, 45_000) // đủ thời gian cho Android 7 / RAM 1GB
+                handler.postDelayed(watchdog, 45_000)
                 try {
                     CookieManager.getInstance().setAcceptCookie(true)
                     wv = WebView(CommonActivity.activity ?: ctx).apply {
@@ -164,7 +177,7 @@ class MotphimssProvider : MainAPI() {
                                             "document.documentElement.outerHTML"
                                         ) { out ->
                                             val html = out?.trim()?.removeSurrounding("\"")
-                                                ?.replace("\\\"", "\"").replace("\\n", "\n")
+                                                ?.replace("\\\"", "\"")?.replace("\\n", "\n")
                                                 ?.replace("\\/", "/")
                                             if (html.isNullOrBlank() || isBlockPage(html)) {
                                                 if (probes < 14) handler.postDelayed({ step() }, 2500)
@@ -189,7 +202,7 @@ class MotphimssProvider : MainAPI() {
             }
         }
 
-    /* ============ 3. MAIN PAGE (tự load thêm khi cuộn cuối hàng) ============ */
+    /* ============ 3. MAIN PAGE ============ */
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val url = request.data.format(page)
         val doc = fetchHtml(url)
@@ -199,11 +212,9 @@ class MotphimssProvider : MainAPI() {
         }
         val items = parseList(doc)
         MotLog.log("Main", "page=$page items=${items.size}")
-        // hasNext = true -> CloudStream TU DONG goi page tiep theo khi cuoi het hang
         return newHomePageResponse(request.name, items, hasNext = items.isNotEmpty() && page < 60)
     }
 
-    /* Selector nhieu lop theo template OPHIM/MotChill + fallback */
     private fun parseList(doc: Document): List<SearchResponse> {
         val candidates = LinkedHashSet<Element>()
         val groupSelectors = listOf(
@@ -213,7 +224,6 @@ class MotphimssProvider : MainAPI() {
         )
         for (s in groupSelectors) doc.select(s).forEach { if (it.selectFirst("a[href]") != null) candidates.add(it) }
         if (candidates.isEmpty()) {
-            // fallback: moi <a> dan toi trang phim
             doc.select("a[href]").forEach { a ->
                 val href = a.attr("abs:href")
                 if (href.contains("/xem-phim/") || href.contains("/phim/")) candidates.add(a)
@@ -269,32 +279,31 @@ class MotphimssProvider : MainAPI() {
         var emitted = false
         val doc = fetchHtml(data) ?: return false
         try {
-            // 1) iframe nhúng -> loadExtractor
             doc.select("iframe[src], iframe[data-src]").forEach { iframe ->
                 val src = iframe.attr("abs:src").ifBlank { iframe.attr("abs:data-src") }
                 if (src.isNotBlank()) runCatching {
                     if (loadExtractor(src, "$mainUrl/", subtitleCallback, callback)) emitted = true
                 }
             }
-            // 2) video/source trực tiếp
             doc.select("source[src], video[src]").forEach { el ->
                 val src = el.attr("abs:src")
                 if (src.isNotBlank()) {
                     callback(newExtractorLink(name, name, src,
                         if (src.contains(".m3u8", true)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO) {
-                        referer = "$mainUrl/"; quality = Qualities.P1080.value
+                        referer = "$mainUrl/"
+                        quality = 1080
                         headers = mapOf("User-Agent" to "Mozilla/5.0", "Referer" to "$mainUrl/")
                     })
                     emitted = true
                 }
             }
-            // 3) regex m3u8/mp4 trong script (da sua regex loi cua ban cu)
             Regex("""["'](https?://[^"']+\.m3u8[^"']*)["']""").findAll(doc.html()).forEach { m ->
                 callback(newExtractorLink(name, name, m.groupValues[1], ExtractorLinkType.M3U8) {
-                    referer = "$mainUrl/"; quality = Qualities.P1080.value
-                }); emitted = true
+                    referer = "$mainUrl/"
+                    quality = 1080
+                })
+                emitted = true
             }
-            // 4) phụ đề từ web + SubtitleScraper (OpenSub/SubDL/Wyzie)
             doc.select("track[src], .sub-item a, a[href*=.vtt], a[href*=.srt]").forEach { t ->
                 val u = t.attr("abs:src").ifBlank { t.attr("abs:href") }
                 if (u.isNotBlank()) subtitleCallback(SubtitleFile(t.text().ifBlank { "Vietnamese" }, u))
@@ -312,7 +321,6 @@ class MotphimssProvider : MainAPI() {
         return emitted
     }
 
-    /* ================= Element -> SearchResponse ================= */
     private fun Element.toSearchResult(): SearchResponse? {
         val a = if (this.tagName() == "a") this else selectFirst("a[href]") ?: return null
         val href = a.attr("abs:href").trim()
@@ -324,7 +332,7 @@ class MotphimssProvider : MainAPI() {
         val poster = img?.absUrl("data-original") ?: img?.absUrl("data-src")
             ?: img?.absUrl("data-lazy-src") ?: img?.attr("abs:src")
         val year = Regex("""\b(19|20)\d{2}\b""").find(text())?.value?.toIntOrNull()
-        val isTv = href.contains("phim-bo") || text().contains("Tập", true) || selectFirst(".tick-eps, .episodes") != null
+        val isTv = href.contains("phim-bo") || (text()?.contains("Tập", true) == true) || selectFirst(".tick-eps, .episodes") != null
         return if (isTv) newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
             posterUrl = poster; this.year = year
         } else newMovieSearchResponse(title, href, TvType.Movie) {
