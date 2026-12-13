@@ -1,55 +1,1516 @@
 package com.lagradost
 
+import android.annotation.SuppressLint
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.ConsoleMessage
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.SubtitleFile
+import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.M3u8Helper
+import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import org.jsoup.Jsoup
+import okhttp3.ConnectionSpec
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.ByteArrayInputStream
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.URI
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.resume
+import kotlin.coroutines.suspendCoroutine
 
 class EmbedMasterExtractor {
+
+    internal data class MediaRef(
+        val type: String,
+        val tmdbId: Int,
+        val season: Int?,
+        val episode: Int?,
+        val directImdbId: String? = null
+    )
+
+    private data class ProbeOutcome(
+        val linkType: ExtractorLinkType?,
+        val statusCode: Int,
+        val workingHeaders: Map<String, String>,
+        val finalUrl: String = "",
+        val manifestBytes: ByteArray = ByteArray(0)
+    )
+
+    private data class VerifiedSniffResult(
+        val url: String,
+        val finalUrl: String,
+        val linkType: ExtractorLinkType,
+        val statusCode: Int,
+        val workingHeaders: Map<String, String>,
+        val manifestBytes: ByteArray,
+        val subs: List<String>
+    )
+
     companion object {
-        @Volatile var appContext: android.content.Context? = null
+        @Volatile
+        var appContext: Context? = null
+
+        const val MAIN_URL = "https://embedmaster.com"
+        const val EMBED_BASE_URL = "https://embedmaster.link"
+        const val UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+
+        private val imdbCache = ConcurrentHashMap<Int, String>()
+
+        private val tmdbHosts = listOf(
+            "https://tmdb-proxy.silentmist3590.workers.dev/3",
+            "https://api.tmdb.org/3",
+            "https://api.themoviedb.org/3"
+        )
+        private val tmdbKeys = listOf(
+            "c3d997893bf55c01f39f821b53781547",
+            "439c478a771f35c05022f9feabcca01c",
+            "8476a7ab80ad76f0936744df0430e67c"
+        )
+
+        private val blockedWebViewDomains = listOf(
+            "/ads/open-evasion.js", "/ads/bf/", "/ads/go.php", "/ads/tag.php",
+            "1xbet-official.wiki", "afders.org", "adsco.re", "antiadblocksystems.com",
+            "d3cod80thn7qnd.cloudfront.net", "kgkjwsubad.com", "ijysugjcq.com", "nzsmartfl.com",
+            "effectivecpmnetwork.com", "benchform.org", "apiguinee.org", "static.nresystems.com",
+            "anemonytahua.com", "yxnjqmjye2e7778pio1.rest", "3hxoppqji4etwm1r4.cfd",
+            "secutorlunts.cfd", "googletagmanager.com", "google-analytics.com",
+            "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+            "popads.net", "onclickads.net", "propellerads.com", "popcash.net",
+            "adsterra.com", "adcash.com", "rtmark.net", "histats.com",
+            "acscdn.com", "disable-devtool"
+        )
+
+        private val httpClient: OkHttpClient by lazy {
+            app.baseClient.newBuilder()
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
+                .callTimeout(18, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .build()
+        }
+
+        fun cacheImdbId(tmdbId: Int, imdbId: String) {
+            if (tmdbId > 0 && imdbId.startsWith("tt", ignoreCase = true)) {
+                imdbCache[tmdbId] = imdbId
+            }
+        }
+
+        internal fun parseRef(input: String): MediaRef? {
+            val clean = input.trim().trimEnd('/')
+
+            Regex("""embedmaster:(movie|tv):(\d+)(?::(\d+):(\d+))?""", RegexOption.IGNORE_CASE)
+                .find(clean)?.let { m ->
+                    val id = m.groupValues[2].toIntOrNull() ?: return null
+                    return MediaRef(
+                        type = m.groupValues[1].lowercase(),
+                        tmdbId = id,
+                        season = m.groupValues[3].toIntOrNull(),
+                        episode = m.groupValues[4].toIntOrNull()
+                    )
+                }
+
+            Regex("""(?:^|/)(?:embed/)?(movie|tv)/(tt\d+|\d+)(?:/(\d+)/(\d+))?""", RegexOption.IGNORE_CASE)
+                .find(clean)?.let { m ->
+                    val rawId = m.groupValues[2]
+                    val tmdbId = if (rawId.startsWith("tt", ignoreCase = true)) 0 else (rawId.toIntOrNull() ?: return null)
+                    val imdbId = if (rawId.startsWith("tt", ignoreCase = true)) rawId else null
+                    return MediaRef(
+                        type = m.groupValues[1].lowercase(),
+                        tmdbId = tmdbId,
+                        season = m.groupValues[3].toIntOrNull(),
+                        episode = m.groupValues[4].toIntOrNull(),
+                        directImdbId = imdbId
+                    )
+                }
+
+            if (clean.startsWith("{")) {
+                return runCatching {
+                    val j = JSONObject(clean)
+                    val id = j.optInt("id", j.optString("tmdbid", "").toIntOrNull() ?: 0)
+                    val imdb = j.optString("imdb_id", "").takeIf { it.startsWith("tt", ignoreCase = true) }
+                    if (id <= 0 && imdb == null) null
+                    else MediaRef(
+                        type = if (j.optString("type") == "tv") "tv" else "movie",
+                        tmdbId = id,
+                        season = j.optInt("s", 0).takeIf { it > 0 },
+                        episode = j.optInt("e", 0).takeIf { it > 0 },
+                        directImdbId = imdb
+                    )
+                }.getOrNull()
+            }
+
+            clean.toIntOrNull()?.takeIf { it > 0 }?.let { id ->
+                return MediaRef(type = "movie", tmdbId = id, season = null, episode = null)
+            }
+            return null
+        }
+    }
+
+    private fun resolveAppContext(): Context? {
+        appContext?.let { return it }
+        runCatching { EmbedMasterSubtitleStore.getAppContext() }.getOrNull()?.let { return it }
+        CommonActivity.activity?.let { return it.applicationContext ?: it }
+        return runCatching {
+            val at = Class.forName("android.app.ActivityThread")
+            at.getMethod("currentApplication").invoke(null) as? Context
+        }.getOrNull()
+    }
+
+    private suspend fun fetchImdbIdFromTmdb(type: String, tmdbId: Int): String {
+        if (tmdbId <= 0) return ""
+        for (host in tmdbHosts) {
+            for (apiKey in tmdbKeys) {
+                val res = runCatching {
+                    app.get(
+                        "$host/$type/$tmdbId?append_to_response=external_ids&api_key=$apiKey",
+                        headers = mapOf("User-Agent" to UA, "Accept" to "application/json"),
+                        timeout = 8L
+                    ).text
+                }.getOrNull() ?: continue
+                val json = runCatching { JSONObject(res) }.getOrNull() ?: continue
+                if (json.has("status_code")) continue
+                val imdbId = json.optString("imdb_id", "").ifBlank {
+                    json.optJSONObject("external_ids")?.optString("imdb_id", "") ?: ""
+                }
+                if (imdbId.startsWith("tt", ignoreCase = true)) {
+                    imdbCache[tmdbId] = imdbId
+                    return imdbId
+                }
+            }
+        }
+        return ""
+    }
+
+    private object EmbedMasterLocalProxy {
+        private const val MAX_HEADERS = 32
+        private const val MAX_STREAM_IN_MEMORY = 2_621_440L
+        private const val PLAYLIST_CACHE_TTL_MS = 18_000L
+        private const val VOD_PLAYLIST_CACHE_TTL_MS = 300_000L
+        private const val MAX_PLAYLIST_CACHE_SIZE = 32
+
+        @Volatile
+        private var server: ServerSocket? = null
+        @Volatile
+        private var pool: ExecutorService? = null
+        @Volatile
+        var clients: List<OkHttpClient> = emptyList()
+        @Volatile
+        var ua: String = ""
+        @Volatile
+        var defaultReferer: String = "$EMBED_BASE_URL/"
+
+        private val headerCounter = AtomicInteger(0)
+        private val headerStore = object : LinkedHashMap<String, Map<String, String>>(MAX_HEADERS + 4, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Map<String, String>>?): Boolean =
+                size > MAX_HEADERS
+        }
+
+        private data class CachedPlaylist(
+            val ts: Long,
+            val ttlMs: Long,
+            val finalUrl: String,
+            val bytes: ByteArray
+        )
+
+        private val playlistCache = object : LinkedHashMap<String, CachedPlaylist>(36, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedPlaylist>?): Boolean =
+                size > MAX_PLAYLIST_CACHE_SIZE
+        }
+
+        private val hostWinningMode = ConcurrentHashMap<String, Int>()
+        private val loggedErrKeys = Collections.synchronizedSet(LinkedHashSet<String>())
+
+        fun clearRuntimeLogs() {
+            loggedErrKeys.clear()
+            hostWinningMode.clear()
+        }
+
+        fun ensureClients(primary: OkHttpClient) {
+            if (clients.isNotEmpty()) return
+            val streamingMain = primary.newBuilder()
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(25, TimeUnit.SECONDS)
+                .callTimeout(30, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .build()
+            val http11Fallback = primary.newBuilder()
+                .protocols(listOf(Protocol.HTTP_1_1))
+                .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS, ConnectionSpec.COMPATIBLE_TLS, ConnectionSpec.CLEARTEXT))
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(25, TimeUnit.SECONDS)
+                .callTimeout(30, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .build()
+            clients = listOf(streamingMain, http11Fallback)
+        }
+
+        fun seedPlaylist(requestUrl: String, finalUrl: String, bytes: ByteArray) {
+            if (bytes.isEmpty() || bytes.size > 2_097_152) return
+            val txt = stripBomAndLeading(String(bytes, Charsets.UTF_8))
+            if (!txt.startsWith("#EXTM3U") && !txt.contains("<MPD", ignoreCase = true)) return
+            val isStaticOrVod = txt.contains("#EXT-X-STREAM-INF", true) ||
+                txt.contains("#EXT-X-ENDLIST", true) ||
+                txt.contains("<MPD", true)
+            val ttl = if (isStaticOrVod) VOD_PLAYLIST_CACHE_TTL_MS else PLAYLIST_CACHE_TTL_MS
+            val cleanReq = requestUrl.substringBefore('#')
+            val cleanFin = finalUrl.substringBefore('#').ifBlank { cleanReq }
+            val entry = CachedPlaylist(System.currentTimeMillis(), ttl, cleanFin, bytes)
+            synchronized(playlistCache) {
+                playlistCache[cleanReq] = entry
+                if (cleanFin != cleanReq) {
+                    playlistCache[cleanFin] = entry
+                }
+            }
+        }
+
+        private fun logProxyFail(tag: String, code: Int, url: String, detail: String = "") {
+            val key = "$tag:$code:${url.take(96)}"
+            if (loggedErrKeys.size < 8 && loggedErrKeys.add(key)) {
+                val extra = if (detail.isNotBlank()) " ($detail)" else ""
+                EmbedMasterLog.logAndCopy("ProxyErr", "$tag HTTP $code$extra -> ${url.take(120)}")
+            }
+        }
+
+        fun ensureStarted(): Int = synchronized(this) {
+            server?.let { if (!it.isClosed) return it.localPort }
+            return runCatching {
+                val s = ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"))
+                val exec = Executors.newFixedThreadPool(6) { r ->
+                    Thread(r, "EmbedMaster-LocalProxy").apply { isDaemon = true }
+                }
+                server = s
+                pool = exec
+                Thread {
+                    while (!s.isClosed) {
+                        try {
+                            val c = s.accept()
+                            exec.execute { handle(c) }
+                        } catch (_: Throwable) {
+                            if (s.isClosed) break
+                        }
+                    }
+                }.apply {
+                    name = "EmbedMaster-ProxyAccept"
+                    isDaemon = true
+                    start()
+                }
+                s.localPort
+            }.getOrDefault(-1)
+        }
+
+        fun registerHeaders(headers: Map<String, String>): String {
+            val key = "h${headerCounter.incrementAndGet()}"
+            synchronized(headerStore) {
+                headerStore[key] = headers.toMap()
+            }
+            return key
+        }
+
+        private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
+
+        private fun isPlaylistUrl(u: String): Boolean {
+            val lower = u.substringBefore('?').substringBefore('#').lowercase()
+            return lower.endsWith(".m3u8") ||
+                lower.endsWith("master.txt") ||
+                lower.endsWith("playlist.txt") ||
+                lower.contains("chunklist")
+        }
+
+        fun wrap(
+            url: String,
+            playlist: Boolean = isPlaylistUrl(url),
+            ref: String = defaultReferer,
+            hk: String = "",
+            raw: Boolean = false
+        ): String {
+            val p = ensureStarted()
+            if (p <= 0) return url
+            val cleanUrl = url.substringBefore('#')
+            val hkPart = if (hk.isNotBlank()) "&hk=${enc(hk)}" else ""
+            val rawPart = if (raw) "&raw=1" else ""
+            return "http://127.0.0.1:$p/" + (if (playlist) "p.m3u8" else "seg") + "?u=" + enc(cleanUrl) + "&r=" + enc(ref) + hkPart + rawPart
+        }
+
+        fun wrapDash(url: String, ref: String = defaultReferer, hk: String = ""): String {
+            val p = ensureStarted()
+            if (p <= 0) return url
+            val cleanUrl = url.substringBefore('#')
+            val hkPart = if (hk.isNotBlank()) "&hk=${enc(hk)}" else ""
+            return "http://127.0.0.1:$p/p.mpd?u=" + enc(cleanUrl) + "&r=" + enc(ref) + hkPart
+        }
+
+        private fun abs(base: String, u: String): String {
+            val cleanBase = base.substringBefore('#')
+            val clean = u.trim().replace("\\/", "/").replace(" ", "%20")
+            if (clean.startsWith("http", ignoreCase = true)) return clean
+            if (clean.startsWith("//")) return "https:$clean"
+            val resolved = runCatching { URI(cleanBase).resolve(clean).toString() }.getOrNull()
+            if (!resolved.isNullOrBlank() && resolved.startsWith("http", ignoreCase = true)) return resolved
+            val origin = Regex("""^(https?://[^/]+)""").find(cleanBase)?.groupValues?.getOrNull(1) ?: return clean
+            return if (clean.startsWith("/")) origin + clean else cleanBase.substringBeforeLast('/') + "/" + clean
+        }
+
+        private fun stripBomAndLeading(s: String): String =
+            s.removePrefix("\uFEFF").trimStart()
+
+        private fun rewriteM3u8(text: String, base: String, ref: String, hk: String): String {
+            val lines = text.removePrefix("\uFEFF").replace("\r\n", "\n").lines()
+            val out = ArrayList<String>(lines.size)
+            var nextIsPlaylist = false
+            var nextIsSegment = false
+            for (l in lines) {
+                if (l.isBlank()) {
+                    out.add(l)
+                    continue
+                }
+                if (l.startsWith("#")) {
+                    val isMediaPl = l.startsWith("#EXT-X-MEDIA", true) || l.startsWith("#EXT-X-I-FRAME-STREAM-INF", true)
+                    val isRawBin = l.startsWith("#EXT-X-KEY", true) || l.startsWith("#EXT-X-MAP", true)
+                    val rewrittenLine = Regex("""URI=["']([^"']+)["']""").replace(l) { m ->
+                        val target = abs(base, m.groupValues[1])
+                        val pl = if (isRawBin) false else (isMediaPl || isPlaylistUrl(target))
+                        "URI=\"" + wrap(target, pl, ref, hk, raw = isRawBin) + "\""
+                    }
+                    out.add(rewrittenLine)
+                    if (l.startsWith("#EXT-X-STREAM-INF", true)) {
+                        nextIsPlaylist = true
+                        nextIsSegment = false
+                    } else if (l.startsWith("#EXTINF", true)) {
+                        nextIsSegment = true
+                        nextIsPlaylist = false
+                    }
+                } else {
+                    val target = abs(base, l.trim())
+                    val pl = if (nextIsSegment) target.contains(".m3u8", true) else (nextIsPlaylist || isPlaylistUrl(target))
+                    nextIsPlaylist = false
+                    nextIsSegment = false
+                    out.add(wrap(target, pl, ref, hk))
+                }
+            }
+            return out.joinToString("\n")
+        }
+
+        private fun rewriteMpd(xml: String, finalUrl: String): String {
+            val cleanXml = xml.removePrefix("\uFEFF")
+            val baseRe = Regex("""(<BaseURL[^>]*>)([^<]+)(</BaseURL>)""", RegexOption.IGNORE_CASE)
+            return baseRe.replace(cleanXml) { m ->
+                val absBase = abs(finalUrl, m.groupValues[2].trim())
+                "${m.groupValues[1]}$absBase${m.groupValues[3]}"
+            }
+        }
+
+        private fun params(raw: String): Map<String, String> =
+            raw.substringAfter('?', "").split('&').filter { it.contains('=') }.associate {
+                it.substringBefore('=') to runCatching { URLDecoder.decode(it.substringAfter('='), "UTF-8") }.getOrDefault("")
+            }
+
+        private fun isMp4Box(b: ByteArray): Boolean {
+            if (b.size < 8) return false
+            val box = String(b, 4, 4, Charsets.ISO_8859_1)
+            return box == "ftyp" || box == "moof" || box == "styp" || box == "sidx" || box == "free"
+        }
+
+        private fun tsOffset(b: ByteArray): Int {
+            if (b.size < 188 || isMp4Box(b)) return -1
+            if (b[0] == 0x47.toByte() && (b.size % 188 == 0 || (b.size > 188 && b[188] == 0x47.toByte()))) return 0
+            if (b.size < 377) return -1
+            val isPngHeader = b.size >= 4 &&
+                b[0] == 0x89.toByte() && b[1] == 0x50.toByte() && b[2] == 0x4E.toByte() && b[3] == 0x47.toByte()
+            val start = if (isPngHeader) 8 else 0
+            val lim = minOf(b.size - 376, 8192)
+            for (i in start until lim) {
+                if (b[i] == 0x47.toByte() && b[i + 188] == 0x47.toByte() && b[i + 376] == 0x47.toByte()) return i
+            }
+            return -1
+        }
+
+        private fun isDisallowedBrowserHeader(name: String): Boolean {
+            val low = name.lowercase()
+            return low == "accept-encoding" ||
+                low == "host" ||
+                low == "connection" ||
+                low == "content-length" ||
+                low == "range" ||
+                low == "if-modified-since" ||
+                low == "if-none-match" ||
+                low == "x-requested-with" ||
+                low == "upgrade-insecure-requests" ||
+                low.startsWith("sec-fetch-") ||
+                low.startsWith("sec-ch-ua")
+        }
+
+        private fun hostOf(url: String): String =
+            runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
+
+        private fun buildSanitizedHeaders(
+            url: String,
+            stored: Map<String, String>?,
+            ref: String,
+            rangeHeader: String?
+        ): Map<String, String> {
+            val reqHeaders = LinkedHashMap<String, String>()
+            reqHeaders["User-Agent"] = ua
+            if (ref.startsWith("http")) reqHeaders["Referer"] = ref
+            val urlHost = hostOf(url)
+            val refHost = hostOf(ref)
+
+            stored?.forEach { (k, v) ->
+                if (v.isBlank() || isDisallowedBrowserHeader(k)) return@forEach
+                if (k.equals("Cookie", ignoreCase = true) && urlHost.isNotBlank() && refHost.isNotBlank() && urlHost != refHost) {
+                    return@forEach
+                }
+                reqHeaders[k] = v
+            }
+
+            if (reqHeaders.keys.none { it.equals("Accept", ignoreCase = true) }) {
+                reqHeaders["Accept"] = "*/*"
+            }
+
+            val dynamicCookie = runCatching { CookieManager.getInstance().getCookie(url) ?: "" }.getOrDefault("")
+            if (dynamicCookie.isNotEmpty()) {
+                reqHeaders["Cookie"] = dynamicCookie
+            }
+
+            if (!rangeHeader.isNullOrBlank() && !rangeHeader.equals("bytes=0-", ignoreCase = true)) {
+                reqHeaders["Range"] = rangeHeader
+            }
+            return reqHeaders
+        }
+
+        private fun executeUpstream(
+            url: String,
+            baseHeaders: Map<String, String>,
+            method: String,
+            rangeHeader: String?
+        ): okhttp3.Response? {
+            val activeClients = clients.ifEmpty { listOf(app.baseClient) }
+            val urlHost = hostOf(url)
+            val targetOrigin = Regex("""^(https?://[^/]+)""", RegexOption.IGNORE_CASE).find(url)?.groupValues?.get(1)
+            val effUa = baseHeaders["User-Agent"]?.takeIf { it.isNotBlank() } ?: ua
+            val effRef = baseHeaders["Referer"]?.takeIf { it.startsWith("http") }
+            val refOrigin = effRef?.let {
+                Regex("""^(https?://[^/]+)""", RegexOption.IGNORE_CASE).find(it)?.groupValues?.get(1)
+            }
+            val dynamicCookie = runCatching { CookieManager.getInstance().getCookie(url) ?: "" }.getOrDefault("")
+
+            fun addRange(m: LinkedHashMap<String, String>): LinkedHashMap<String, String> {
+                if (!rangeHeader.isNullOrBlank() && !rangeHeader.equals("bytes=0-", ignoreCase = true)) {
+                    m["Range"] = rangeHeader
+                }
+                return m
+            }
+
+            val rawModes = ArrayList<Pair<Int, Map<String, String>>>(5)
+            rawModes.add(0 to baseHeaders)
+            if (refOrigin != null) {
+                rawModes.add(1 to addRange(LinkedHashMap<String, String>().apply {
+                    put("User-Agent", effUa)
+                    put("Accept", "*/*")
+                    put("Referer", "$refOrigin/")
+                    put("Origin", refOrigin)
+                    if (dynamicCookie.isNotEmpty()) put("Cookie", dynamicCookie)
+                }))
+            }
+            if (effRef != null) {
+                rawModes.add(2 to addRange(LinkedHashMap<String, String>().apply {
+                    put("User-Agent", effUa)
+                    put("Accept", "*/*")
+                    put("Referer", effRef)
+                    if (dynamicCookie.isNotEmpty()) put("Cookie", dynamicCookie)
+                }))
+            }
+            if (targetOrigin != null) {
+                rawModes.add(3 to addRange(LinkedHashMap<String, String>().apply {
+                    put("User-Agent", effUa)
+                    put("Accept", "*/*")
+                    put("Referer", "$targetOrigin/")
+                    if (dynamicCookie.isNotEmpty()) put("Cookie", dynamicCookie)
+                }))
+            }
+            rawModes.add(4 to addRange(LinkedHashMap<String, String>().apply {
+                put("User-Agent", effUa)
+                put("Accept", "*/*")
+            }))
+
+            val preferredMode = if (urlHost.isNotBlank()) hostWinningMode[urlHost] else null
+            val orderedModes = if (preferredMode != null) {
+                rawModes.sortedBy { if (it.first == preferredMode) 0 else 1 }
+            } else {
+                rawModes
+            }
+
+            var lastResp: okhttp3.Response? = null
+            var lastErr = ""
+            val retryableCodes = setOf(400, 401, 403, 406, 412, 429)
+            val seenHdrMaps = HashSet<Map<String, String>>()
+
+            for ((modeId, hdrSet) in orderedModes) {
+                if (!seenHdrMaps.add(hdrSet)) continue
+                for (client in activeClients) {
+                    lastResp?.close()
+                    lastResp = null
+                    val callResult = runCatching {
+                        val rb = Request.Builder().url(url)
+                        if (method == "HEAD") rb.head() else rb.get()
+                        hdrSet.forEach { (k, v) -> if (v.isNotBlank()) rb.header(k, v) }
+                        client.newCall(rb.build()).execute()
+                    }
+                    val resp = callResult.getOrNull()
+                    if (resp != null) {
+                        if (resp.code in 200..399) {
+                            if (urlHost.isNotBlank()) hostWinningMode[urlHost] = modeId
+                            return resp
+                        }
+                        lastResp = resp
+                        if (resp.code !in retryableCodes) break
+                    } else {
+                        lastErr = callResult.exceptionOrNull()?.let { "${it.javaClass.simpleName}:${it.message}" }.orEmpty()
+                    }
+                }
+                if (lastResp != null && lastResp.code !in retryableCodes) break
+            }
+            if (lastResp == null && lastErr.isNotBlank()) {
+                logProxyFail("NET", 0, url, lastErr.take(80))
+            }
+            return lastResp
+        }
+
+        private fun handle(c: Socket) {
+            var upstream: okhttp3.Response? = null
+            try {
+                c.soTimeout = 30_000
+                val inp = BufferedReader(InputStreamReader(c.getInputStream()))
+                val first = inp.readLine() ?: return
+                var reqRange: String? = null
+                var hLines = 0
+                while (hLines < 64) {
+                    val l = inp.readLine() ?: break
+                    if (l.isEmpty()) break
+                    if (l.startsWith("Range:", ignoreCase = true)) {
+                        reqRange = l.substringAfter(':').trim().takeIf { it.isNotBlank() }
+                    }
+                    hLines++
+                }
+                val reqParts = first.split(" ")
+                val method = reqParts.getOrNull(0)?.uppercase() ?: "GET"
+                val raw = reqParts.getOrNull(1) ?: return
+                val out = c.getOutputStream()
+                if (raw.startsWith("/ping")) {
+                    out.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".toByteArray(Charsets.US_ASCII))
+                    out.flush()
+                    return
+                }
+
+                val p = params(raw)
+                val ref = p["r"]?.takeIf { it.startsWith("http") } ?: defaultReferer
+                val hk = p["hk"].orEmpty()
+                val isRawBin = p["raw"] == "1"
+                val target = p["u"]?.takeIf { it.startsWith("http") } ?: run {
+                    logProxyFail("BAD_URL", 400, raw)
+                    out.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    out.flush()
+                    return
+                }
+                val isLikelyM3u8 = raw.startsWith("/p.m3u8")
+                val isLikelyMpd = raw.startsWith("/p.mpd")
+                val stored = if (hk.isNotBlank()) synchronized(headerStore) { headerStore[hk] } else null
+                val isManifest = isLikelyM3u8 || isLikelyMpd
+
+                if (isManifest) {
+                    val cached = synchronized(playlistCache) { playlistCache[target] }
+                    if (cached != null && System.currentTimeMillis() - cached.ts < cached.ttlMs) {
+                        val txt = String(cached.bytes, Charsets.UTF_8)
+                        val trim = stripBomAndLeading(txt)
+                        val isMpdBody = isLikelyMpd || trim.contains("<MPD", true)
+                        val body = if (isMpdBody) {
+                            rewriteMpd(txt, cached.finalUrl).toByteArray(Charsets.UTF_8)
+                        } else {
+                            rewriteM3u8(txt, cached.finalUrl, ref, hk).toByteArray(Charsets.UTF_8)
+                        }
+                        val ct = if (isMpdBody) "application/dash+xml" else "application/vnd.apple.mpegurl"
+                        out.write("HTTP/1.1 200 OK\r\nContent-Type: $ct\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                        if (method != "HEAD") out.write(body)
+                        out.flush()
+                        return
+                    }
+                }
+
+                val effMethod = if (method == "HEAD" && !isManifest) "HEAD" else "GET"
+                val effRange = if (isManifest) null else reqRange
+                val reqHeaders = buildSanitizedHeaders(target, stored, ref, effRange)
+                upstream = executeUpstream(target, reqHeaders, effMethod, effRange)
+                if (upstream == null) {
+                    out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    out.flush()
+                    return
+                }
+
+                val rCode = upstream.code
+                val rCt = upstream.header("Content-Type") ?: "application/octet-stream"
+                val rFinalUrl = upstream.request.url.toString()
+                val rContentLen = upstream.header("Content-Length")?.toLongOrNull() ?: -1L
+                val rContentRange = upstream.header("Content-Range")
+                val rAcceptRanges = upstream.header("Accept-Ranges")
+
+                if (rCode >= 400) {
+                    logProxyFail("UPSTREAM", rCode, rFinalUrl)
+                    out.write("HTTP/1.1 $rCode Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    out.flush()
+                    return
+                }
+
+                val isTextOrManifestCt = rCt.contains("mpegurl", true) || rCt.contains("dash+xml", true) || rCt.startsWith("text/", true)
+                val shouldStreamDirect = !isManifest && !isTextOrManifestCt &&
+                    (rCode == 206 || rContentLen > MAX_STREAM_IN_MEMORY || method == "HEAD" || isRawBin)
+                if (shouldStreamDirect) {
+                    val statusLine = if (rCode == 206) "HTTP/1.1 206 Partial Content" else "HTTP/1.1 200 OK"
+                    val hdr = StringBuilder()
+                    hdr.append(statusLine).append("\r\n")
+                    hdr.append("Content-Type: ").append(rCt).append("\r\n")
+                    hdr.append("Access-Control-Allow-Origin: *\r\n")
+                    if (!rAcceptRanges.isNullOrBlank()) hdr.append("Accept-Ranges: ").append(rAcceptRanges).append("\r\n")
+                    if (!rContentRange.isNullOrBlank()) hdr.append("Content-Range: ").append(rContentRange).append("\r\n")
+                    if (rContentLen >= 0) hdr.append("Content-Length: ").append(rContentLen).append("\r\n")
+                    hdr.append("Connection: close\r\n\r\n")
+                    out.write(hdr.toString().toByteArray(Charsets.US_ASCII))
+                    if (method != "HEAD") {
+                        upstream.body?.byteStream()?.use { bs ->
+                            val buf = ByteArray(16_384)
+                            while (true) {
+                                val n = bs.read(buf)
+                                if (n <= 0) break
+                                out.write(buf, 0, n)
+                            }
+                        }
+                    }
+                    out.flush()
+                    return
+                }
+
+                val bytes = upstream.body?.bytes() ?: ByteArray(0)
+                if (bytes.isEmpty()) {
+                    logProxyFail("EMPTY", 502, rFinalUrl)
+                    out.write("HTTP/1.1 502 Empty Body\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    out.flush()
+                    return
+                }
+                val textHead = stripBomAndLeading(String(bytes, 0, minOf(bytes.size, 256), Charsets.UTF_8))
+                val isM3u8Payload = !isRawBin && textHead.startsWith("#EXTM3U")
+                if (isM3u8Payload) {
+                    val txt = String(bytes, Charsets.UTF_8)
+                    seedPlaylist(target, rFinalUrl, bytes)
+                    val body = rewriteM3u8(txt, rFinalUrl, ref, hk).toByteArray(Charsets.UTF_8)
+                    out.write("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    if (method != "HEAD") out.write(body)
+                    out.flush()
+                    return
+                }
+
+                val isMpdPayload = !isRawBin && (isLikelyMpd || textHead.contains("<MPD", ignoreCase = true))
+                if (isMpdPayload) {
+                    val txt = String(bytes, Charsets.UTF_8)
+                    seedPlaylist(target, rFinalUrl, bytes)
+                    val body = rewriteMpd(txt, rFinalUrl).toByteArray(Charsets.UTF_8)
+                    out.write("HTTP/1.1 200 OK\r\nContent-Type: application/dash+xml\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    if (method != "HEAD") out.write(body)
+                    out.flush()
+                    return
+                }
+
+                val off = if (isRawBin) -1 else tsOffset(bytes)
+                val data = if (off > 0) bytes.copyOfRange(off, bytes.size) else bytes
+                val type = if (off >= 0 && !isMp4Box(bytes)) "video/mp2t" else rCt
+                out.write("HTTP/1.1 200 OK\r\nContent-Type: $type\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: ${data.size}\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                if (method != "HEAD") out.write(data)
+                out.flush()
+            } catch (_: Throwable) {
+            } finally {
+                try { upstream?.close() } catch (_: Throwable) {}
+                try { c.close() } catch (_: Throwable) {}
+            }
+        }
+    }
+
+    private fun extractOrigin(url: String): String =
+        Regex("""^(https?://[^/?#]+)""", RegexOption.IGNORE_CASE).find(url)?.groupValues?.get(1) ?: ""
+
+    private fun buildHeaderCandidates(
+        capturedHeaders: Map<String, String>,
+        targetOrigin: String
+    ): List<Map<String, String>> {
+        val cleaned = LinkedHashMap<String, String>()
+        capturedHeaders.forEach { (k, v) ->
+            val low = k.lowercase()
+            if (low != "host" &&
+                low != "content-length" &&
+                low != "accept-encoding" &&
+                low != "connection" &&
+                !low.startsWith("sec-fetch-") &&
+                !low.startsWith("sec-ch-ua") &&
+                v.isNotBlank()
+            ) {
+                cleaned[k] = v
+            }
+        }
+        cleaned["User-Agent"] = UA
+        if (cleaned.keys.none { it.equals("Accept", ignoreCase = true) }) {
+            cleaned["Accept"] = "*/*"
+        }
+
+        val list = ArrayList<Map<String, String>>(6)
+        list.add(LinkedHashMap(cleaned))
+
+        if (targetOrigin.startsWith("http")) {
+            list.add(LinkedHashMap(cleaned).apply {
+                put("Referer", "$targetOrigin/")
+                put("Origin", targetOrigin)
+            })
+            list.add(LinkedHashMap(cleaned).apply {
+                put("Referer", "$targetOrigin/")
+                keys.removeAll { it.equals("Origin", ignoreCase = true) }
+            })
+        }
+
+        list.add(LinkedHashMap(cleaned).apply {
+            put("Referer", "$EMBED_BASE_URL/")
+            put("Origin", EMBED_BASE_URL)
+        })
+
+        list.add(LinkedHashMap(cleaned).apply {
+            put("Referer", "$MAIN_URL/")
+            put("Origin", MAIN_URL)
+        })
+
+        list.add(LinkedHashMap(cleaned).apply {
+            keys.removeAll { it.equals("Referer", ignoreCase = true) || it.equals("Origin", ignoreCase = true) }
+        })
+
+        return list.distinct()
+    }
+
+    private fun probeStreamBlocking(
+        rawUrl: String,
+        headerCandidates: List<Map<String, String>>
+    ): ProbeOutcome {
+        val isMp4 = Regex("""\.mp4(\?|$|#)""", RegexOption.IGNORE_CASE).containsMatchIn(rawUrl)
+        var lastCode = 0
+
+        for (baseHdrs in headerCandidates) {
+            val reqB = Request.Builder().url(rawUrl)
+            baseHdrs.forEach { (k, v) -> reqB.header(k, v) }
+            if (isMp4) reqB.header("Range", "bytes=0-1023")
+
+            val outcome = runCatching {
+                httpClient.newCall(reqB.build()).execute().use { resp ->
+                    lastCode = resp.code
+                    if (!resp.isSuccessful) return@use null
+                    val finalUrl = resp.request.url.toString()
+                    val ct = resp.header("Content-Type")?.lowercase().orEmpty()
+                    val cl = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                    val peekBytes = runCatching { resp.peekBody(4096).bytes() }.getOrNull() ?: ByteArray(0)
+                    val snippet = String(peekBytes, Charsets.UTF_8).removePrefix("\uFEFF").trimStart()
+
+                    if (isMp4) {
+                        if (snippet.startsWith("<!doctype", ignoreCase = true) ||
+                            snippet.startsWith("<html", ignoreCase = true) ||
+                            snippet.startsWith("{")
+                        ) {
+                            return@use null
+                        }
+                        ProbeOutcome(ExtractorLinkType.VIDEO, lastCode, baseHdrs, finalUrl)
+                    } else {
+                        val detected = when {
+                            snippet.contains("#EXTM3U") || ct.contains("mpegurl") -> ExtractorLinkType.M3U8
+                            snippet.contains("<MPD", ignoreCase = true) || ct.contains("dash+xml") -> ExtractorLinkType.DASH
+                            snippet.startsWith("<!doctype", ignoreCase = true) ||
+                                snippet.startsWith("<html", ignoreCase = true) ||
+                                snippet.startsWith("{") -> null
+                            ct.startsWith("video/") -> ExtractorLinkType.VIDEO
+                            rawUrl.contains(".mpd", ignoreCase = true) || rawUrl.contains("dash-mpd", ignoreCase = true) ->
+                                ExtractorLinkType.DASH
+                            rawUrl.contains(".m3u8", ignoreCase = true) ->
+                                ExtractorLinkType.M3U8
+                            else -> null
+                        }
+                        if (detected != null) {
+                            val manifestBytes = if ((detected == ExtractorLinkType.M3U8 || detected == ExtractorLinkType.DASH) && cl <= 2_097_152L) {
+                                runCatching { resp.body?.bytes() ?: ByteArray(0) }.getOrDefault(ByteArray(0))
+                            } else {
+                                ByteArray(0)
+                            }
+                            ProbeOutcome(detected, lastCode, baseHdrs, finalUrl, manifestBytes)
+                        } else {
+                            null
+                        }
+                    }
+                }
+            }.getOrNull()
+
+            if (outcome != null) return outcome
+        }
+        return ProbeOutcome(null, lastCode, headerCandidates.firstOrNull() ?: emptyMap())
+    }
+
+    private fun qualityFromHeight(height: Int?): Int = when {
+        height == null -> Qualities.Unknown.value
+        height >= 2100 -> Qualities.P2160.value
+        height >= 1400 -> Qualities.P1440.value
+        height >= 1000 -> Qualities.P1080.value
+        height >= 700 -> Qualities.P720.value
+        height >= 450 -> Qualities.P480.value
+        height >= 340 -> Qualities.P360.value
+        height >= 220 -> Qualities.P240.value
+        else -> Qualities.P144.value
+    }
+
+    private fun absStreamUrl(base: String, rel: String): String {
+        val cleanBase = base.substringBefore('#')
+        val cleanRel = rel.trim().replace("\\/", "/")
+        if (cleanRel.startsWith("http", ignoreCase = true)) return cleanRel
+        if (cleanRel.startsWith("//")) return "https:$cleanRel"
+        return runCatching { URI(cleanBase).resolve(cleanRel).toString() }.getOrElse {
+            val origin = extractOrigin(cleanBase)
+            if (cleanRel.startsWith("/")) origin + cleanRel else cleanBase.substringBeforeLast('/') + "/" + cleanRel
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private suspend fun sniffEmbedMasterStream(
+        pageUrl: String,
+        refererUrl: String?,
+        seenRequests: MutableList<String>,
+        probeFailures: MutableList<String>,
+        timeoutMs: Long = 28_000L
+    ): VerifiedSniffResult? {
+        return suspendCoroutine { cont ->
+            val handler = Handler(Looper.getMainLooper())
+            handler.post {
+                val act = CommonActivity.activity
+                val ctx = resolveAppContext()
+                if (ctx == null) {
+                    EmbedMasterLog.logAndCopy("Sniff", "Không có Context để tạo WebView")
+                    cont.resume(null)
+                    return@post
+                }
+
+                try {
+                    val w = 1080
+                    val h = 1920
+                    val wv = WebView(ctx)
+                    val finished = AtomicBoolean(false)
+                    val capturedSubs = Collections.synchronizedSet(LinkedHashSet<String>())
+                    val probedUrls = Collections.synchronizedSet(HashSet<String>())
+                    val targetOrigin = extractOrigin(pageUrl).ifBlank { EMBED_BASE_URL }
+                    val targetHost = runCatching { URI(pageUrl).host.orEmpty() }.getOrDefault("")
+
+                    fun finish(res: VerifiedSniffResult?) {
+                        if (!finished.compareAndSet(false, true)) return
+                        handler.removeCallbacksAndMessages(null)
+                        try {
+                            wv.stopLoading()
+                            (wv.parent as? ViewGroup)?.removeView(wv)
+                            wv.destroy()
+                        } catch (_: Exception) { }
+                        cont.resume(res)
+                    }
+
+                    val streamRegex = Regex(
+                        """\.(m3u8|mpd|mp4)(\?|$|#)|master\.txt|playlist\.txt|/playlist(\?|$|/)|/manifest(\?|$|/)|/dash-mpd(\?|$)|/hls/|/m3u8|/proxy\?url=|mime=video|/api/stream/""",
+                        RegexOption.IGNORE_CASE
+                    )
+                    val segmentOrAssetRegex = Regex(
+                        """\.(ts|m4s|aac|mp3|js|css|png|jpe?g|webp|gif|svg|ico|woff2?|ttf)(\?|$)|/assets/|/blank\.mp4|challenges\.cloudflare\.com""",
+                        RegexOption.IGNORE_CASE
+                    )
+                    val subRegex = Regex("""\.(vtt|srt)(\?|$)""", RegexOption.IGNORE_CASE)
+
+                    fun triggerProbe(streamUrl: String, rawHeaders: Map<String, String>) {
+                        if (finished.get()) return
+                        val cleanUrl = streamUrl.trim()
+                        if (!cleanUrl.startsWith("http", ignoreCase = true)) return
+                        if (blockedWebViewDomains.any { cleanUrl.contains(it, ignoreCase = true) }) return
+                        if (segmentOrAssetRegex.containsMatchIn(cleanUrl)) return
+                        if (!probedUrls.add(cleanUrl)) return
+
+                        val capturedHdrs = HashMap<String, String>()
+                        rawHeaders.forEach { (k, v) -> capturedHdrs[k] = v }
+                        val cookie = runCatching { CookieManager.getInstance().getCookie(cleanUrl) ?: "" }.getOrDefault("")
+                        if (cookie.isNotEmpty() && capturedHdrs.keys.none { it.equals("Cookie", ignoreCase = true) }) {
+                            capturedHdrs["Cookie"] = cookie
+                        }
+
+                        Thread {
+                            if (finished.get()) return@Thread
+                            val candidates = buildHeaderCandidates(capturedHdrs, targetOrigin)
+                            val outcome = probeStreamBlocking(cleanUrl, candidates)
+                            if (finished.get()) return@Thread
+
+                            val detectedType = outcome.linkType
+                            if (detectedType != null) {
+                                val subsSnapshot = synchronized(capturedSubs) { capturedSubs.toList() }
+                                val verified = VerifiedSniffResult(
+                                    url = cleanUrl,
+                                    finalUrl = outcome.finalUrl.ifBlank { cleanUrl },
+                                    linkType = detectedType,
+                                    statusCode = outcome.statusCode,
+                                    workingHeaders = outcome.workingHeaders,
+                                    manifestBytes = outcome.manifestBytes,
+                                    subs = subsSnapshot
+                                )
+                                handler.post { finish(verified) }
+                            } else {
+                                synchronized(probeFailures) {
+                                    if (probeFailures.size < 10) {
+                                        probeFailures.add("HTTP ${outcome.statusCode} -> ${cleanUrl.take(120)}")
+                                    }
+                                }
+                            }
+                        }.apply { isDaemon = true }.start()
+                    }
+
+                    CookieManager.getInstance().setAcceptCookie(true)
+                    CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+
+                    wv.settings.apply {
+                        javaScriptEnabled = true
+                        domStorageEnabled = true
+                        databaseEnabled = true
+                        mediaPlaybackRequiresUserGesture = false
+                        javaScriptCanOpenWindowsAutomatically = false
+                        setSupportMultipleWindows(false)
+                        userAgentString = UA
+                        mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                    }
+
+                    val antiPopAndHookJs = """
+                        (function(){
+                            try {
+                                localStorage.setItem('shown_at', String(Date.now()));
+                                window.open = function(){ return {closed:false, focus:function(){}, close:function(){}, blur:function(){}}; };
+                            } catch(e){}
+                            try {
+                                document.querySelectorAll('a[target="_blank"]').forEach(function(el){
+                                    el.style.pointerEvents = 'none';
+                                    el.remove();
+                                });
+                            } catch(e){}
+                            if (!window.__emHooked) {
+                                window.__emHooked = true;
+                                var inspectText = function(txt) {
+                                    if (!txt || typeof txt !== 'string' || txt.length > 350000) return;
+                                    var m = txt.match(/https?:\/\/[^\s"'<>\\]+(?:\.m3u8|\.mpd|\.mp4|master\.txt|playlist\.txt)[^\s"'<>\\]*/gi);
+                                    if (m) {
+                                        for (var i = 0; i < m.length && i < 8; i++) {
+                                            console.log('EM_HOOK_STREAM:' + m[i].replace(/\\\//g, '/'));
+                                        }
+                                    }
+                                    var sm = txt.match(/https?:\/\/[^\s"'<>\\]+\.(?:vtt|srt)[^\s"'<>\\]*/gi);
+                                    if (sm) {
+                                        for (var j = 0; j < sm.length && j < 10; j++) {
+                                            console.log('EM_HOOK_SUB:' + sm[j].replace(/\\\//g, '/'));
+                                        }
+                                    }
+                                };
+                                var origFetch = window.fetch;
+                                if (origFetch) {
+                                    window.fetch = async function() {
+                                        var r = await origFetch.apply(this, arguments);
+                                        try { r.clone().text().then(inspectText).catch(function(){}); } catch(e){}
+                                        return r;
+                                    };
+                                }
+                                var origSend = XMLHttpRequest.prototype.send;
+                                XMLHttpRequest.prototype.send = function() {
+                                    this.addEventListener('load', function() {
+                                        try { inspectText(this.responseText); } catch(e){}
+                                    });
+                                    return origSend.apply(this, arguments);
+                                };
+                                window.addEventListener('message', function(ev) {
+                                    try {
+                                        if (ev && ev.data && typeof ev.data === 'object') {
+                                            inspectText(JSON.stringify(ev.data));
+                                        } else if (ev && typeof ev.data === 'string') {
+                                            inspectText(ev.data);
+                                        }
+                                    } catch(e){}
+                                });
+                            }
+                            try {
+                                var titleLow = (document.title || '').toLowerCase();
+                                var isCf = titleLow.indexOf('just a moment') !== -1 ||
+                                    !!document.querySelector('#challenge-running, #challenge-stage, .cf-turnstile');
+                                if (isCf) {
+                                    var cb = document.querySelector('input[type="checkbox"], .cf-turnstile');
+                                    if (cb) { try { cb.click(); } catch(e){} }
+                                    return;
+                                }
+                                try {
+                                    window.postMessage({ source: 'embedmaster_player_command', command: 'play' }, '*');
+                                    document.querySelectorAll('iframe').forEach(function(fr){
+                                        try {
+                                            if (fr.contentWindow) {
+                                                fr.contentWindow.postMessage({ source: 'embedmaster_player_command', command: 'play' }, '*');
+                                            }
+                                        } catch(e){}
+                                    });
+                                } catch(e){}
+                                ['player', 'pjs', 'playerjs'].forEach(function(k){
+                                    try {
+                                        var obj = window[k];
+                                        if (obj && typeof obj.api === 'function') {
+                                            var fileVal = obj.api('file');
+                                            if (typeof fileVal === 'string' && fileVal.indexOf('http') !== -1) {
+                                                inspectText(fileVal);
+                                            }
+                                            obj.api('play');
+                                        }
+                                    } catch(e){}
+                                });
+                                var sels = [
+                                    '#oframeplayerjs', '[id^="pjs"] [id*="play" i]', '[class*="pjs" i] [class*="play" i]',
+                                    '#bigPlay', '.jw-icon-display', '.jw-display-icon-container', '.jw-bigplay',
+                                    '.plyr__control--overlaid', '[data-plyr="play"]', '.vjs-big-play-button',
+                                    '.art-state', 'button[aria-label*="Play" i]', '[class*="play-btn" i]',
+                                    '[class*="playButton" i]', '.play-button', '#play-button'
+                                ];
+                                for (var k = 0; k < sels.length; k++) {
+                                    var els = document.querySelectorAll(sels[k]);
+                                    for (var j = 0; j < els.length; j++) { try { els[j].click(); } catch(e){} }
+                                }
+                                var v = document.querySelector('video');
+                                if (v) {
+                                    if (v.currentSrc && v.currentSrc.indexOf('http') === 0) {
+                                        console.log('EM_HOOK_STREAM:' + v.currentSrc);
+                                    }
+                                    if (v.src && v.src.indexOf('http') === 0) {
+                                        console.log('EM_HOOK_STREAM:' + v.src);
+                                    }
+                                    if (v.paused) {
+                                        v.muted = true;
+                                        var p = v.play();
+                                        if (p && p.catch) p.catch(function(){});
+                                    }
+                                }
+                            } catch(e){}
+                        })();
+                    """.trimIndent()
+
+                    wv.webChromeClient = object : WebChromeClient() {
+                        override fun onCreateWindow(
+                            view: WebView?,
+                            isDialog: Boolean,
+                            isUserGesture: Boolean,
+                            resultMsg: android.os.Message?
+                        ): Boolean = false
+
+                        override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                            val msg = consoleMessage?.message() ?: return super.onConsoleMessage(consoleMessage)
+                            when {
+                                msg.startsWith("EM_HOOK_STREAM:") -> {
+                                    val su = msg.removePrefix("EM_HOOK_STREAM:").trim()
+                                    if (su.startsWith("http") && !segmentOrAssetRegex.containsMatchIn(su)) {
+                                        triggerProbe(su, mapOf("Referer" to "$targetOrigin/", "Origin" to targetOrigin))
+                                    }
+                                    return true
+                                }
+                                msg.startsWith("EM_HOOK_SUB:") -> {
+                                    val subUrl = msg.removePrefix("EM_HOOK_SUB:").trim()
+                                    if (subUrl.startsWith("http") && !subUrl.contains("thumbnails.vtt", true)) {
+                                        capturedSubs.add(subUrl)
+                                    }
+                                    return true
+                                }
+                            }
+                            return super.onConsoleMessage(consoleMessage)
+                        }
+                    }
+
+                    var taps = 0
+                    fun tap() {
+                        if (finished.get()) return
+                        taps++
+                        try {
+                            wv.evaluateJavascript(antiPopAndHookJs, null)
+                            val t = SystemClock.uptimeMillis()
+                            val d = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, w / 2f, h / 2f, 0)
+                            val u = MotionEvent.obtain(t, t + 60, MotionEvent.ACTION_UP, w / 2f, h / 2f, 0)
+                            wv.dispatchTouchEvent(d)
+                            wv.dispatchTouchEvent(u)
+                            d.recycle()
+                            u.recycle()
+                        } catch (_: Exception) { }
+                        if (taps < 20) handler.postDelayed({ tap() }, 1_300)
+                    }
+
+                    wv.webViewClient = object : WebViewClient() {
+                        override fun shouldInterceptRequest(
+                            view: WebView?,
+                            request: WebResourceRequest?
+                        ): WebResourceResponse? {
+                            if (finished.get()) return null
+                            val u = request?.url?.toString() ?: return null
+                            if (!u.startsWith("http", ignoreCase = true)) return null
+
+                            if (blockedWebViewDomains.any { u.contains(it, ignoreCase = true) }) {
+                                return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                            }
+
+                            if (!segmentOrAssetRegex.containsMatchIn(u) && seenRequests.size < 100) {
+                                seenRequests.add(u.take(200))
+                            }
+
+                            if (subRegex.containsMatchIn(u) && !u.contains("thumbnails.vtt", ignoreCase = true)) {
+                                capturedSubs.add(u)
+                            }
+
+                            if (streamRegex.containsMatchIn(u) && !segmentOrAssetRegex.containsMatchIn(u)) {
+                                triggerProbe(u, request.requestHeaders ?: emptyMap())
+                            }
+                            return null
+                        }
+
+                        override fun shouldOverrideUrlLoading(
+                            view: WebView?,
+                            request: WebResourceRequest?
+                        ): Boolean {
+                            val u = request?.url?.toString() ?: return false
+                            if (blockedWebViewDomains.any { u.contains(it, ignoreCase = true) }) {
+                                return true
+                            }
+                            if (request.isForMainFrame) {
+                                val allowMain = u.contains("embedmaster.link", ignoreCase = true) ||
+                                    u.contains("embedmaster.com", ignoreCase = true) ||
+                                    (targetHost.isNotBlank() && u.contains(targetHost, ignoreCase = true)) ||
+                                    u.contains("challenges.cloudflare.com", ignoreCase = true)
+                                return !allowMain
+                            }
+                            return false
+                        }
+
+                        override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                            try {
+                                wv.evaluateJavascript(antiPopAndHookJs, null)
+                            } catch (_: Exception) { }
+                        }
+
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            try {
+                                wv.evaluateJavascript(antiPopAndHookJs, null)
+                            } catch (_: Exception) { }
+                            handler.postDelayed({ tap() }, 900)
+                        }
+                    }
+
+                    wv.measure(
+                        View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY)
+                    )
+                    wv.layout(0, 0, w, h)
+                    wv.translationX = -4000f
+                    try {
+                        act?.addContentView(wv, ViewGroup.LayoutParams(w, h))
+                    } catch (_: Exception) { }
+
+                    handler.postDelayed({ finish(null) }, timeoutMs)
+                    if (!refererUrl.isNullOrBlank()) {
+                        wv.loadUrl(pageUrl, mapOf("Referer" to refererUrl))
+                    } else {
+                        wv.loadUrl(pageUrl)
+                    }
+                } catch (e: Exception) {
+                    EmbedMasterLog.logAndCopy("Sniff Exception", e.stackTraceToString().take(800))
+                    cont.resume(null)
+                }
+            }
+        }
+    }
+
+    private fun buildEmbedUrl(ref: MediaRef, idValue: String): String {
+        val opts = "skin=onyx&welcome_page=off&autoplay=on"
+        return if (ref.type == "tv") {
+            val s = ref.season ?: 1
+            val e = ref.episode ?: 1
+            "$EMBED_BASE_URL/tv/$idValue/$s/$e?$opts"
+        } else {
+            "$EMBED_BASE_URL/movie/$idValue?$opts"
+        }
     }
 
     suspend fun invoke(
-        data: String, 
-        subtitleCallback: (SubtitleFile) -> Unit, 
+        data: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
-    ): Boolean = withContext(Dispatchers.IO) {
-        try {
-            // data đã được Provider làm sạch, chỉ còn ID: "1765072"
-            val id = data.filter { it.isDigit() }
-            if (id.isEmpty()) return@withContext false
-            
-            val embedUrl = "https://embedmaster.link/movie/$id?skin=onyx&autoplay=on"
-            
-            val doc = Jsoup.connect(embedUrl)
-                .header("Referer", "https://embedmaster.link/")
-                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/110.0.0.0 Safari/537.36")
-                .timeout(15000)
-                .ignoreHttpErrors(true)
-                .get()
-            
-            val regex = Regex("""https?://[^\s"'<>]+?\.(?:m3u8|mp4)(?:\?[^\s"'<>]*)?""")
-            val urls = regex.findAll(doc.html()).map { it.value }.distinct().toList()
+    ): Boolean {
+        EmbedMasterLog.reset()
+        EmbedMasterLocalProxy.clearRuntimeLogs()
+        EmbedMasterLog.logAndCopy("Start", "EmbedMaster loadLinks: $data")
 
-            for (url in urls) {
-                callback(newExtractorLink("EmbedMaster", "EmbedMaster", url, null) {
-                    this.referer = embedUrl
-                    this.quality = 1080
-                })
-            }
-            
-            if (urls.isEmpty()) {
-                callback(newExtractorLink("EmbedMaster", "EmbedMaster (WebView)", embedUrl, null) {
-                    this.referer = "https://embedmaster.link/"
-                })
-            }
-            
-            return@withContext true
-        } catch (e: Exception) {
-            return@withContext false
+        val ref = parseRef(data) ?: run {
+            EmbedMasterLog.logAndCopy("Error", "Dữ liệu không hợp lệ: $data")
+            return false
         }
+
+        var imdbId = ref.directImdbId?.takeIf { it.startsWith("tt", ignoreCase = true) }
+            ?: imdbCache[ref.tmdbId]
+            ?: ""
+        if (imdbId.isBlank() && ref.tmdbId > 0) {
+            imdbId = fetchImdbIdFromTmdb(ref.type, ref.tmdbId)
+        }
+
+        var subCount = EmbedMasterSubtitles.load(
+            ctx = resolveAppContext(),
+            isTv = ref.type == "tv",
+            tmdbId = ref.tmdbId,
+            season = ref.season,
+            episode = ref.episode,
+            imdbId = imdbId,
+            ua = UA,
+            subtitleCallback = subtitleCallback
+        )
+        val seenSubUrls = HashSet<String>()
+
+        val embedTargets = LinkedHashSet<String>()
+        if (ref.tmdbId > 0) {
+            embedTargets.add(buildEmbedUrl(ref, ref.tmdbId.toString()))
+        }
+        if (imdbId.startsWith("tt", ignoreCase = true)) {
+            embedTargets.add(buildEmbedUrl(ref, imdbId))
+        }
+
+        var emittedLinks = 0
+        try {
+            val seenReqs = mutableListOf<String>()
+            val probeFailures = mutableListOf<String>()
+            var sniffed: VerifiedSniffResult? = null
+
+            for (embedUrl in embedTargets) {
+                EmbedMasterLog.logAndCopy("EmbedMaster", "Sniff: $embedUrl")
+                sniffed = sniffEmbedMasterStream(embedUrl, "$MAIN_URL/", seenReqs, probeFailures, timeoutMs = 28_000L)
+                if (sniffed != null) break
+            }
+
+            if (sniffed == null) {
+                val sampleReqs = seenReqs.distinct().take(12).joinToString("\n")
+                val failInfo = if (probeFailures.isNotEmpty()) "\nProbe dead:\n${probeFailures.joinToString("\n")}" else ""
+                EmbedMasterLog.logAndCopy(
+                    "Miss",
+                    "Không tìm thấy luồng sống từ embedmaster.link (${seenReqs.size} reqs)$failInfo\nSample:\n$sampleReqs"
+                )
+            } else {
+                for (subUrl in sniffed.subs) {
+                    if (seenSubUrls.add(subUrl)) {
+                        subtitleCallback.invoke(SubtitleFile("EmbedMaster • WebVTT", subUrl))
+                        subCount++
+                    }
+                }
+
+                val rawUrl = sniffed.url
+                val resolvedBaseUrl = sniffed.finalUrl.ifBlank { rawUrl }
+                val detectedType = sniffed.linkType
+                val formatLabel = when (detectedType) {
+                    ExtractorLinkType.DASH -> "DASH"
+                    ExtractorLinkType.M3U8 -> "HLS"
+                    else -> "MP4"
+                }
+                val usedReferer = sniffed.workingHeaders["Referer"]
+                    ?: sniffed.workingHeaders["referer"]
+                    ?: "$EMBED_BASE_URL/"
+
+                EmbedMasterLocalProxy.ensureClients(httpClient)
+                EmbedMasterLocalProxy.ua = UA
+                EmbedMasterLocalProxy.defaultReferer = usedReferer
+                if (sniffed.manifestBytes.isNotEmpty()) {
+                    EmbedMasterLocalProxy.seedPlaylist(rawUrl, resolvedBaseUrl, sniffed.manifestBytes)
+                }
+                val proxyPort = EmbedMasterLocalProxy.ensureStarted()
+                val hk = EmbedMasterLocalProxy.registerHeaders(sniffed.workingHeaders)
+
+                if (proxyPort > 0) {
+                    when (detectedType) {
+                        ExtractorLinkType.M3U8 -> {
+                            val manifestText = if (sniffed.manifestBytes.isNotEmpty()) {
+                                String(sniffed.manifestBytes, Charsets.UTF_8)
+                            } else {
+                                ""
+                            }
+                            val hasVariants = manifestText.contains("#EXT-X-STREAM-INF", ignoreCase = true)
+                            val hasAudio = manifestText.contains("#EXT-X-MEDIA:TYPE=AUDIO", ignoreCase = true)
+
+                            if (!hasAudio && hasVariants) {
+                                val lines = manifestText.replace("\r\n", "\n").lines()
+                                val variants = ArrayList<Pair<Int?, String>>(6)
+                                val seenVarUrls = HashSet<String>()
+                                for (i in lines.indices) {
+                                    if (variants.size >= 6) break
+                                    if (!lines[i].startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) continue
+                                    val uri = lines.drop(i + 1).firstOrNull { it.isNotBlank() && !it.startsWith("#") }?.trim() ?: continue
+                                    val absVarUrl = absStreamUrl(resolvedBaseUrl, uri)
+                                    if (!seenVarUrls.add(absVarUrl)) continue
+                                    val height = Regex("""RESOLUTION=\d+x(\d+)""").find(lines[i])?.groupValues?.get(1)?.toIntOrNull()
+                                    variants.add(height to absVarUrl)
+                                }
+                                for ((height, varUrl) in variants.sortedByDescending { it.first ?: 0 }) {
+                                    val qLabel = height?.let { "${it}p" } ?: "HD"
+                                    val proxiedVar = EmbedMasterLocalProxy.wrap(varUrl, playlist = true, ref = usedReferer, hk = hk)
+                                    callback.invoke(
+                                        newExtractorLink(
+                                            source = "EmbedMaster",
+                                            name = "EmbedMaster • $qLabel (Proxy)",
+                                            url = proxiedVar,
+                                            type = ExtractorLinkType.M3U8
+                                        ) {
+                                            this.referer = ""
+                                            this.quality = qualityFromHeight(height)
+                                            this.headers = emptyMap()
+                                        }
+                                    )
+                                    emittedLinks++
+                                }
+                            }
+
+                            val proxiedMaster = EmbedMasterLocalProxy.wrap(rawUrl, playlist = true, ref = usedReferer, hk = hk)
+                            callback.invoke(
+                                newExtractorLink(
+                                    source = "EmbedMaster",
+                                    name = if (hasVariants) "EmbedMaster • Auto (Proxy)" else "EmbedMaster • HLS (Proxy)",
+                                    url = proxiedMaster,
+                                    type = ExtractorLinkType.M3U8
+                                ) {
+                                    this.referer = ""
+                                    this.quality = Qualities.P1080.value
+                                    this.headers = emptyMap()
+                                }
+                            )
+                            emittedLinks++
+                        }
+
+                        ExtractorLinkType.DASH -> {
+                            val proxiedDash = EmbedMasterLocalProxy.wrapDash(rawUrl, ref = usedReferer, hk = hk)
+                            callback.invoke(
+                                newExtractorLink(
+                                    source = "EmbedMaster",
+                                    name = "EmbedMaster • DASH (Proxy)",
+                                    url = proxiedDash,
+                                    type = ExtractorLinkType.DASH
+                                ) {
+                                    this.referer = ""
+                                    this.quality = Qualities.P1080.value
+                                    this.headers = emptyMap()
+                                }
+                            )
+                            emittedLinks++
+                        }
+
+                        else -> {
+                            val proxiedVideo = EmbedMasterLocalProxy.wrap(rawUrl, playlist = false, ref = usedReferer, hk = hk)
+                            callback.invoke(
+                                newExtractorLink(
+                                    source = "EmbedMaster",
+                                    name = "EmbedMaster • MP4 (Proxy)",
+                                    url = proxiedVideo,
+                                    type = ExtractorLinkType.VIDEO
+                                ) {
+                                    this.referer = ""
+                                    this.quality = Qualities.P1080.value
+                                    this.headers = emptyMap()
+                                }
+                            )
+                            emittedLinks++
+                        }
+                    }
+                } else {
+                    val finalUrl = when (detectedType) {
+                        ExtractorLinkType.M3U8 ->
+                            if (rawUrl.contains(".m3u8", ignoreCase = true)) rawUrl else "$rawUrl#file.m3u8"
+                        ExtractorLinkType.DASH ->
+                            if (rawUrl.contains(".mpd", ignoreCase = true)) rawUrl else "$rawUrl#file.mpd"
+                        else -> rawUrl
+                    }
+
+                    if (detectedType == ExtractorLinkType.M3U8) {
+                        val m3u8Links = try {
+                            M3u8Helper.generateM3u8(
+                                source = "EmbedMaster",
+                                streamUrl = finalUrl,
+                                referer = usedReferer,
+                                headers = sniffed.workingHeaders
+                            )
+                        } catch (_: Exception) {
+                            emptyList()
+                        }
+                        if (m3u8Links.size > 1 || (m3u8Links.size == 1 && m3u8Links[0].quality != Qualities.Unknown.value)) {
+                            m3u8Links.forEach { link ->
+                                callback.invoke(link)
+                                emittedLinks++
+                            }
+                        }
+                    }
+
+                    if (emittedLinks == 0) {
+                        callback.invoke(
+                            newExtractorLink(
+                                source = "EmbedMaster",
+                                name = "EmbedMaster • Auto ($formatLabel)",
+                                url = finalUrl,
+                                type = detectedType
+                            ) {
+                                this.referer = usedReferer
+                                this.quality = Qualities.P1080.value
+                                this.headers = sniffed.workingHeaders
+                            }
+                        )
+                        emittedLinks++
+                    }
+                }
+
+                EmbedMasterLog.logAndCopy(
+                    "Live",
+                    "HTTP ${sniffed.statusCode} ($formatLabel x$emittedLinks${if (proxyPort > 0) " Proxy" else ""}) -> ${rawUrl.take(120)}"
+                )
+            }
+        } catch (e: Exception) {
+            if (e is java.util.concurrent.CancellationException) throw e
+            EmbedMasterLog.logAndCopy("Err", "${e.message}")
+        }
+
+        EmbedMasterLog.logAndCopy(
+            if (emittedLinks > 0) "Done" else "Failed",
+            "Đã nạp $emittedLinks luồng phát & $subCount phụ đề."
+        )
+        return emittedLinks > 0
     }
 }
