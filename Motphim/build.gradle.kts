@@ -16,7 +16,7 @@ cloudstream {
 }
 
 android {
-    namespace = "com.example.cloudstream.plugin.motphimss"
+    namespace = "com.lagradost.motphimss"
     compileSdk = 35
 
     defaultConfig {
