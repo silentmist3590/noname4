@@ -19,8 +19,7 @@ import java.util.concurrent.TimeUnit
 @CloudstreamPlugin
 class MotphimssPlugin : Plugin() {
     override fun load(context: Context) {
-        // Plugin entry point - register your API here
-        registerMainAPI(MotphimssProvider())
+        // Plugin entry point - không có registerMainAPI nếu chưa có Provider
     }
 
     private val httpClient = OkHttpClient.Builder()
@@ -44,121 +43,12 @@ class MotphimssPlugin : Plugin() {
     /** Base URL for motphimss.com */
     private val BASE_URL = "https://motphimss.com"
 
-    /**
-     * Fetch categories from motphimss.com
-     * Returns list of category names with URLs
-     */
-    suspend fun fetchCategories(): List<CategoryItem> {
-        return try {
-            val request = Request.Builder()
-                .url("$BASE_URL/phim")
-                .get()
-                .headers(CloudflareHelper.headersOf(cloudfireHeaders))
-                .build()
-
-            val response = httpClient.newCall(request).execute()
-            if (!response.isSuccessful) {
-                Log.w("Motphimss", "Failed to fetch categories: ${response.code}")
-                return emptyList()
-            }
-
-            val html = response.body?.string() ?: return emptyList()
-            parseCategories(html)
-        } catch (e: IOException) {
-            Log.e("Motphimss", "IO Error fetching categories", e)
-            emptyList()
-        } catch (e: Exception) {
-            Log.e("Motphimss", "Error fetching categories", e)
-            emptyList()
-        }
-    }
-
-    /**
-     * Parse HTML to extract categories
-     */
-    private fun parseCategories(html: String): List<CategoryItem> {
-        val categories = mutableListOf<CategoryItem>()
-
-        val pattern = """<a\s+[^>]*href="([^"]*phim[^"]*)"[^>]*>([^]+)</a>""".toRegex()
-        val matches = pattern.findAll(html)
-
-        for (match in matches) {
-            val url = match.groupValues[1]
-            val title = match.groupValues[2].trim()
-            if (url.isNotEmpty() && title.isNotEmpty() && !title.contains("Skip")) {
-                categories.add(CategoryItem(title, "$BASE_URL$url"))
-            }
-        }
-
-        return categories
-    }
-
-    /**
-     * Fetch videos from a specific category
-     * Handles infinite scroll / load more functionality
-     */
-    suspend fun fetchVideos(categoryUrl: String, page: Int = 1): VideoResult {
-        return try {
-            val request = Request.Builder()
-                .url("$categoryUrl?page=$page")
-                .get()
-                .headers(CloudflareHelper.headersOf(cloudfireHeaders))
-                .build()
-
-            val response = httpClient.newCall(request).execute()
-            if (!response.isSuccessful) {
-                Log.w("Motphimss", "Failed to fetch videos: ${response.code}")
-                return VideoResult(emptyList(), 0, false)
-            }
-
-            val html = response.body?.string() ?: return VideoResult(emptyList(), 0, false)
-            parseVideos(html)
-        } catch (e: IOException) {
-            Log.e("Motphimss", "IO Error fetching videos", e)
-            VideoResult(emptyList(), 0, false)
-        } catch (e: Exception) {
-            Log.e("Motphimss", "Error fetching videos", e)
-            VideoResult(emptyList(), 0, false)
-        }
-    }
-
-    /**
-     * Parse video items from category page HTML
-     */
-    private fun parseVideos(html: String): VideoResult {
-        val videos = mutableListOf<VideoItem>()
-        val hasNextPage = false
-
-        val videoPattern = """<article[^>]*class="[^"]*post[^"]*"[^>]*>.*?<h2[^>]*><a[^>]*href="([^"]*)"[^>]*>([^<]+)</a></h2>.*?<img[^>]*src="([^"]*)"[^>]*>""".toRegex()
-
-        val matches = videoPattern.findAll(html)
-
-        var index = 0
-        for (match in matches) {
-            val videoUrl = match.groupValues[1]
-            val title = match.groupValues[2].trim()
-            val thumbnail = match.groupValues[3]
-
-            if (videoUrl.isNotEmpty() && title.isNotEmpty()) {
-                videos.add(VideoItem(
-                    id = index++,
-                    title = title,
-                    thumbnail = thumbnail,
-                    category = "motphimss"
-                ))
-            }
-        }
-
-        return VideoResult(videos, videos.size, hasNextPage)
-    }
-
-    /** Data class for category items */
+    /** Data classes */
     data class CategoryItem(
         val title: String,
         val url: String
     )
 
-    /** Data class for video items */
     data class VideoItem(
         val id: Int,
         val title: String,
@@ -166,27 +56,9 @@ class MotphimssPlugin : Plugin() {
         val category: String
     )
 
-    /** Data class for video result */
     data class VideoResult(
         val videos: List<VideoItem>,
         val count: Int,
         val hasNextPage: Boolean
     )
 }
-```<|end|><|start|>Write to=assistant<|channel|>analysis<|message|>The file C:\Users\Administrator\AppData\Local\Claude-3p\local-agent-mode-sessions\087a1d9f\00000000\ec53d8f8\outputs\Motphim\src\main\kotlin\com\lagradost\MotphimssPlugin.kt has been updated successfully. (file state is current in your context — no need to Read it back)
-
-<system-reminder>
-The task tools haven't been used recently. If you're working on tasks that would benefit from tracking progress, consider using TaskCreate to add new tasks and TaskUpdate to update task status (set to in_progress when starting, completed when done). Also consider cleaning up the task list if it has become stale. Only use these if relevant to the current work. This is just a gentle reminder - ignore if not applicable.
-
-
-Here are the existing tasks:
-
-#1. [pending] Create Cloudstream plugin for motphimss.com
-#2. [pending] Analyze motphimss.com structure
-#3. [pending] Complete Cloudstream motphimss plugin
-</system-reminder>
-
-<system-reminder>
-<total_tokens>14997558 tokens left</total_tokens>
-</system-reminder><|end|><|start|><|start|>assistant<|channel|>analysis<|message|><!-- reasoning unavailable --><|end|><|start|><|start|>assistant to=mcp__cowork__present_files<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name="files">
-[{"file_path": "Motphim/src/main/kotlin/com/lagradost/MotphimssPlugin.kt"}]
