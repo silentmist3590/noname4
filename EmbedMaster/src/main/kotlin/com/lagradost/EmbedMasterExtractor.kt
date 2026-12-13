@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.Dialog
 import android.content.Context
 import android.graphics.Color
+import android.net.http.SslError
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -15,6 +16,8 @@ import android.view.ViewGroup
 import android.view.Window
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -26,6 +29,8 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
@@ -1029,7 +1034,7 @@ class EmbedMasterExtractor {
                         RegexOption.IGNORE_CASE
                     )
                     val segmentOrAssetRegex = Regex(
-                        """\.(ts|m4s|aac|mp3|css|png|jpe?g|webp|gif|svg|ico|woff2?|ttf)(\?|$)|/assets/|/blank\.mp4""",
+                        """\.(ts|m4s|aac|mp3|css|png|jpe?g|webp|gif|svg|ico|woff2?|ttf)(\?|$)|/blank\.mp4""",
                         RegexOption.IGNORE_CASE
                     )
                     val jsAssetRegex = Regex("""\.js(\?|$)""", RegexOption.IGNORE_CASE)
@@ -1160,7 +1165,13 @@ class EmbedMasterExtractor {
                                     bodyLow.indexOf('verify you are human') !== -1 ||
                                     hasCfFrame || hasCfEl;
 
-                                console.log('EM_STATE:' + (isCf ? '1' : '0') + '|' + (document.title || '').slice(0, 60));
+                                var curUrl = (location.href || '').slice(0, 80);
+                                var t = (document.title || '').trim().slice(0, 40);
+                                var htmlLen = (document.documentElement && document.documentElement.innerHTML) ? document.documentElement.innerHTML.length : 0;
+                                var fCount = document.querySelectorAll('iframe').length;
+                                var vCount = document.querySelectorAll('video').length;
+                                var snippet = bodyText.replace(/\s+/g, ' ').slice(0, 70);
+                                console.log('EM_STATE:' + (isCf ? '1' : '0') + '|' + t + '|u=' + curUrl + '|len=' + htmlLen + '|f=' + fCount + '|v=' + vCount + '|txt=' + snippet);
                                 if (isCf) {
                                     var cb = document.querySelector('input[type="checkbox"]');
                                     if (cb) { try { cb.click(); } catch(e){} }
@@ -1383,10 +1394,15 @@ class EmbedMasterExtractor {
                                 msg.startsWith("EM_STATE:") -> {
                                     val payload = msg.removePrefix("EM_STATE:")
                                     val isCfNow = payload.startsWith("1|")
-                                    val stateLine = payload.take(80)
-                                    if (stateLine != lastStateLog) {
-                                        lastStateLog = stateLine
+                                    val stateLine = payload.take(180)
+                                    val coreState = payload.substringBefore("|txt=")
+                                    if (coreState != lastStateLog) {
+                                        lastStateLog = coreState
                                         EmbedMasterLog.logAndCopy("WV State", stateLine)
+                                    }
+                                    if (payload.contains("u=chrome-error://", ignoreCase = true)) {
+                                        handler.postDelayed({ finish(SniffAttempt()) }, 500L)
+                                        return true
                                     }
                                     if (isCfNow) {
                                         if (!cfShown && cfPendingShowRunnable == null && act != null) {
@@ -1431,6 +1447,11 @@ class EmbedMasterExtractor {
                                     return true
                                 }
                             }
+                            if (consoleMessage.messageLevel() == ConsoleMessage.MessageLevel.ERROR &&
+                                msg.contains("embedmaster", ignoreCase = true)
+                            ) {
+                                EmbedMasterLog.logAndCopy("WV ConsoleErr", msg.take(160))
+                            }
                             return super.onConsoleMessage(consoleMessage)
                         }
                     }
@@ -1448,8 +1469,7 @@ class EmbedMasterExtractor {
                                 return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                             }
 
-                            val isNoise = segmentOrAssetRegex.containsMatchIn(u) ||
-                                (jsAssetRegex.containsMatchIn(u) && !u.contains("embedmaster", true) && !u.contains("player", true))
+                            val isNoise = segmentOrAssetRegex.containsMatchIn(u)
                             if (!isNoise && seenRequests.size < 100) {
                                 seenRequests.add(u.take(200))
                             }
@@ -1481,7 +1501,13 @@ class EmbedMasterExtractor {
                                     u.contains("embedmaster.com", ignoreCase = true) ||
                                     (targetHost.isNotBlank() && u.contains(targetHost, ignoreCase = true)) ||
                                     u.contains("challenges.cloudflare.com", ignoreCase = true)
-                                return !allowMain
+                                if (allowMain) return false
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && request.isRedirect) {
+                                    EmbedMasterLog.logAndCopy("WV Redirect", u.take(150))
+                                    return false
+                                }
+                                EmbedMasterLog.logAndCopy("WV BlockNav", u.take(150))
+                                return true
                             }
                             return false
                         }
@@ -1492,15 +1518,16 @@ class EmbedMasterExtractor {
                             request: WebResourceRequest?,
                             errorResponse: WebResourceResponse?
                         ) {
-                            if (request?.isForMainFrame == true) {
-                                val code = errorResponse?.statusCode ?: 0
-                                val reqU = request.url?.toString().orEmpty()
-                                EmbedMasterLog.logAndCopy("WV HTTP", "$code -> ${reqU.take(120)}")
-                                if (code == 403 && reqU.contains("embedmaster", ignoreCase = true) && !cfShown && cfPendingShowRunnable == null && act != null) {
-                                    val r = Runnable { openCfDialogIfNeeded() }
-                                    cfPendingShowRunnable = r
-                                    handler.postDelayed(r, 2_400L)
-                                }
+                            val code = errorResponse?.statusCode ?: 0
+                            val reqU = request?.url?.toString().orEmpty()
+                            val isMain = request?.isForMainFrame == true
+                            if (isMain || reqU.contains("embedmaster", true) || reqU.contains("cloudflare", true)) {
+                                EmbedMasterLog.logAndCopy("WV HTTP", "${if (isMain) "MAIN" else "SUB"} $code -> ${reqU.take(120)}")
+                            }
+                            if (isMain && code == 403 && reqU.contains("embedmaster", ignoreCase = true) && !cfShown && cfPendingShowRunnable == null && act != null) {
+                                val r = Runnable { openCfDialogIfNeeded() }
+                                cfPendingShowRunnable = r
+                                handler.postDelayed(r, 2_400L)
                             }
                         }
 
@@ -1515,7 +1542,47 @@ class EmbedMasterExtractor {
                                     "WV Error",
                                     "${error?.errorCode} ${error?.description} -> ${request.url?.toString()?.take(120)}"
                                 )
+                                handler.postDelayed({ finish(SniffAttempt()) }, 500L)
                             }
+                        }
+
+                        @Suppress("DEPRECATION")
+                        @Deprecated("Deprecated in Java")
+                        override fun onReceivedError(
+                            view: WebView?,
+                            errorCode: Int,
+                            description: String?,
+                            failingUrl: String?
+                        ) {
+                            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+                                EmbedMasterLog.logAndCopy("WV Error", "$errorCode $description -> ${failingUrl?.take(120)}")
+                                handler.postDelayed({ finish(SniffAttempt()) }, 500L)
+                            }
+                        }
+
+                        override fun onReceivedSslError(
+                            view: WebView?,
+                            sslHandler: SslErrorHandler?,
+                            error: SslError?
+                        ) {
+                            EmbedMasterLog.logAndCopy(
+                                "WV SSL",
+                                "err=${error?.primaryError} url=${error?.url?.take(120)}"
+                            )
+                            sslHandler?.cancel()
+                            if (error?.url?.contains("embedmaster", ignoreCase = true) == true) {
+                                handler.postDelayed({ finish(SniffAttempt()) }, 300L)
+                            }
+                        }
+
+                        @SuppressLint("NewApi")
+                        override fun onRenderProcessGone(
+                            view: WebView?,
+                            detail: RenderProcessGoneDetail?
+                        ): Boolean {
+                            EmbedMasterLog.logAndCopy("WV Crash", "RenderProcessGone")
+                            handler.post { finish(SniffAttempt()) }
+                            return true
                         }
 
                         override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
@@ -1576,6 +1643,92 @@ class EmbedMasterExtractor {
         }
     }
 
+    private suspend fun probeDirectHttpFallback(
+        embedUrl: String,
+        seenRequests: MutableList<String>,
+        probeFailures: MutableList<String>
+    ): VerifiedSniffResult? {
+        val (statusCode, finalUrl, cfHeader, htmlBody) = withContext(Dispatchers.IO) {
+            runCatching {
+                val cookie = runCatching { CookieManager.getInstance().getCookie(embedUrl) ?: "" }.getOrDefault("")
+                val reqB = Request.Builder()
+                    .url(embedUrl)
+                    .header("User-Agent", UA)
+                    .header("Referer", "$MAIN_URL/")
+                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                if (cookie.isNotBlank()) reqB.header("Cookie", cookie)
+                httpClient.newCall(reqB.build()).execute().use { resp ->
+                    val fin = resp.request.url.toString()
+                    val cf = resp.header("cf-mitigated").orEmpty()
+                    val txt = runCatching { resp.peekBody(262_144).string() }.getOrDefault("")
+                    listOf(resp.code.toString(), fin, cf, txt)
+                }
+            }.getOrElse { err ->
+                listOf("0", embedUrl, "ERR:${err.javaClass.simpleName}:${err.message}", "")
+            }
+        }.let { Quadruple(it[0].toIntOrNull() ?: 0, it[1], it[2], it[3]) }
+
+        val title = Regex("""<title[^>]*>(.*?)</title>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+            .find(htmlBody)?.groupValues?.getOrNull(1)?.trim()?.take(60).orEmpty()
+        EmbedMasterLog.logAndCopy(
+            "HTTP Check",
+            "code=$statusCode cf=${cfHeader.ifBlank { "-" }} final=${finalUrl.take(90)} len=${htmlBody.length} title=$title"
+        )
+
+        if (statusCode !in 200..299 || htmlBody.isBlank()) return null
+        if (htmlBody.contains("Just a moment", ignoreCase = true) ||
+            htmlBody.contains("Performing security verification", ignoreCase = true)
+        ) {
+            return null
+        }
+
+        val origin = extractOrigin(finalUrl).ifBlank { EMBED_BASE_URL }
+        val streamCandidates = Regex(
+            """https?://[^\s"'<>\\]+(?:\.m3u8|\.mpd|\.mp4|master\.txt|playlist\.txt)[^\s"'<>\\]*""",
+            RegexOption.IGNORE_CASE
+        ).findAll(htmlBody.replace("\\/", "/")).map { it.value }.distinct().take(6).toList()
+
+        for (su in streamCandidates) {
+            val outcome = withContext(Dispatchers.IO) {
+                val cands = buildHeaderCandidates(mapOf("Referer" to finalUrl, "Origin" to origin), origin, UA)
+                probeStreamBlocking(su, cands)
+            }
+            if (outcome.linkType != null) {
+                return VerifiedSniffResult(
+                    url = su,
+                    finalUrl = outcome.finalUrl.ifBlank { su },
+                    linkType = outcome.linkType,
+                    statusCode = outcome.statusCode,
+                    workingHeaders = outcome.workingHeaders,
+                    effectiveUa = UA,
+                    manifestBytes = outcome.manifestBytes,
+                    subs = emptyList()
+                )
+            }
+        }
+
+        val iframeCandidates = Regex("""<iframe[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .findAll(htmlBody)
+            .map { absStreamUrl(finalUrl, it.groupValues[1]) }
+            .filter {
+                it.startsWith("http", ignoreCase = true) &&
+                    !it.contains("challenges.cloudflare.com", ignoreCase = true) &&
+                    blockedWebViewDomains.none { b -> it.contains(b, ignoreCase = true) }
+            }
+            .distinct()
+            .take(2)
+            .toList()
+
+        for (ifr in iframeCandidates) {
+            EmbedMasterLog.logAndCopy("HTTP Iframe", "Sniff: $ifr")
+            val attempt = sniffEmbedMasterStream(ifr, finalUrl, seenRequests, probeFailures, timeoutMs = 20_000L)
+            if (attempt.result != null) return attempt.result
+        }
+        return null
+    }
+
+    private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
     suspend fun invoke(
         data: String,
         subtitleCallback: (SubtitleFile) -> Unit,
@@ -1633,6 +1786,11 @@ class EmbedMasterExtractor {
                 }
                 if (attempt.result != null) {
                     sniffed = attempt.result
+                    break
+                }
+                val fallback = probeDirectHttpFallback(embedUrl, seenReqs, probeFailures)
+                if (fallback != null) {
+                    sniffed = fallback
                     break
                 }
             }
