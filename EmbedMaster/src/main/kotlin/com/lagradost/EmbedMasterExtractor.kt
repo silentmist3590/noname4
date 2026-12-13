@@ -18,9 +18,11 @@ class EmbedMasterExtractor {
         callback: (ExtractorLink) -> Unit
     ): Boolean = withContext(Dispatchers.IO) {
         try {
-            // data là ID sạch: "1765072"
-            // Ghép đúng cấu trúc web: /movie/ID
-            val embedUrl = "https://embedmaster.link/movie/$data?skin=onyx&autoplay=on"
+            // data đã được Provider làm sạch, chỉ còn ID: "1765072"
+            val id = data.filter { it.isDigit() }
+            if (id.isEmpty()) return@withContext false
+            
+            val embedUrl = "https://embedmaster.link/movie/$id?skin=onyx&autoplay=on"
             
             val doc = Jsoup.connect(embedUrl)
                 .header("Referer", "https://embedmaster.link/")
@@ -29,22 +31,19 @@ class EmbedMasterExtractor {
                 .ignoreHttpErrors(true)
                 .get()
             
-            val html = doc.html()
-            // Tìm các link video .m3u8 hoặc .mp4 trong mã nguồn
             val regex = Regex("""https?://[^\s"'<>]+?\.(?:m3u8|mp4)(?:\?[^\s"'<>]*)?""")
-            val urls = regex.findAll(html).map { it.value }.distinct().toList()
+            val urls = regex.findAll(doc.html()).map { it.value }.distinct().toList()
 
             for (url in urls) {
                 callback(newExtractorLink("EmbedMaster", "EmbedMaster", url, null) {
-                    referer = embedUrl
-                    quality = 1080
+                    this.referer = embedUrl
+                    this.quality = 1080
                 })
             }
             
-            // Nếu không tìm thấy link trực tiếp, trả về link trang web để dùng WebView
             if (urls.isEmpty()) {
                 callback(newExtractorLink("EmbedMaster", "EmbedMaster (WebView)", embedUrl, null) {
-                    referer = "https://embedmaster.link/"
+                    this.referer = "https://embedmaster.link/"
                 })
             }
             
