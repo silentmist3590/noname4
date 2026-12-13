@@ -1,7 +1,8 @@
 package com.lagradost
 
 import com.lagradost.cloudstream3.app
-import org.json.JSONArray
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.net.URLEncoder
 
