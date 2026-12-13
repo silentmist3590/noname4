@@ -29,8 +29,6 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
@@ -61,6 +59,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlin.coroutines.suspendCoroutine
 
 class EmbedMasterExtractor {
@@ -1643,12 +1642,26 @@ class EmbedMasterExtractor {
         }
     }
 
+    private suspend fun <T> runIo(block: () -> T): T = suspendCoroutine { cont ->
+        Thread {
+            try {
+                cont.resume(block())
+            } catch (t: Throwable) {
+                cont.resumeWithException(t)
+            }
+        }.apply {
+            name = "EmbedMaster-IO"
+            isDaemon = true
+            start()
+        }
+    }
+
     private suspend fun probeDirectHttpFallback(
         embedUrl: String,
         seenRequests: MutableList<String>,
         probeFailures: MutableList<String>
     ): VerifiedSniffResult? {
-        val (statusCode, finalUrl, cfHeader, htmlBody) = withContext(Dispatchers.IO) {
+        val rawInfo: List<String> = runIo {
             runCatching {
                 val cookie = runCatching { CookieManager.getInstance().getCookie(embedUrl) ?: "" }.getOrDefault("")
                 val reqB = Request.Builder()
@@ -1666,7 +1679,11 @@ class EmbedMasterExtractor {
             }.getOrElse { err ->
                 listOf("0", embedUrl, "ERR:${err.javaClass.simpleName}:${err.message}", "")
             }
-        }.let { Quadruple(it[0].toIntOrNull() ?: 0, it[1], it[2], it[3]) }
+        }
+        val statusCode = rawInfo[0].toIntOrNull() ?: 0
+        val finalUrl = rawInfo[1]
+        val cfHeader = rawInfo[2]
+        val htmlBody = rawInfo[3]
 
         val title = Regex("""<title[^>]*>(.*?)</title>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
             .find(htmlBody)?.groupValues?.getOrNull(1)?.trim()?.take(60).orEmpty()
@@ -1689,7 +1706,7 @@ class EmbedMasterExtractor {
         ).findAll(htmlBody.replace("\\/", "/")).map { it.value }.distinct().take(6).toList()
 
         for (su in streamCandidates) {
-            val outcome = withContext(Dispatchers.IO) {
+            val outcome: ProbeOutcome = runIo {
                 val cands = buildHeaderCandidates(mapOf("Referer" to finalUrl, "Origin" to origin), origin, UA)
                 probeStreamBlocking(su, cands)
             }
@@ -1726,8 +1743,6 @@ class EmbedMasterExtractor {
         }
         return null
     }
-
-    private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
     suspend fun invoke(
         data: String,
