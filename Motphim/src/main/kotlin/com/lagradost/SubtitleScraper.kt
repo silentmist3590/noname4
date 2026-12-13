@@ -1,6 +1,8 @@
 package com.lagradost
 
 import com.lagradost.cloudstream3.app
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
@@ -18,34 +20,12 @@ class SubtitleScraper {
         val vi = mutableListOf<SubtitleItem>()
         val en = mutableListOf<SubtitleItem>()
 
-        // OpenSubtitles
-        try {
-            val list = fetchOpenSubtitles(videoTitle, "vi")
-            vi.addAll(list)
-        } catch (_: Throwable) {}
-
-        try {
-            val list = fetchOpenSubtitles(videoTitle, "en")
-            en.addAll(list)
-        } catch (_: Throwable) {}
-
-        // SubDL
-        try {
-            vi.addAll(fetchSubDL(videoTitle, "vi"))
-        } catch (_: Throwable) {}
-
-        try {
-            en.addAll(fetchSubDL(videoTitle, "en"))
-        } catch (_: Throwable) {}
-
-        // Wyzie
-        try {
-            vi.addAll(fetchWyzie(videoTitle, "vi"))
-        } catch (_: Throwable) {}
-
-        try {
-            en.addAll(fetchWyzie(videoTitle, "en"))
-        } catch (_: Throwable) {}
+        try { vi.addAll(fetchOpenSubtitles(videoTitle, "vi")) } catch (_: Throwable) {}
+        try { en.addAll(fetchOpenSubtitles(videoTitle, "en")) } catch (_: Throwable) {}
+        try { vi.addAll(fetchSubDL(videoTitle, "vi")) } catch (_: Throwable) {}
+        try { en.addAll(fetchSubDL(videoTitle, "en")) } catch (_: Throwable) {}
+        try { vi.addAll(fetchWyzie(videoTitle, "vi")) } catch (_: Throwable) {}
+        try { en.addAll(fetchWyzie(videoTitle, "en")) } catch (_: Throwable) {}
 
         val uniqueVi = vi.distinctBy { it.fileUrl }
         val uniqueEn = en.distinctBy { it.fileUrl }
@@ -83,7 +63,12 @@ class SubtitleScraper {
             if (fileId <= 0) continue
 
             val link = downloadOpenSubtitle(fileId) ?: continue
-            out.add(SubtitleItem(fileUrl = link, language = if (lang == "vi") "Tiếng Việt" else "English"))
+            out.add(
+                SubtitleItem(
+                    fileUrl = link,
+                    language = if (lang == "vi") "Tiếng Việt" else "English"
+                )
+            )
         }
         return out
     }
@@ -99,7 +84,7 @@ class SubtitleScraper {
                     "Accept" to "application/json",
                     "User-Agent" to "Motphimss v1.0"
                 ),
-                requestBody = body
+                requestBody = body.toRequestBody("application/json".toMediaType())
             ).text
             if (!text.trimStart().startsWith("{")) return null
             JSONObject(text).optString("link", "").takeIf { it.isNotBlank() }
@@ -126,7 +111,12 @@ class SubtitleScraper {
             val raw = sub.optString("url", "")
             if (raw.isBlank()) continue
             val full = if (raw.startsWith("http")) raw else "https://dl.subdl.com$raw"
-            out.add(SubtitleItem(fileUrl = full, language = if (lang == "vi") "Tiếng Việt" else "English"))
+            out.add(
+                SubtitleItem(
+                    fileUrl = full,
+                    language = if (lang == "vi") "Tiếng Việt" else "English"
+                )
+            )
         }
         return out
     }
@@ -145,7 +135,12 @@ class SubtitleScraper {
             val obj = arr.optJSONObject(i) ?: continue
             val u = obj.optString("url", "")
             if (u.isBlank()) continue
-            out.add(SubtitleItem(fileUrl = u, language = if (lang == "vi") "Tiếng Việt" else "English"))
+            out.add(
+                SubtitleItem(
+                    fileUrl = u,
+                    language = if (lang == "vi") "Tiếng Việt" else "English"
+                )
+            )
         }
         return out
     }
