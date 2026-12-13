@@ -48,12 +48,12 @@ class MotphimssProvider : MainAPI() {
     override val hasMainPage = true
 
     override val mainPage = mainPageOf(
-    "$mainUrl/phim/page/%d/" to "Phim mới cập nhật",
-    "$mainUrl/the-loai/hanh-dong/page/%d/" to "Hành động",
-    "$mainUrl/the-loai/kinh-dien/page/%d/" to "Kinh điển",
-    "$mainUrl/the-loai/tinh-cam/page/%d/" to "Tình cảm",
-    "$mainUrl/quoc-gia/han-quoc/page/%d/" to "Phim Hàn Quốc"
-)
+        "$mainUrl/phim/page/%d/" to "Phim mới cập nhật",
+        "$mainUrl/the-loai/hanh-dong/page/%d/" to "Hành động",
+        "$mainUrl/the-loai/kinh-dien/page/%d/" to "Kinh điển",
+        "$mainUrl/the-loai/tinh-cam/page/%d/" to "Tình cảm",
+        "$mainUrl/quoc-gia/han-quoc/page/%d/" to "Phim Hàn Quốc"
+    )
 
     @Volatile private var cfSolved = false
 
@@ -226,7 +226,7 @@ class MotphimssProvider : MainAPI() {
         if (candidates.isEmpty()) {
             doc.select("a[href]").forEach { a ->
                 val href = a.attr("abs:href")
-                if (href.contains("/xem-phim/") || href.contains("/phim/")) candidates.add(a)
+                if (href.contains("/phim/") || href.contains("/xem-phim/")) candidates.add(a)
             }
         }
         return candidates.mapNotNull { it.toSearchResult() }.distinctBy { it.url }
@@ -267,7 +267,15 @@ class MotphimssProvider : MainAPI() {
                 posterUrl = poster; plot = description; this.year = year
             }
         }
-        return newMovieLoadResponse(title, url, TvType.Movie, url) {
+
+        // Phim lẻ: tìm link xem phim thay vì dùng URL trang thông tin
+        val watchLink = doc.selectFirst("a[href*=/xem-phim/]")?.attr("abs:href")
+            ?: doc.selectFirst(".btn-watch, .btn-play, .play-btn")?.attr("abs:href")
+            ?: url.replace("/phim/", "/xem-phim/").let { "$it/tap-01-sv-0/" }
+
+        MotLog.log("Load", "movie watchLink=$watchLink")
+
+        return newMovieLoadResponse(title, url, TvType.Movie, watchLink) {
             posterUrl = poster; plot = description; this.year = year
         }
     }
@@ -277,14 +285,62 @@ class MotphimssProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit
     ): Boolean {
         var emitted = false
-        val doc = fetchHtml(data) ?: return false
+        MotLog.log("Links", "data=$data")
+        
+        val doc = fetchHtml(data) ?: run {
+            MotLog.log("Links", "fetchHtml returns null")
+            return false
+        }
+        
+        val html = doc.html()
+        MotLog.log("Links", "HTML len=${html.length}")
+        
         try {
-            doc.select("iframe[src], iframe[data-src]").forEach { iframe ->
-                val src = iframe.attr("abs:src").ifBlank { iframe.attr("abs:data-src") }
+            // 1) Tìm iframe nhúng player
+            val iframes = doc.select("iframe[src], iframe[data-src], iframe[data-lazy-src]")
+            MotLog.log("Links", "iframes found=${iframes.size}")
+            
+            iframes.forEach { iframe ->
+                val src = iframe.attr("abs:src").ifBlank { 
+                    iframe.attr("abs:data-src").ifBlank { iframe.attr("abs:data-lazy-src") }
+                }
+                MotLog.log("Links", "iframe src=$src")
                 if (src.isNotBlank()) runCatching {
                     if (loadExtractor(src, "$mainUrl/", subtitleCallback, callback)) emitted = true
                 }
             }
+            
+            // 2) Tìm AJAX endpoint để lấy link embed
+            val episodeId = Regex("""data-id=["'](\d+)["']""").find(html)?.groupValues?.get(1)
+            val episodeSlug = Regex("""/xem-phim/[^/]+/([^/]+)""").find(data)?.groupValues?.get(1)
+            
+            if (episodeId != null || episodeSlug != null) {
+                MotLog.log("Links", "episodeId=$episodeId slug=$episodeSlug")
+                
+                val ajaxUrls = listOf(
+                    "$mainUrl/ajax/episode/list/$episodeId",
+                    "$mainUrl/ajax/episode/servers/$episodeId",
+                    "$mainUrl/ajax/movie/episodes/$episodeId",
+                    "$mainUrl/ajax/video/$episodeId"
+                )
+                
+                for (ajaxUrl in ajaxUrls) {
+                    runCatching {
+                        val ajaxResp = app.get(ajaxUrl, headers = CloudflareHelper.headersOf(data)).text
+                        MotLog.log("Links", "ajax=$ajaxUrl resp=${ajaxResp.take(200)}")
+                        
+                        val embedLinks = Regex("""["'](https?://[^"']+)["']""").findAll(ajaxResp).map { it.groupValues[1] }
+                        embedLinks.forEach { embedUrl ->
+                            MotLog.log("Links", "embed from ajax=$embedUrl")
+                            runCatching {
+                                if (loadExtractor(embedUrl, "$mainUrl/", subtitleCallback, callback)) emitted = true
+                            }
+                        }
+                    }
+                }
+            }
+            
+            // 3) Tìm video/source tags trực tiếp
             doc.select("source[src], video[src]").forEach { el ->
                 val src = el.attr("abs:src")
                 if (src.isNotBlank()) {
@@ -297,26 +353,73 @@ class MotphimssProvider : MainAPI() {
                     emitted = true
                 }
             }
-            Regex("""["'](https?://[^"']+\.m3u8[^"']*)["']""").findAll(doc.html()).forEach { m ->
-                callback(newExtractorLink(name, name, m.groupValues[1], ExtractorLinkType.M3U8) {
-                    referer = "$mainUrl/"
-                    quality = 1080
-                })
-                emitted = true
+            
+            // 4) Regex tìm m3u8/mp4 trong script
+            val m3u8Patterns = listOf(
+                """["'](https?://[^"']+\.m3u8[^"']*)["']""",
+                """file:\s*["'](https?://[^"']+\.m3u8[^"']*)["']""",
+                """src:\s*["'](https?://[^"']+\.m3u8[^"']*)["']""",
+                """url:\s*["'](https?://[^"']+\.m3u8[^"']*)["']"""
+            )
+            
+            for (pattern in m3u8Patterns) {
+                Regex(pattern).findAll(html).forEach { m ->
+                    val url = m.groupValues[1]
+                    MotLog.log("Links", "m3u8 regex=$url")
+                    callback(newExtractorLink(name, name, url, ExtractorLinkType.M3U8) {
+                        referer = "$mainUrl/"
+                        quality = 1080
+                    })
+                    emitted = true
+                }
             }
+            
+            val mp4Patterns = listOf(
+                """["'](https?://[^"']+\.mp4[^"']*)["']""",
+                """file:\s*["'](https?://[^"']+\.mp4[^"']*)["']"""
+            )
+            
+            for (pattern in mp4Patterns) {
+                Regex(pattern).findAll(html).forEach { m ->
+                    val url = m.groupValues[1]
+                    MotLog.log("Links", "mp4 regex=$url")
+                    callback(newExtractorLink(name, name, url, ExtractorLinkType.VIDEO) {
+                        referer = "$mainUrl/"
+                        quality = 1080
+                    })
+                    emitted = true
+                }
+            }
+            
+            // 5) Tìm link embed trong script tags
+            val scriptContent = doc.select("script").joinToString("\n") { it.html() }
+            val embedInScript = Regex("""["'](https?://[^"']*(?:embed|player|stream)[^"']*)["']""").findAll(scriptContent)
+            embedInScript.forEach { m ->
+                val url = m.groupValues[1]
+                MotLog.log("Links", "embed in script=$url")
+                runCatching {
+                    if (loadExtractor(url, "$mainUrl/", subtitleCallback, callback)) emitted = true
+                }
+            }
+            
+            // 6) Phụ đề
             doc.select("track[src], .sub-item a, a[href*=.vtt], a[href*=.srt]").forEach { t ->
                 val u = t.attr("abs:src").ifBlank { t.attr("abs:href") }
                 if (u.isNotBlank()) subtitleCallback(SubtitleFile(t.text().ifBlank { "Vietnamese" }, u))
             }
+            
+            // 7) SubtitleScraper
             val title = doc.selectFirst("h1, .title, .film-name")?.text()?.trim()
             if (!title.isNullOrBlank()) runCatching {
                 SubtitleScraper().fetchSubtitles(title, data.hashCode()).forEach { sub ->
                     subtitleCallback(SubtitleFile(sub.language, sub.fileUrl))
                 }
             }.onFailure { MotLog.log("Sub", "${it.message}") }
+            
         } catch (e: Throwable) {
             MotLog.log("Links", "${e.javaClass.simpleName}: ${e.message}")
         }
+        
         MotLog.log("Links", "emitted=$emitted")
         return emitted
     }
@@ -324,7 +427,7 @@ class MotphimssProvider : MainAPI() {
     private fun Element.toSearchResult(): SearchResponse? {
         val a = if (this.tagName() == "a") this else selectFirst("a[href]") ?: return null
         val href = a.attr("abs:href").trim()
-        if (href.isBlank() || href == mainUrl || !(href.contains("/phim") || href.contains("/xem-phim"))) return null
+        if (href.isBlank() || href == mainUrl || !(href.contains("/phim/") || href.contains("/xem-phim/"))) return null
         val title = selectFirst(".name, h3, h4, .film-name, .title")?.text()?.trim()
             ?: a.attr("title").trim().ifBlank { a.text().trim() }
         if (title.isNullOrBlank()) return null
