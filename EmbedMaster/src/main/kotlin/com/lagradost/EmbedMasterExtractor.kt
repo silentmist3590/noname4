@@ -1,21 +1,31 @@
 package com.lagradost
 
 import android.annotation.SuppressLint
+import android.app.Dialog
 import android.content.Context
+import android.graphics.Color
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.Window
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
@@ -72,8 +82,14 @@ class EmbedMasterExtractor {
         val linkType: ExtractorLinkType,
         val statusCode: Int,
         val workingHeaders: Map<String, String>,
+        val effectiveUa: String,
         val manifestBytes: ByteArray,
         val subs: List<String>
+    )
+
+    private data class SniffAttempt(
+        val result: VerifiedSniffResult? = null,
+        val cancelledByUser: Boolean = false
     )
 
     companion object {
@@ -769,7 +785,8 @@ class EmbedMasterExtractor {
 
     private fun buildHeaderCandidates(
         capturedHeaders: Map<String, String>,
-        targetOrigin: String
+        targetOrigin: String,
+        effectiveUa: String = UA
     ): List<Map<String, String>> {
         val cleaned = LinkedHashMap<String, String>()
         capturedHeaders.forEach { (k, v) ->
@@ -785,7 +802,7 @@ class EmbedMasterExtractor {
                 cleaned[k] = v
             }
         }
-        cleaned["User-Agent"] = UA
+        cleaned["User-Agent"] = effectiveUa
         if (cleaned.keys.none { it.equals("Accept", ignoreCase = true) }) {
             cleaned["Accept"] = "*/*"
         }
@@ -914,37 +931,97 @@ class EmbedMasterExtractor {
         seenRequests: MutableList<String>,
         probeFailures: MutableList<String>,
         timeoutMs: Long = 28_000L
-    ): VerifiedSniffResult? {
+    ): SniffAttempt {
         return suspendCoroutine { cont ->
             val handler = Handler(Looper.getMainLooper())
             handler.post {
-                val act = CommonActivity.activity
-                val ctx = resolveAppContext()
+                val act = CommonActivity.activity?.takeIf { !it.isFinishing && !it.isDestroyed }
+                val ctx = act ?: resolveAppContext()
                 if (ctx == null) {
                     EmbedMasterLog.logAndCopy("Sniff", "Không có Context để tạo WebView")
-                    cont.resume(null)
+                    cont.resume(SniffAttempt())
                     return@post
                 }
 
                 try {
-                    val w = 1080
-                    val h = 1920
+                    val dm = ctx.resources.displayMetrics
+                    val w = dm.widthPixels.coerceIn(720, 1440)
+                    val h = dm.heightPixels.coerceIn(1280, 2560)
                     val wv = WebView(ctx)
                     val finished = AtomicBoolean(false)
                     val capturedSubs = Collections.synchronizedSet(LinkedHashSet<String>())
                     val probedUrls = Collections.synchronizedSet(HashSet<String>())
                     val targetOrigin = extractOrigin(pageUrl).ifBlank { EMBED_BASE_URL }
                     val targetHost = runCatching { URI(pageUrl).host.orEmpty() }.getOrDefault("")
+                    // Giữ nguyên User-Agent gốc của Android WebView để Cloudflare Turnstile không phát hiện sai lệch fingerprint
+                    val webViewUa = runCatching { wv.settings.userAgentString }.getOrNull()
+                        ?.takeIf { it.isNotBlank() } ?: UA
 
-                    fun finish(res: VerifiedSniffResult?) {
+                    val bgHolder = FrameLayout(ctx).apply {
+                        alpha = 0.01f
+                        translationZ = -999f
+                        isClickable = false
+                        isFocusable = false
+                    }
+                    var bgAddedToDecor = false
+                    var cfDialog: Dialog? = null
+                    var cfDialogContainer: FrameLayout? = null
+                    var cfShown = false
+                    var cfPendingShowRunnable: Runnable? = null
+                    var cfPollRunnable: Runnable? = null
+
+                    fun dismissCfDialogAndRestoreBg() {
+                        cfPendingShowRunnable?.let { handler.removeCallbacks(it) }
+                        cfPendingShowRunnable = null
+                        cfPollRunnable?.let { handler.removeCallbacks(it) }
+                        cfPollRunnable = null
+                        if (!cfShown) return
+                        cfShown = false
+                        runCatching { CookieManager.getInstance().flush() }
+                        runCatching {
+                            cfDialogContainer?.removeView(wv)
+                            cfDialog?.dismiss()
+                        }
+                        cfDialog = null
+                        cfDialogContainer = null
+                        runCatching {
+                            (wv.parent as? ViewGroup)?.removeView(wv)
+                            bgHolder.addView(
+                                wv,
+                                FrameLayout.LayoutParams(w, h)
+                            )
+                        }
+                    }
+
+                    fun finish(attempt: SniffAttempt) {
                         if (!finished.compareAndSet(false, true)) return
                         handler.removeCallbacksAndMessages(null)
+                        runCatching { CookieManager.getInstance().flush() }
+                        runCatching {
+                            cfDialogContainer?.removeView(wv)
+                            cfDialog?.dismiss()
+                        }
+                        cfDialog = null
+                        cfDialogContainer = null
                         try {
                             wv.stopLoading()
                             (wv.parent as? ViewGroup)?.removeView(wv)
+                            if (bgAddedToDecor) {
+                                (bgHolder.parent as? ViewGroup)?.removeView(bgHolder)
+                            }
                             wv.destroy()
                         } catch (_: Exception) { }
-                        cont.resume(res)
+                        cont.resume(attempt)
+                    }
+
+                    var mainTimeoutRunnable = Runnable {
+                        finish(SniffAttempt())
+                    }
+
+                    fun resetTimeout(delayMs: Long) {
+                        handler.removeCallbacks(mainTimeoutRunnable)
+                        mainTimeoutRunnable = Runnable { finish(SniffAttempt()) }
+                        handler.postDelayed(mainTimeoutRunnable, delayMs)
                     }
 
                     val streamRegex = Regex(
@@ -952,9 +1029,10 @@ class EmbedMasterExtractor {
                         RegexOption.IGNORE_CASE
                     )
                     val segmentOrAssetRegex = Regex(
-                        """\.(ts|m4s|aac|mp3|js|css|png|jpe?g|webp|gif|svg|ico|woff2?|ttf)(\?|$)|/assets/|/blank\.mp4|challenges\.cloudflare\.com""",
+                        """\.(ts|m4s|aac|mp3|css|png|jpe?g|webp|gif|svg|ico|woff2?|ttf)(\?|$)|/assets/|/blank\.mp4""",
                         RegexOption.IGNORE_CASE
                     )
+                    val jsAssetRegex = Regex("""\.js(\?|$)""", RegexOption.IGNORE_CASE)
                     val subRegex = Regex("""\.(vtt|srt)(\?|$)""", RegexOption.IGNORE_CASE)
 
                     fun triggerProbe(streamUrl: String, rawHeaders: Map<String, String>) {
@@ -962,7 +1040,8 @@ class EmbedMasterExtractor {
                         val cleanUrl = streamUrl.trim()
                         if (!cleanUrl.startsWith("http", ignoreCase = true)) return
                         if (blockedWebViewDomains.any { cleanUrl.contains(it, ignoreCase = true) }) return
-                        if (segmentOrAssetRegex.containsMatchIn(cleanUrl)) return
+                        if (cleanUrl.contains("challenges.cloudflare.com", ignoreCase = true)) return
+                        if (segmentOrAssetRegex.containsMatchIn(cleanUrl) || jsAssetRegex.containsMatchIn(cleanUrl)) return
                         if (!probedUrls.add(cleanUrl)) return
 
                         val capturedHdrs = HashMap<String, String>()
@@ -974,7 +1053,7 @@ class EmbedMasterExtractor {
 
                         Thread {
                             if (finished.get()) return@Thread
-                            val candidates = buildHeaderCandidates(capturedHdrs, targetOrigin)
+                            val candidates = buildHeaderCandidates(capturedHdrs, targetOrigin, webViewUa)
                             val outcome = probeStreamBlocking(cleanUrl, candidates)
                             if (finished.get()) return@Thread
 
@@ -987,10 +1066,11 @@ class EmbedMasterExtractor {
                                     linkType = detectedType,
                                     statusCode = outcome.statusCode,
                                     workingHeaders = outcome.workingHeaders,
+                                    effectiveUa = webViewUa,
                                     manifestBytes = outcome.manifestBytes,
                                     subs = subsSnapshot
                                 )
-                                handler.post { finish(verified) }
+                                handler.post { finish(SniffAttempt(result = verified)) }
                             } else {
                                 synchronized(probeFailures) {
                                     if (probeFailures.size < 10) {
@@ -1011,7 +1091,7 @@ class EmbedMasterExtractor {
                         mediaPlaybackRequiresUserGesture = false
                         javaScriptCanOpenWindowsAutomatically = false
                         setSupportMultipleWindows(false)
-                        userAgentString = UA
+                        blockNetworkImage = false
                         mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                     }
 
@@ -1071,23 +1151,49 @@ class EmbedMasterExtractor {
                             }
                             try {
                                 var titleLow = (document.title || '').toLowerCase();
+                                var bodyText = (document.body && document.body.innerText ? document.body.innerText : '').trim();
+                                var bodyLow = bodyText.toLowerCase();
+                                var hasCfFrame = !!document.querySelector('iframe[src*="challenges.cloudflare.com"]');
+                                var hasCfEl = !!document.querySelector('#challenge-running, #challenge-stage, .cf-turnstile, [name="cf-turnstile-response"]');
                                 var isCf = titleLow.indexOf('just a moment') !== -1 ||
-                                    !!document.querySelector('#challenge-running, #challenge-stage, .cf-turnstile');
+                                    bodyLow.indexOf('performing security verification') !== -1 ||
+                                    bodyLow.indexOf('verify you are human') !== -1 ||
+                                    hasCfFrame || hasCfEl;
+
+                                console.log('EM_STATE:' + (isCf ? '1' : '0') + '|' + (document.title || '').slice(0, 60));
                                 if (isCf) {
-                                    var cb = document.querySelector('input[type="checkbox"], .cf-turnstile');
+                                    var cb = document.querySelector('input[type="checkbox"]');
                                     if (cb) { try { cb.click(); } catch(e){} }
                                     return;
                                 }
+
+                                try {
+                                    if (performance && performance.getEntriesByType) {
+                                        var entries = performance.getEntriesByType('resource') || [];
+                                        for (var ri = 0; ri < entries.length; ri++) {
+                                            var rn = entries[ri].name || '';
+                                            if (/\.(m3u8|mpd|mp4|vtt|srt)(\?|$|#)|master\.txt|playlist\.txt/i.test(rn)) {
+                                                inspectText(rn);
+                                            }
+                                        }
+                                    }
+                                } catch(e){}
+
+                                var iframes = document.querySelectorAll('iframe');
+                                iframes.forEach(function(fr){
+                                    try {
+                                        if (fr.src && fr.src.indexOf('http') === 0) {
+                                            console.log('EM_IFRAME:' + fr.src);
+                                        }
+                                        if (fr.contentWindow) {
+                                            fr.contentWindow.postMessage({ source: 'embedmaster_player_command', command: 'play' }, '*');
+                                        }
+                                    } catch(e){}
+                                });
                                 try {
                                     window.postMessage({ source: 'embedmaster_player_command', command: 'play' }, '*');
-                                    document.querySelectorAll('iframe').forEach(function(fr){
-                                        try {
-                                            if (fr.contentWindow) {
-                                                fr.contentWindow.postMessage({ source: 'embedmaster_player_command', command: 'play' }, '*');
-                                            }
-                                        } catch(e){}
-                                    });
                                 } catch(e){}
+
                                 ['player', 'pjs', 'playerjs'].forEach(function(k){
                                     try {
                                         var obj = window[k];
@@ -1100,6 +1206,7 @@ class EmbedMasterExtractor {
                                         }
                                     } catch(e){}
                                 });
+
                                 var sels = [
                                     '#oframeplayerjs', '[id^="pjs"] [id*="play" i]', '[class*="pjs" i] [class*="play" i]',
                                     '#bigPlay', '.jw-icon-display', '.jw-display-icon-container', '.jw-bigplay',
@@ -1111,6 +1218,7 @@ class EmbedMasterExtractor {
                                     var els = document.querySelectorAll(sels[k]);
                                     for (var j = 0; j < els.length; j++) { try { els[j].click(); } catch(e){} }
                                 }
+
                                 var v = document.querySelector('video');
                                 if (v) {
                                     if (v.currentSrc && v.currentSrc.indexOf('http') === 0) {
@@ -1119,15 +1227,147 @@ class EmbedMasterExtractor {
                                     if (v.src && v.src.indexOf('http') === 0) {
                                         console.log('EM_HOOK_STREAM:' + v.src);
                                     }
+                                    document.querySelectorAll('video source').forEach(function(s){
+                                        if (s.src && s.src.indexOf('http') === 0) {
+                                            console.log('EM_HOOK_STREAM:' + s.src);
+                                        }
+                                    });
                                     if (v.paused) {
                                         v.muted = true;
                                         var p = v.play();
                                         if (p && p.catch) p.catch(function(){});
                                     }
+                                } else if (iframes.length === 0 && bodyLow.length > 0 && bodyLow.length < 400) {
+                                    if (bodyLow.indexOf('not found') !== -1 || bodyLow.indexOf('no sources') !== -1 || bodyLow.indexOf('unavailable') !== -1) {
+                                        console.log('EM_NOT_FOUND:' + bodyText.slice(0, 120));
+                                    }
                                 }
                             } catch(e){}
                         })();
                     """.trimIndent()
+
+                    fun openCfDialogIfNeeded() {
+                        if (finished.get() || cfShown || act == null || act.isFinishing || act.isDestroyed) return
+                        cfShown = true
+                        resetTimeout(75_000L)
+                        EmbedMasterLog.logAndCopy("Cloudflare", "Hiện hộp thoại xác minh Turnstile cho người dùng")
+
+                        runCatching {
+                            val dlg = Dialog(act)
+                            dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+                            dlg.setCancelable(true)
+                            dlg.setCanceledOnTouchOutside(false)
+                            dlg.setOnCancelListener {
+                                EmbedMasterLog.logAndCopy("Cloudflare", "Người dùng hủy xác minh Cloudflare")
+                                finish(SniffAttempt(result = null, cancelledByUser = true))
+                            }
+
+                            val pad = (12 * act.resources.displayMetrics.density).toInt()
+                            val root = LinearLayout(act).apply {
+                                orientation = LinearLayout.VERTICAL
+                                setBackgroundColor(Color.parseColor("#181A20"))
+                            }
+
+                            val topBar = LinearLayout(act).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                gravity = Gravity.CENTER_VERTICAL
+                                setPadding(pad, pad / 2, pad, pad / 2)
+                                setBackgroundColor(Color.parseColor("#21242D"))
+                            }
+
+                            val titleBox = LinearLayout(act).apply {
+                                orientation = LinearLayout.VERTICAL
+                                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                            }
+                            val titleTv = TextView(act).apply {
+                                text = "Xác minh bảo mật EmbedMaster"
+                                setTextColor(Color.WHITE)
+                                textSize = 15f
+                            }
+                            val subTv = TextView(act).apply {
+                                text = "Chạm ô 'Verify you are human' bên dưới (tự đóng sau khi xong)"
+                                setTextColor(Color.parseColor("#B0B7C3"))
+                                textSize = 12f
+                            }
+                            titleBox.addView(titleTv)
+                            titleBox.addView(subTv)
+
+                            val closeBtn = Button(act).apply {
+                                text = "Đóng"
+                                setOnClickListener {
+                                    dlg.cancel()
+                                }
+                            }
+                            topBar.addView(titleBox)
+                            topBar.addView(closeBtn)
+
+                            val webHolder = FrameLayout(act).apply {
+                                layoutParams = LinearLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    (dm.heightPixels * 0.68f).toInt().coerceAtLeast(600)
+                                )
+                            }
+
+                            (wv.parent as? ViewGroup)?.removeView(wv)
+                            wv.alpha = 1f
+                            wv.translationZ = 0f
+                            wv.isFocusable = true
+                            wv.isFocusableInTouchMode = true
+                            webHolder.addView(
+                                wv,
+                                FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT
+                                )
+                            )
+
+                            root.addView(topBar)
+                            root.addView(webHolder)
+                            dlg.setContentView(root)
+                            dlg.window?.setLayout(
+                                (dm.widthPixels * 0.94f).toInt(),
+                                ViewGroup.LayoutParams.WRAP_CONTENT
+                            )
+                            cfDialog = dlg
+                            cfDialogContainer = webHolder
+                            dlg.show()
+
+                            val poll = object : Runnable {
+                                override fun run() {
+                                    if (finished.get() || !cfShown) return
+                                    runCatching { wv.evaluateJavascript(antiPopAndHookJs, null) }
+                                    handler.postDelayed(this, 800)
+                                }
+                            }
+                            cfPollRunnable = poll
+                            handler.postDelayed(poll, 800)
+                        }.onFailure {
+                            cfShown = false
+                            EmbedMasterLog.logAndCopy("Cloudflare Dialog Err", "${it.message}")
+                        }
+                    }
+
+                    var lastStateLog = ""
+                    val loggedIframes = Collections.synchronizedSet(HashSet<String>())
+                    var tapLoopStarted = false
+                    var taps = 0
+                    fun tap() {
+                        if (finished.get()) return
+                        if (!cfShown) {
+                            taps++
+                            try {
+                                wv.evaluateJavascript(antiPopAndHookJs, null)
+                                val t = SystemClock.uptimeMillis()
+                                val d = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, w / 2f, h / 2f, 0)
+                                val u = MotionEvent.obtain(t, t + 60, MotionEvent.ACTION_UP, w / 2f, h / 2f, 0)
+                                wv.dispatchTouchEvent(d)
+                                wv.dispatchTouchEvent(u)
+                                d.recycle()
+                                u.recycle()
+                            } catch (_: Exception) { }
+                        }
+                        if (taps < 22) handler.postDelayed({ tap() }, 1_300)
+                    }
 
                     wv.webChromeClient = object : WebChromeClient() {
                         override fun onCreateWindow(
@@ -1140,6 +1380,42 @@ class EmbedMasterExtractor {
                         override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
                             val msg = consoleMessage?.message() ?: return super.onConsoleMessage(consoleMessage)
                             when {
+                                msg.startsWith("EM_STATE:") -> {
+                                    val payload = msg.removePrefix("EM_STATE:")
+                                    val isCfNow = payload.startsWith("1|")
+                                    val stateLine = payload.take(80)
+                                    if (stateLine != lastStateLog) {
+                                        lastStateLog = stateLine
+                                        EmbedMasterLog.logAndCopy("WV State", stateLine)
+                                    }
+                                    if (isCfNow) {
+                                        if (!cfShown && cfPendingShowRunnable == null && act != null) {
+                                            val r = Runnable { openCfDialogIfNeeded() }
+                                            cfPendingShowRunnable = r
+                                            handler.postDelayed(r, 2_400L)
+                                        }
+                                    } else {
+                                        val wasCfShown = cfShown
+                                        dismissCfDialogAndRestoreBg()
+                                        if (wasCfShown) {
+                                            resetTimeout(25_000L)
+                                            handler.postDelayed({ tap() }, 700)
+                                        }
+                                    }
+                                    return true
+                                }
+                                msg.startsWith("EM_IFRAME:") -> {
+                                    val iframeUrl = msg.removePrefix("EM_IFRAME:").trim()
+                                    if (loggedIframes.add(iframeUrl)) {
+                                        EmbedMasterLog.logAndCopy("WV Iframe", iframeUrl.take(150))
+                                    }
+                                    return true
+                                }
+                                msg.startsWith("EM_NOT_FOUND:") -> {
+                                    EmbedMasterLog.logAndCopy("WV NotFound", msg.removePrefix("EM_NOT_FOUND:"))
+                                    handler.post { finish(SniffAttempt()) }
+                                    return true
+                                }
                                 msg.startsWith("EM_HOOK_STREAM:") -> {
                                     val su = msg.removePrefix("EM_HOOK_STREAM:").trim()
                                     if (su.startsWith("http") && !segmentOrAssetRegex.containsMatchIn(su)) {
@@ -1159,23 +1435,6 @@ class EmbedMasterExtractor {
                         }
                     }
 
-                    var taps = 0
-                    fun tap() {
-                        if (finished.get()) return
-                        taps++
-                        try {
-                            wv.evaluateJavascript(antiPopAndHookJs, null)
-                            val t = SystemClock.uptimeMillis()
-                            val d = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, w / 2f, h / 2f, 0)
-                            val u = MotionEvent.obtain(t, t + 60, MotionEvent.ACTION_UP, w / 2f, h / 2f, 0)
-                            wv.dispatchTouchEvent(d)
-                            wv.dispatchTouchEvent(u)
-                            d.recycle()
-                            u.recycle()
-                        } catch (_: Exception) { }
-                        if (taps < 20) handler.postDelayed({ tap() }, 1_300)
-                    }
-
                     wv.webViewClient = object : WebViewClient() {
                         override fun shouldInterceptRequest(
                             view: WebView?,
@@ -1189,15 +1448,21 @@ class EmbedMasterExtractor {
                                 return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                             }
 
-                            if (!segmentOrAssetRegex.containsMatchIn(u) && seenRequests.size < 100) {
+                            val isNoise = segmentOrAssetRegex.containsMatchIn(u) ||
+                                (jsAssetRegex.containsMatchIn(u) && !u.contains("embedmaster", true) && !u.contains("player", true))
+                            if (!isNoise && seenRequests.size < 100) {
                                 seenRequests.add(u.take(200))
                             }
 
-                            if (subRegex.containsMatchIn(u) && !u.contains("thumbnails.vtt", ignoreCase = true)) {
+                            if (subRegex.containsMatchIn(u) && !u.contains("thumbnails.vtt", true)) {
                                 capturedSubs.add(u)
                             }
 
-                            if (streamRegex.containsMatchIn(u) && !segmentOrAssetRegex.containsMatchIn(u)) {
+                            if (!u.contains("challenges.cloudflare.com", true) &&
+                                streamRegex.containsMatchIn(u) &&
+                                !segmentOrAssetRegex.containsMatchIn(u) &&
+                                !jsAssetRegex.containsMatchIn(u)
+                            ) {
                                 triggerProbe(u, request.requestHeaders ?: emptyMap())
                             }
                             return null
@@ -1221,6 +1486,38 @@ class EmbedMasterExtractor {
                             return false
                         }
 
+                        @SuppressLint("NewApi")
+                        override fun onReceivedHttpError(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                            errorResponse: WebResourceResponse?
+                        ) {
+                            if (request?.isForMainFrame == true) {
+                                val code = errorResponse?.statusCode ?: 0
+                                val reqU = request.url?.toString().orEmpty()
+                                EmbedMasterLog.logAndCopy("WV HTTP", "$code -> ${reqU.take(120)}")
+                                if (code == 403 && reqU.contains("embedmaster", ignoreCase = true) && !cfShown && cfPendingShowRunnable == null && act != null) {
+                                    val r = Runnable { openCfDialogIfNeeded() }
+                                    cfPendingShowRunnable = r
+                                    handler.postDelayed(r, 2_400L)
+                                }
+                            }
+                        }
+
+                        @SuppressLint("NewApi")
+                        override fun onReceivedError(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                            error: WebResourceError?
+                        ) {
+                            if (request?.isForMainFrame == true && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                EmbedMasterLog.logAndCopy(
+                                    "WV Error",
+                                    "${error?.errorCode} ${error?.description} -> ${request.url?.toString()?.take(120)}"
+                                )
+                            }
+                        }
+
                         override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                             try {
                                 wv.evaluateJavascript(antiPopAndHookJs, null)
@@ -1231,7 +1528,10 @@ class EmbedMasterExtractor {
                             try {
                                 wv.evaluateJavascript(antiPopAndHookJs, null)
                             } catch (_: Exception) { }
-                            handler.postDelayed({ tap() }, 900)
+                            if (!tapLoopStarted) {
+                                tapLoopStarted = true
+                                handler.postDelayed({ tap() }, 900)
+                            }
                         }
                     }
 
@@ -1240,12 +1540,18 @@ class EmbedMasterExtractor {
                         View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY)
                     )
                     wv.layout(0, 0, w, h)
-                    wv.translationX = -4000f
-                    try {
-                        act?.addContentView(wv, ViewGroup.LayoutParams(w, h))
-                    } catch (_: Exception) { }
+                    bgHolder.addView(wv, FrameLayout.LayoutParams(w, h))
+                    val decor = act?.window?.decorView as? ViewGroup
+                    if (decor != null) {
+                        decor.addView(bgHolder, ViewGroup.LayoutParams(w, h))
+                        bgAddedToDecor = true
+                    } else {
+                        try {
+                            act?.addContentView(bgHolder, ViewGroup.LayoutParams(w, h))
+                        } catch (_: Exception) { }
+                    }
 
-                    handler.postDelayed({ finish(null) }, timeoutMs)
+                    resetTimeout(timeoutMs)
                     if (!refererUrl.isNullOrBlank()) {
                         wv.loadUrl(pageUrl, mapOf("Referer" to refererUrl))
                     } else {
@@ -1253,7 +1559,7 @@ class EmbedMasterExtractor {
                     }
                 } catch (e: Exception) {
                     EmbedMasterLog.logAndCopy("Sniff Exception", e.stackTraceToString().take(800))
-                    cont.resume(null)
+                    cont.resume(SniffAttempt())
                 }
             }
         }
@@ -1316,19 +1622,28 @@ class EmbedMasterExtractor {
             val seenReqs = mutableListOf<String>()
             val probeFailures = mutableListOf<String>()
             var sniffed: VerifiedSniffResult? = null
+            var cancelledByUser = false
 
             for (embedUrl in embedTargets) {
                 EmbedMasterLog.logAndCopy("EmbedMaster", "Sniff: $embedUrl")
-                sniffed = sniffEmbedMasterStream(embedUrl, "$MAIN_URL/", seenReqs, probeFailures, timeoutMs = 28_000L)
-                if (sniffed != null) break
+                val attempt = sniffEmbedMasterStream(embedUrl, "$MAIN_URL/", seenReqs, probeFailures, timeoutMs = 28_000L)
+                if (attempt.cancelledByUser) {
+                    cancelledByUser = true
+                    break
+                }
+                if (attempt.result != null) {
+                    sniffed = attempt.result
+                    break
+                }
             }
 
             if (sniffed == null) {
-                val sampleReqs = seenReqs.distinct().take(12).joinToString("\n")
+                val sampleReqs = seenReqs.distinct().take(15).joinToString("\n")
                 val failInfo = if (probeFailures.isNotEmpty()) "\nProbe dead:\n${probeFailures.joinToString("\n")}" else ""
+                val msgPrefix = if (cancelledByUser) "Người dùng đã hủy xác minh Cloudflare" else "Không tìm thấy luồng sống từ embedmaster.link (${seenReqs.size} reqs)"
                 EmbedMasterLog.logAndCopy(
                     "Miss",
-                    "Không tìm thấy luồng sống từ embedmaster.link (${seenReqs.size} reqs)$failInfo\nSample:\n$sampleReqs"
+                    "$msgPrefix$failInfo\nSample:\n$sampleReqs"
                 )
             } else {
                 for (subUrl in sniffed.subs) {
@@ -1351,7 +1666,7 @@ class EmbedMasterExtractor {
                     ?: "$EMBED_BASE_URL/"
 
                 EmbedMasterLocalProxy.ensureClients(httpClient)
-                EmbedMasterLocalProxy.ua = UA
+                EmbedMasterLocalProxy.ua = sniffed.effectiveUa
                 EmbedMasterLocalProxy.defaultReferer = usedReferer
                 if (sniffed.manifestBytes.isNotEmpty()) {
                     EmbedMasterLocalProxy.seedPlaylist(rawUrl, resolvedBaseUrl, sniffed.manifestBytes)
