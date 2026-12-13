@@ -2,57 +2,6 @@
 <plugin>
     <name>motphimss</name>
     <package>com.lagradost.motphimss</package>
-    <version>1.0</version>
-    <description>Plugin for motphimss.com - Phim mới, phim hay, xem vietsub</description>
+    <version>1</version>
     <author>silentmist3590 adaptation</author>
-
-    <compatibility>
-        <minAndroidVersion>7.0 (API 24)</minAndroidVersion>
-        <maxRAM>1GB</maxRAM>
-        <requiresPlayStore>false</requiresPlayStore>
-    </compatibility>
-
-    <activities>
-        <activity
-            android:name="com.example.cloudstream.plugin.motphimss.MotphimssPluginActivity"
-            android:label="motphimss"
-            android:theme="@style/Theme.Cloudstream.NoActionBar">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity>
-
-        <activity
-            android:name="com.example.cloudstream.plugin.motphimss.VideoPlayerActivity"
-            android:label="Xem phim"
-            android:screenOrientation="landscape"
-            android:hardwareAccelerated="true"
-            android:largeHeap="false" />
-    </activities>
-
-    <services>
-        <service
-            android:name="com.example.cloudstream.plugin.motphimss.ScraperService"
-            android:exported="false"
-            android:stopWithTask="false" />
-    </services>
-
-    <receivers>
-        <receiver
-            android:name="com.example.cloudstream.plugin.motphimss.ErrorLogReceiver"
-            android:exported="false">
-            <intent-filter>
-                <action android:name="com.example.cloudstream.ERROR_LOG" />
-            </intent-filter>
-        </receiver>
-    </receivers>
-
-    <meta-data
-        android:name="plugin_category"
-        android:value="phim" />
-
-    <meta-data
-        android:name="plugin_supports_offline"
-        android:value="false" />
 </plugin>
