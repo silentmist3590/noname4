@@ -7,6 +7,21 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.ByteArrayInputStream
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.URL
+import java.net.URLEncoder
+import java.util.Collections
+import java.util.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 class MotphimssProvider : MainAPI() {
@@ -21,12 +36,10 @@ class MotphimssProvider : MainAPI() {
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    override val mainPage = MainPageRequest(
-        listOf(
-            MainPageList("Phim Mới", "$mainUrl/phim", true),
-            MainPageList("Phim Lẻ", "$mainUrl/phim-le", true),
-            MainPageList("Phim Bộ", "$mainUrl/phim-bo", true)
-        )
+    override val mainPage = listOf(
+        MainPageList("Phim Mới", "$mainUrl/phim", true),
+        MainPageList("Phim Lẻ", "$mainUrl/phim-le", true),
+        MainPageList("Phim Bộ", "$mainUrl/phim-bo", true)
     )
 
     override suspend fun getMainPage(
