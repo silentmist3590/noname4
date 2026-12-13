@@ -2,9 +2,7 @@ package com.lagradost
 
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.ExtractorLink
-import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.loadExtractor
-import com.lagradost.cloudstream3.utils.newExtractorLink
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
@@ -29,9 +27,6 @@ class MotphimssProvider : MainAPI() {
         "$mainUrl/the-loai/kinh-dien/trang-%d/" to "Kinh điển"
     )
 
-    // ============================================================
-    // TRANG CHỦ
-    // ============================================================
     override suspend fun getMainPage(
         page: Int,
         request: MainPageRequest
@@ -52,9 +47,6 @@ class MotphimssProvider : MainAPI() {
         )
     }
 
-    // ============================================================
-    // TÌM KIẾM
-    // ============================================================
     override suspend fun search(query: String): List<SearchResponse> {
         val encoded = URLEncoder.encode(query, "UTF-8")
         val url = "$mainUrl/tim-kiem/?keyword=$encoded"
@@ -68,9 +60,6 @@ class MotphimssProvider : MainAPI() {
             .distinctBy { it.url }
     }
 
-    // ============================================================
-    // TRANG CHI TIẾT PHIM
-    // ============================================================
     override suspend fun load(url: String): LoadResponse? {
         val document = app.get(
             url = url,
@@ -88,11 +77,10 @@ class MotphimssProvider : MainAPI() {
 
         val year = document.selectFirst(".year, .film-year")?.text()?.take(4)?.toIntOrNull()
 
-        val isTv = url.contains("/phim-bo/") || document.selectFirst(".episode, .list-episode") != null
-
-        val episodes = mutableListOf<Episode>()
+        val isTv = url.contains("/phim-bo/") || document.selectFirst(".list-episode, .episode") != null
 
         if (isTv) {
+            val episodes = mutableListOf<Episode>()
             document.select(".list-episode a, .episode a, .server a").forEach { a ->
                 val epUrl = a.attr("abs:href")
                 if (epUrl.isNotBlank()) {
@@ -104,22 +92,21 @@ class MotphimssProvider : MainAPI() {
                     })
                 }
             }
+
+            return newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
+                this.posterUrl = poster
+                this.plot = description
+                this.year = year
+            }
         }
 
-        return newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
-            this.posterUrl = poster
-            this.plot = description
-            this.year = year
-        }.takeIf { isTv } ?: newMovieLoadResponse(title, url, TvType.Movie, url) {
+        return newMovieLoadResponse(title, url, TvType.Movie, url) {
             this.posterUrl = poster
             this.plot = description
             this.year = year
         }
     }
 
-    // ============================================================
-    // LOAD VIDEO
-    // ============================================================
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -144,19 +131,18 @@ class MotphimssProvider : MainAPI() {
                 }
             }
 
-            // 2) thẻ source / video trực tiếp
+            // 2) source / video trực tiếp
             document.select("source[src], video[src]").forEach { el ->
                 val src = el.attr("abs:src")
                 if (src.isNotBlank()) {
-                    val type = if (src.contains(".mp4", true)) ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
                     callback(
                         ExtractorLink(
-                            this.name,
-                            this.name,
-                            src,
-                            "$mainUrl/",
-                            type,
-                            quality = getQualityFromName(el.attr("title"))
+                            source = name,
+                            name = name,
+                            url = src,
+                            referer = "$mainUrl/",
+                            quality = 1080,
+                            isM3u8 = src.contains(".m3u8", true)
                         )
                     )
                     emitted = true
@@ -169,51 +155,43 @@ class MotphimssProvider : MainAPI() {
                 val src = match.groupValues[1]
                 callback(
                     ExtractorLink(
-                        this.name,
-                        this.name,
-                        src,
-                        "$mainUrl/",
-                        ExtractorLinkType.M3U8,
-                        quality = Qualities.Unknown.value
+                        source = name,
+                        name = name,
+                        url = src,
+                        referer = "$mainUrl/",
+                        quality = 1080,
+                        isM3u8 = true
                     )
                 )
                 emitted = true
             }
 
-            // Phụ đề
+            // 4) phụ đề
             try {
                 val title = document.selectFirst("h1, .title")?.text()?.trim()
                 if (!title.isNullOrBlank()) {
-                    SubtitleScraper().fetchSubtitles(title, data.hashCode()).forEach { sub ->
+                    SubtitleScraper.fetchSubtitles(title).forEach { sub ->
                         subtitleCallback(SubtitleFile(sub.language, sub.fileUrl))
                     }
                 }
             } catch (_: Throwable) {}
 
-        } catch (e: Throwable) {
-            CloudflareHelper.logAndCopy("MotphimssProvider", "loadLinks error: ${e.message}")
-        }
+        } catch (_: Throwable) {}
 
         return emitted
     }
 
-    // ============================================================
-    // HÀM PHỤ
-    // ============================================================
     private fun Element.toSearchResult(): SearchResponse? {
-        val href = selectFirst("a")?.attr("abs:href") ?: return null
-        if (href.isBlank()) return null
-
+        val href = selectFirst("a[href]")?.attr("abs:href") ?: return null
         val title = selectFirst("h2, h3, .title")?.text()?.trim()
-            ?: selectFirst("a")?.attr("title")
+            ?: selectFirst("a[href]")?.attr("title")?.trim()
             ?: return null
-        if (title.isBlank()) return null
-
         val poster = selectFirst("img")?.attr("abs:src")
-            ?: selectFirst("img")?.attr("abs:data-src")
+        val year = Regex("""\((\d{4})\)""").find(title)?.groupValues?.get(1)?.toIntOrNull()
 
         return newMovieSearchResponse(title, href, TvType.Movie) {
             this.posterUrl = poster
+            this.year = year
         }
     }
 }
