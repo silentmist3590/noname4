@@ -1,5 +1,11 @@
 package com.lagradost
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.widget.Toast
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.newExtractorLink
@@ -8,11 +14,12 @@ import kotlinx.coroutines.withContext
 import org.jsoup.Jsoup
 
 class EmbedMasterExtractor {
-    suspend fun invoke(
-        data: String,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
-    ): Boolean = withContext(Dispatchers.IO) {
+    // KHAI BÁO COMPANION OBJECT Ở ĐÂY
+    companion object {
+        @Volatile var appContext: Context? = null
+    }
+
+    suspend fun invoke(data: String, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit): Boolean = withContext(Dispatchers.IO) {
         try {
             val id = data.split(Regex("[^0-9]")).last { it.isNotBlank() }
             val embedUrl = "https://embedmaster.link/movie/$id?skin=onyx&autoplay=on"
@@ -27,13 +34,14 @@ class EmbedMasterExtractor {
             val urls = regex.findAll(doc.html()).map { it.value }.distinct().toList()
 
             for (url in urls) {
-                // newExtractorLink đã chuẩn API, không deprecated
                 callback(newExtractorLink("EmbedMaster", "EmbedMaster", url, null) {
                     referer = embedUrl
+                    quality = 1080
                 })
             }
             return@withContext urls.isNotEmpty()
         } catch (e: Exception) {
+            // Log lỗi
             return@withContext false
         }
     }
