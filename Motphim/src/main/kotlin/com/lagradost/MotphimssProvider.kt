@@ -48,12 +48,12 @@ class MotphimssProvider : MainAPI() {
     override val hasMainPage = true
 
     override val mainPage = mainPageOf(
-        "$mainUrl/danh-sach/phim-moi-cap-nhat/trang-%d/" to "Phim mới cập nhật",
-        "$mainUrl/danh-sach/phim-le/trang-%d/" to "Phim lẻ",
-        "$mainUrl/danh-sach/phim-bo/trang-%d/" to "Phim bộ",
-        "$mainUrl/the-loai/hanh-dong/trang-%d/" to "Hành động",
-        "$mainUrl/the-loai/kinh-dien/trang-%d/" to "Kinh điển"
-    )
+    "$mainUrl/phim/page/%d/" to "Phim mới cập nhật",
+    "$mainUrl/the-loai/hanh-dong/page/%d/" to "Hành động",
+    "$mainUrl/the-loai/kinh-dien/page/%d/" to "Kinh điển",
+    "$mainUrl/the-loai/tinh-cam/page/%d/" to "Tình cảm",
+    "$mainUrl/quoc-gia/han-quoc/page/%d/" to "Phim Hàn Quốc"
+)
 
     @Volatile private var cfSolved = false
 
