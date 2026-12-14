@@ -39,7 +39,6 @@ object CloudflareHelper {
         }
     }
 
-    // ✅ ĐÃ SỬA: Bỏ 'private' để VegaProvider có thể gọi được
     fun isBlockPage(html: String): Boolean {
         val h = html.take(4000)
         return h.contains("Attention Required", true) ||
@@ -53,7 +52,11 @@ object CloudflareHelper {
 
     @SuppressLint("SetJavaScriptEnabled")
     suspend fun webViewFetch(url: String, referer: String): Document? {
-        val ctx = appContext ?: CommonActivity.activity ?: return null
+        val ctx = appContext ?: CommonActivity.activity
+        if (ctx == null) {
+            android.util.Log.e("CloudflareHelper", "⚠️ No Context available for WebView fetch. App might be in background.")
+            return null
+        }
         
         return suspendCancellableCoroutine { cont ->
             val handler = Handler(Looper.getMainLooper())
@@ -87,8 +90,9 @@ object CloudflareHelper {
                     if (!cont.isCompleted) cont.resume(if (html != null) Jsoup.parse(html, url) else null)
                 }
 
+                // ✅ TĂNG TIMEOUT LÊN 30 GIÂY CHO CÁC TRANG CHẬM
                 val watchdog = Runnable { finish(null) }
-                handler.postDelayed(watchdog, 20_000)
+                handler.postDelayed(watchdog, 30_000)
 
                 try {
                     CookieManager.getInstance().setAcceptCookie(true)
@@ -133,13 +137,13 @@ object CloudflareHelper {
 
                                     when {
                                         finished.get() -> {}
-                                        challenged && probes < 10 -> handler.postDelayed({ step() }, 2000)
-                                        kids < 3 && probes < 10 -> handler.postDelayed({ step() }, 2000)
+                                        challenged && probes < 15 -> handler.postDelayed({ step() }, 2000)
+                                        kids < 3 && probes < 15 -> handler.postDelayed({ step() }, 2000)
                                         else -> view.evaluateJavascript("document.documentElement.outerHTML") { out ->
                                             val html = out?.trim()?.removeSurrounding("\"")
                                                 ?.replace("\\\"", "\"")?.replace("\\n", "\n")
                                             if (html.isNullOrBlank() || isBlockPage(html)) {
-                                                if (probes < 10) handler.postDelayed({ step() }, 2000)
+                                                if (probes < 15) handler.postDelayed({ step() }, 2000)
                                                 else finish(null)
                                             } else finish(html)
                                         }
@@ -156,6 +160,7 @@ object CloudflareHelper {
                     }
                     wv.loadUrl(url, headersOf(referer))
                 } catch (e: Throwable) {
+                    android.util.Log.e("CloudflareHelper", "WebView exception: ${e.message}")
                     finish(null)
                 }
             }
