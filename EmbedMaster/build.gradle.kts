@@ -7,7 +7,7 @@ cloudstream {
     description = "EmbedMaster (embedmaster.com / embedmaster.link) - Movies & TV Series with PlayerJS WebView sniffer, OpenSubtitles & SubDL"
     authors = listOf("TJ-Plugins")
     status = 1
-    version = 15
+    version = 16
     tvTypes = listOf("Movie", "TvSeries")
     iconUrl = "https://embedmaster.com/assets/images/favicon-96x96.png"
 }
