@@ -7,7 +7,7 @@ import com.lagradost.cloudstream3.plugins.Plugin
 @CloudstreamPlugin
 class VegaPlugin : Plugin() {
     override fun load(context: Context) {
-        // Đăng ký provider chính với CloudStream
+        CloudflareHelper.appContext = context.applicationContext
         registerMainAPI(VegaProvider())
     }
 }
