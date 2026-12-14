@@ -16,6 +16,7 @@ import android.view.ViewGroup
 import android.view.Window
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
@@ -120,7 +121,8 @@ class EmbedMasterExtractor {
 
         private val blockedWebViewDomains = listOf(
             "/ads/open-evasion.js", "/ads/bf/", "/ads/go.php", "/ads/tag.php",
-            "1xbet-official.wiki", "afders.org", "adsco.re", "antiadblocksystems.com",
+            "1xbet-official.wiki", "afders.org", "adsco.re", "adsoca.com", "aff.adsoca.com",
+            "llvpn.com", "antiadblocksystems.com",
             "d3cod80thn7qnd.cloudfront.net", "kgkjwsubad.com", "ijysugjcq.com", "nzsmartfl.com",
             "effectivecpmnetwork.com", "benchform.org", "apiguinee.org", "static.nresystems.com",
             "anemonytahua.com", "yxnjqmjye2e7778pio1.rest", "3hxoppqji4etwm1r4.cfd",
@@ -957,6 +959,10 @@ class EmbedMasterExtractor {
                     val probedUrls = Collections.synchronizedSet(HashSet<String>())
                     val targetOrigin = extractOrigin(pageUrl).ifBlank { EMBED_BASE_URL }
                     val targetHost = runCatching { URI(pageUrl).host.orEmpty() }.getOrDefault("")
+                    @Volatile var currentPageUrl = pageUrl
+                    @Volatile var currentOrigin = targetOrigin
+                    val recentReqHeaders = ConcurrentHashMap<String, Map<String, String>>()
+                    val capturedManifests = ConcurrentHashMap<String, String>()
                     // Giữ nguyên User-Agent gốc của Android WebView để Cloudflare Turnstile không phát hiện sai lệch fingerprint
                     val webViewUa = runCatching { wv.settings.userAgentString }.getOrNull()
                         ?.takeIf { it.isNotBlank() } ?: UA
@@ -1039,17 +1045,87 @@ class EmbedMasterExtractor {
                     val jsAssetRegex = Regex("""\.js(\?|$)""", RegexOption.IGNORE_CASE)
                     val subRegex = Regex("""\.(vtt|srt)(\?|$)""", RegexOption.IGNORE_CASE)
 
-                    fun triggerProbe(streamUrl: String, rawHeaders: Map<String, String>) {
+                    fun verifyCapturedM3u8Text(
+                        syntheticOrReqUrl: String,
+                        baseOrigin: String,
+                        m3u8Text: String
+                    ): VerifiedSniffResult? {
+                        val trim = m3u8Text.removePrefix("\uFEFF").trimStart()
+                        if (!trim.startsWith("#EXTM3U")) return null
+                        val lines = trim.replace("\r\n", "\n").lines()
+                        val hasBlobChild = lines.any { line ->
+                            val t = line.trim()
+                            t.startsWith("blob:", ignoreCase = true) ||
+                                t.contains("URI=\"blob:", ignoreCase = true) ||
+                                t.contains("URI='blob:", ignoreCase = true)
+                        }
+                        if (hasBlobChild) return null
+
+                        val firstHttpUrl = lines.firstOrNull { line ->
+                            val t = line.trim()
+                            t.startsWith("http://", ignoreCase = true) || t.startsWith("https://", ignoreCase = true)
+                        }?.trim() ?: Regex("""URI=["'](https?://[^"']+)["']""", RegexOption.IGNORE_CASE)
+                            .find(trim)?.groupValues?.getOrNull(1) ?: return null
+
+                        val origin = extractOrigin(firstHttpUrl).ifBlank { baseOrigin }
+                        val baseHdrs = HashMap<String, String>()
+                        recentReqHeaders[syntheticOrReqUrl]?.forEach { (k, v) -> baseHdrs[k] = v }
+                        if (baseHdrs.keys.none { it.equals("Referer", ignoreCase = true) }) {
+                            baseHdrs["Referer"] = "$baseOrigin/"
+                        }
+                        if (baseHdrs.keys.none { it.equals("Origin", ignoreCase = true) }) {
+                            baseHdrs["Origin"] = baseOrigin
+                        }
+                        val candidates = buildHeaderCandidates(baseHdrs, origin, webViewUa)
+
+                        for (hdrSet in candidates) {
+                            val okHdrs = runCatching {
+                                val rb = Request.Builder().url(firstHttpUrl)
+                                hdrSet.forEach { (k, v) -> rb.header(k, v) }
+                                httpClient.newCall(rb.build()).execute().use { resp ->
+                                    if (!resp.isSuccessful) return@use null
+                                    val peek = runCatching { resp.peekBody(512).string() }.getOrDefault("")
+                                    val low = peek.trimStart().lowercase()
+                                    if (low.startsWith("<!doctype") || low.startsWith("<html")) return@use null
+                                    hdrSet
+                                }
+                            }.getOrNull()
+                            if (okHdrs != null) {
+                                val subsSnapshot = synchronized(capturedSubs) { capturedSubs.toList() }
+                                return VerifiedSniffResult(
+                                    url = syntheticOrReqUrl,
+                                    finalUrl = "$baseOrigin/",
+                                    linkType = ExtractorLinkType.M3U8,
+                                    statusCode = 200,
+                                    workingHeaders = okHdrs,
+                                    effectiveUa = webViewUa,
+                                    manifestBytes = trim.toByteArray(Charsets.UTF_8),
+                                    subs = subsSnapshot
+                                )
+                            }
+                        }
+                        return null
+                    }
+
+                    fun triggerProbe(streamUrl: String, rawHeaders: Map<String, String>, force: Boolean = false) {
                         if (finished.get()) return
                         val cleanUrl = streamUrl.trim()
                         if (!cleanUrl.startsWith("http", ignoreCase = true)) return
                         if (blockedWebViewDomains.any { cleanUrl.contains(it, ignoreCase = true) }) return
                         if (cleanUrl.contains("challenges.cloudflare.com", ignoreCase = true)) return
-                        if (segmentOrAssetRegex.containsMatchIn(cleanUrl) || jsAssetRegex.containsMatchIn(cleanUrl)) return
+                        if (!force && (segmentOrAssetRegex.containsMatchIn(cleanUrl) || jsAssetRegex.containsMatchIn(cleanUrl))) return
                         if (!probedUrls.add(cleanUrl)) return
 
                         val capturedHdrs = HashMap<String, String>()
-                        rawHeaders.forEach { (k, v) -> capturedHdrs[k] = v }
+                        recentReqHeaders[cleanUrl]?.forEach { (k, v) -> capturedHdrs[k] = v }
+                        rawHeaders.forEach { (k, v) -> if (v.isNotBlank()) capturedHdrs[k] = v }
+                        val effOrigin = currentOrigin.ifBlank { targetOrigin }
+                        if (capturedHdrs.keys.none { it.equals("Referer", ignoreCase = true) }) {
+                            capturedHdrs["Referer"] = "$effOrigin/"
+                        }
+                        if (capturedHdrs.keys.none { it.equals("Origin", ignoreCase = true) }) {
+                            capturedHdrs["Origin"] = effOrigin
+                        }
                         val cookie = runCatching { CookieManager.getInstance().getCookie(cleanUrl) ?: "" }.getOrDefault("")
                         if (cookie.isNotEmpty() && capturedHdrs.keys.none { it.equals("Cookie", ignoreCase = true) }) {
                             capturedHdrs["Cookie"] = cookie
@@ -1057,7 +1133,7 @@ class EmbedMasterExtractor {
 
                         Thread {
                             if (finished.get()) return@Thread
-                            val candidates = buildHeaderCandidates(capturedHdrs, targetOrigin, webViewUa)
+                            val candidates = buildHeaderCandidates(capturedHdrs, effOrigin, webViewUa)
                             val outcome = probeStreamBlocking(cleanUrl, candidates)
                             if (finished.get()) return@Thread
 
@@ -1076,8 +1152,16 @@ class EmbedMasterExtractor {
                                 )
                                 handler.post { finish(SniffAttempt(result = verified)) }
                             } else {
+                                val capturedTxt = capturedManifests[cleanUrl]
+                                if (!capturedTxt.isNullOrBlank()) {
+                                    val synth = verifyCapturedM3u8Text(cleanUrl, effOrigin, capturedTxt)
+                                    if (synth != null && !finished.get()) {
+                                        handler.post { finish(SniffAttempt(result = synth)) }
+                                        return@Thread
+                                    }
+                                }
                                 synchronized(probeFailures) {
-                                    if (probeFailures.size < 10) {
+                                    if (probeFailures.size < 12) {
                                         probeFailures.add("HTTP ${outcome.statusCode} -> ${cleanUrl.take(120)}")
                                     }
                                 }
@@ -1101,59 +1185,269 @@ class EmbedMasterExtractor {
 
                     val antiPopAndHookJs = """
                         (function(){
+                            var _emBr = null;
+                            try {
+                                _emBr = window.__emBridge || window.__emBrRef || null;
+                                if (_emBr) window.__emBrRef = _emBr;
+                            } catch(e){}
+                            var emEmit = function(kind, val) {
+                                var s = String(val === undefined || val === null ? '' : val);
+                                try {
+                                    var br = _emBr || window.__emBridge || window.__emBrRef;
+                                    if (br && typeof br.post === 'function') {
+                                        br.post(String(kind), s);
+                                        return;
+                                    }
+                                } catch(e){}
+                                try { console.log('EM_' + kind + ':' + s); } catch(e){}
+                            };
                             try {
                                 localStorage.setItem('shown_at', String(Date.now()));
                                 window.open = function(){ return {closed:false, focus:function(){}, close:function(){}, blur:function(){}}; };
                             } catch(e){}
                             try {
-                                document.querySelectorAll('a[target="_blank"]').forEach(function(el){
-                                    el.style.pointerEvents = 'none';
-                                    el.remove();
-                                });
+                                var anchors = document.querySelectorAll('a[target="_blank"]');
+                                for (var ai = 0; ai < anchors.length; ai++) {
+                                    anchors[ai].style.pointerEvents = 'none';
+                                }
                             } catch(e){}
                             if (!window.__emHooked) {
                                 window.__emHooked = true;
-                                var inspectText = function(txt) {
-                                    if (!txt || typeof txt !== 'string' || txt.length > 350000) return;
+                                window.__emBlobs = window.__emBlobs || {};
+                                var inspectText = function(txt, reqUrl, ct) {
+                                    if (!txt || typeof txt !== 'string' || txt.length > 1500000) return;
+                                    var trim = txt.replace(/^\uFEFF/, '').trim();
+                                    if (trim.indexOf('#EXTM3U') === 0 || (trim.length < 250000 && trim.indexOf('<MPD') !== -1)) {
+                                        if (reqUrl && /^https?:/i.test(reqUrl)) {
+                                            emEmit('MANIFEST', reqUrl + '\n' + trim.slice(0, 260000));
+                                            emEmit('STREAM', reqUrl);
+                                        }
+                                    }
                                     var m = txt.match(/https?:\/\/[^\s"'<>\\]+(?:\.m3u8|\.mpd|\.mp4|master\.txt|playlist\.txt)[^\s"'<>\\]*/gi);
                                     if (m) {
-                                        for (var i = 0; i < m.length && i < 8; i++) {
-                                            console.log('EM_HOOK_STREAM:' + m[i].replace(/\\\//g, '/'));
+                                        for (var i = 0; i < m.length && i < 10; i++) {
+                                            emEmit('STREAM', m[i].replace(/\\\//g, '/'));
                                         }
                                     }
                                     var sm = txt.match(/https?:\/\/[^\s"'<>\\]+\.(?:vtt|srt)[^\s"'<>\\]*/gi);
                                     if (sm) {
                                         for (var j = 0; j < sm.length && j < 10; j++) {
-                                            console.log('EM_HOOK_SUB:' + sm[j].replace(/\\\//g, '/'));
+                                            emEmit('SUB', sm[j].replace(/\\\//g, '/'));
                                         }
                                     }
                                 };
-                                var origFetch = window.fetch;
-                                if (origFetch) {
-                                    window.fetch = async function() {
-                                        var r = await origFetch.apply(this, arguments);
-                                        try { r.clone().text().then(inspectText).catch(function(){}); } catch(e){}
-                                        return r;
-                                    };
-                                }
-                                var origSend = XMLHttpRequest.prototype.send;
-                                XMLHttpRequest.prototype.send = function() {
-                                    this.addEventListener('load', function() {
-                                        try { inspectText(this.responseText); } catch(e){}
-                                    });
-                                    return origSend.apply(this, arguments);
+
+                                var patchHlsCtor = function(HlsCtor) {
+                                    if (!HlsCtor || HlsCtor.__emPatched) return HlsCtor;
+                                    try {
+                                        HlsCtor.__emPatched = true;
+                                        if (HlsCtor.prototype && typeof HlsCtor.prototype.loadSource === 'function' && !HlsCtor.prototype.loadSource.__emPatched) {
+                                            var origLoadSource = HlsCtor.prototype.loadSource;
+                                            HlsCtor.prototype.loadSource = function(src) {
+                                                try {
+                                                    var s = String(src || '');
+                                                    emEmit('LOG', 'Hls.loadSource:' + s.slice(0, 220));
+                                                    if (/^https?:/i.test(s)) {
+                                                        emEmit('STREAM', s);
+                                                    } else if (/^blob:/i.test(s) && window.__emBlobs && window.__emBlobs[s]) {
+                                                        emEmit('BLOB_M3U8', s + '\n' + window.__emBlobs[s]);
+                                                    }
+                                                } catch(e){}
+                                                return origLoadSource.apply(this, arguments);
+                                            };
+                                            HlsCtor.prototype.loadSource.__emPatched = true;
+                                        }
+                                        if (HlsCtor.prototype && typeof HlsCtor.prototype.attachMedia === 'function' && !HlsCtor.prototype.attachMedia.__emPatched) {
+                                            var origAttach = HlsCtor.prototype.attachMedia;
+                                            HlsCtor.prototype.attachMedia = function() {
+                                                try {
+                                                    if (this.url) emEmit('LOG', 'Hls.attach:' + String(this.url).slice(0, 200));
+                                                } catch(e){}
+                                                return origAttach.apply(this, arguments);
+                                            };
+                                            HlsCtor.prototype.attachMedia.__emPatched = true;
+                                        }
+                                    } catch(e){}
+                                    return HlsCtor;
                                 };
+
+                                if (window.Hls) {
+                                    patchHlsCtor(window.Hls);
+                                } else {
+                                    try {
+                                        var _hlsVal = undefined;
+                                        Object.defineProperty(window, 'Hls', {
+                                            configurable: true,
+                                            enumerable: true,
+                                            get: function() { return _hlsVal; },
+                                            set: function(v) { _hlsVal = patchHlsCtor(v); }
+                                        });
+                                    } catch(e){}
+                                }
+
+                                if (window.URL && typeof URL.createObjectURL === 'function' && !URL.createObjectURL.__emPatched) {
+                                    var origCreateObj = URL.createObjectURL;
+                                    var readBlobText = function(blob, cb) {
+                                        if (typeof blob.text === 'function') {
+                                            blob.text().then(cb).catch(function(){});
+                                            return;
+                                        }
+                                        try {
+                                            var fr = new FileReader();
+                                            fr.onload = function() { cb(typeof fr.result === 'string' ? fr.result : ''); };
+                                            fr.readAsText(blob);
+                                        } catch(e){}
+                                    };
+                                    URL.createObjectURL = function(obj) {
+                                        var resUrl = origCreateObj.apply(this, arguments);
+                                        try {
+                                            if (obj && typeof obj.size === 'number' && obj.size > 0 && obj.size < 1500000) {
+                                                var bType = String(obj.type || '');
+                                                if (!/^image\/|^font\/|^audio\//i.test(bType)) {
+                                                    readBlobText(obj, function(txt) {
+                                                        if (!txt) return;
+                                                        var head = txt.replace(/^\uFEFF/, '').trimStart();
+                                                        if (head.indexOf('#EXTM3U') === 0 || head.indexOf('<MPD') !== -1 || /mpegurl|dash/i.test(bType)) {
+                                                            window.__emBlobs[resUrl] = head;
+                                                            emEmit('LOG', 'BlobURL:' + resUrl + ' type=' + bType + ' len=' + head.length);
+                                                            emEmit('BLOB_M3U8', resUrl + '\n' + head);
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        } catch(e){}
+                                        return resUrl;
+                                    };
+                                    URL.createObjectURL.__emPatched = true;
+                                }
+
+                                var origFetch = window.fetch;
+                                if (origFetch && !origFetch.__emPatched) {
+                                    var wrappedFetch = function(input) {
+                                        var reqUrl = '';
+                                        try {
+                                            reqUrl = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
+                                        } catch(e){}
+                                        var p = origFetch.apply(this, arguments);
+                                        try {
+                                            if (p && typeof p.then === 'function') {
+                                                p.then(function(r) {
+                                                    try {
+                                                        if (!r) return;
+                                                        var finalU = r.url || reqUrl || '';
+                                                        var ct = '';
+                                                        try { ct = (r.headers && r.headers.get) ? (r.headers.get('content-type') || '') : ''; } catch(e){}
+                                                        var isApi = /ndjson|scrapemaster|\/api\/sources|\/api\//i.test(finalU + ' ' + ct);
+                                                        if (isApi && r.body && typeof r.body.getReader === 'function') {
+                                                            try {
+                                                                var cloneStream = r.clone();
+                                                                var reader = cloneStream.body.getReader();
+                                                                var dec = (typeof TextDecoder !== 'undefined') ? new TextDecoder('utf-8') : null;
+                                                                var acc = '';
+                                                                var lastEmittedLen = 0;
+                                                                var pump = function() {
+                                                                    reader.read().then(function(res) {
+                                                                        if (res && res.value && dec && acc.length < 65536) {
+                                                                            acc += dec.decode(res.value, {stream: !res.done});
+                                                                            inspectText(acc, finalU, ct);
+                                                                            if (acc.trim().length - lastEmittedLen >= 40) {
+                                                                                lastEmittedLen = acc.trim().length;
+                                                                                emEmit('API', finalU + '|' + acc.replace(/\s+/g, ' ').trim().slice(0, 320));
+                                                                            }
+                                                                        }
+                                                                        if (res && !res.done && acc.length < 65536) {
+                                                                            pump();
+                                                                        } else if (acc.trim()) {
+                                                                            emEmit('API', finalU + '|' + acc.replace(/\s+/g, ' ').trim().slice(0, 320));
+                                                                        }
+                                                                    }).catch(function(){});
+                                                                };
+                                                                pump();
+                                                                return;
+                                                            } catch(e){}
+                                                        }
+                                                        r.clone().text().then(function(txt) {
+                                                            if (isApi && txt) {
+                                                                emEmit('API', finalU + '|' + String(txt).replace(/\s+/g, ' ').trim().slice(0, 320));
+                                                            }
+                                                            inspectText(txt, finalU, ct);
+                                                        }).catch(function(){});
+                                                    } catch(e){}
+                                                }).catch(function(){});
+                                            }
+                                        } catch(e){}
+                                        return p;
+                                    };
+                                    wrappedFetch.__emPatched = true;
+                                    window.fetch = wrappedFetch;
+                                }
+
+                                if (window.XMLHttpRequest && XMLHttpRequest.prototype) {
+                                    var origOpen = XMLHttpRequest.prototype.open;
+                                    if (origOpen && !origOpen.__emPatched) {
+                                        XMLHttpRequest.prototype.open = function(method, url) {
+                                            try { this.__emUrl = String(url || ''); } catch(e){}
+                                            return origOpen.apply(this, arguments);
+                                        };
+                                        XMLHttpRequest.prototype.open.__emPatched = true;
+                                    }
+                                    var origSend = XMLHttpRequest.prototype.send;
+                                    if (origSend && !origSend.__emPatched) {
+                                        XMLHttpRequest.prototype.send = function() {
+                                            var xhr = this;
+                                            var apiSent = false;
+                                            var checkXhr = function(isFinal) {
+                                                try {
+                                                    if (xhr.responseType && xhr.responseType !== '' && xhr.responseType !== 'text') return;
+                                                    var txt = xhr.responseText || '';
+                                                    var u = xhr.responseURL || xhr.__emUrl || '';
+                                                    var ct = '';
+                                                    try { ct = xhr.getResponseHeader('content-type') || ''; } catch(e){}
+                                                    if ((isFinal || !apiSent) && txt.trim() && /ndjson|scrapemaster|\/api\/sources|\/api\//i.test(u + ' ' + ct)) {
+                                                        if (isFinal) apiSent = true;
+                                                        emEmit('API', u + '|' + txt.replace(/\s+/g, ' ').trim().slice(0, 320));
+                                                    }
+                                                    inspectText(txt, u, ct);
+                                                } catch(e){}
+                                            };
+                                            xhr.addEventListener('progress', function(){ checkXhr(false); });
+                                            xhr.addEventListener('load', function(){ checkXhr(true); });
+                                            return origSend.apply(this, arguments);
+                                        };
+                                        XMLHttpRequest.prototype.send.__emPatched = true;
+                                    }
+                                }
+
                                 window.addEventListener('message', function(ev) {
                                     try {
                                         if (ev && ev.data && typeof ev.data === 'object') {
-                                            inspectText(JSON.stringify(ev.data));
+                                            inspectText(JSON.stringify(ev.data), '', '');
                                         } else if (ev && typeof ev.data === 'string') {
-                                            inspectText(ev.data);
+                                            inspectText(ev.data, '', '');
                                         }
                                     } catch(e){}
                                 });
                             }
                             try {
+                                if (window.Hls && !window.Hls.__emPatched) {
+                                    try {
+                                        if (window.Hls.prototype && typeof window.Hls.prototype.loadSource === 'function') {
+                                            var oLs = window.Hls.prototype.loadSource;
+                                            window.Hls.prototype.loadSource = function(src) {
+                                                try {
+                                                    var s = String(src || '');
+                                                    emEmit('LOG', 'Hls.loadSource:' + s.slice(0, 220));
+                                                    if (/^https?:/i.test(s)) emEmit('STREAM', s);
+                                                    else if (/^blob:/i.test(s) && window.__emBlobs && window.__emBlobs[s]) {
+                                                        emEmit('BLOB_M3U8', s + '\n' + window.__emBlobs[s]);
+                                                    }
+                                                } catch(e){}
+                                                return oLs.apply(this, arguments);
+                                            };
+                                            window.Hls.__emPatched = true;
+                                        }
+                                    } catch(e){}
+                                }
                                 var titleLow = (document.title || '').toLowerCase();
                                 var bodyText = (document.body && document.body.innerText ? document.body.innerText : '').trim();
                                 var bodyLow = bodyText.toLowerCase();
@@ -1168,9 +1462,13 @@ class EmbedMasterExtractor {
                                 var t = (document.title || '').trim().slice(0, 40);
                                 var htmlLen = (document.documentElement && document.documentElement.innerHTML) ? document.documentElement.innerHTML.length : 0;
                                 var fCount = document.querySelectorAll('iframe').length;
+                                var v = document.querySelector('video');
                                 var vCount = document.querySelectorAll('video').length;
-                                var snippet = bodyText.replace(/\s+/g, ' ').slice(0, 70);
-                                console.log('EM_STATE:' + (isCf ? '1' : '0') + '|' + t + '|u=' + curUrl + '|len=' + htmlLen + '|f=' + fCount + '|v=' + vCount + '|txt=' + snippet);
+                                var vSrc = v ? (v.currentSrc || v.src || '') : '';
+                                var vErr = (v && v.error) ? v.error.code : 0;
+                                var hasHls = window.Hls ? 1 : 0;
+                                var snippet = bodyText.replace(/\s+/g, ' ').slice(0, 75);
+                                emEmit('STATE', (isCf ? '1' : '0') + '|' + t + '|u=' + curUrl + '|len=' + htmlLen + '|f=' + fCount + '|v=' + vCount + '|vs=' + (vSrc ? '1' : '0') + '|ve=' + vErr + '|hls=' + hasHls + '|txt=' + snippet);
                                 if (isCf) {
                                     var cb = document.querySelector('input[type="checkbox"]');
                                     if (cb) { try { cb.click(); } catch(e){} }
@@ -1183,23 +1481,24 @@ class EmbedMasterExtractor {
                                         for (var ri = 0; ri < entries.length; ri++) {
                                             var rn = entries[ri].name || '';
                                             if (/\.(m3u8|mpd|mp4|vtt|srt)(\?|$|#)|master\.txt|playlist\.txt/i.test(rn)) {
-                                                inspectText(rn);
+                                                inspectText(rn, '', '');
                                             }
                                         }
                                     }
                                 } catch(e){}
 
                                 var iframes = document.querySelectorAll('iframe');
-                                iframes.forEach(function(fr){
+                                for (var fi = 0; fi < iframes.length; fi++) {
+                                    var fr = iframes[fi];
                                     try {
                                         if (fr.src && fr.src.indexOf('http') === 0) {
-                                            console.log('EM_IFRAME:' + fr.src);
+                                            emEmit('IFRAME', fr.src);
                                         }
                                         if (fr.contentWindow) {
                                             fr.contentWindow.postMessage({ source: 'embedmaster_player_command', command: 'play' }, '*');
                                         }
                                     } catch(e){}
-                                });
+                                }
                                 try {
                                     window.postMessage({ source: 'embedmaster_player_command', command: 'play' }, '*');
                                 } catch(e){}
@@ -1210,7 +1509,7 @@ class EmbedMasterExtractor {
                                         if (obj && typeof obj.api === 'function') {
                                             var fileVal = obj.api('file');
                                             if (typeof fileVal === 'string' && fileVal.indexOf('http') !== -1) {
-                                                inspectText(fileVal);
+                                                inspectText(fileVal, '', '');
                                             }
                                             obj.api('play');
                                         }
@@ -1222,26 +1521,29 @@ class EmbedMasterExtractor {
                                     '#bigPlay', '.jw-icon-display', '.jw-display-icon-container', '.jw-bigplay',
                                     '.plyr__control--overlaid', '[data-plyr="play"]', '.vjs-big-play-button',
                                     '.art-state', 'button[aria-label*="Play" i]', '[class*="play-btn" i]',
-                                    '[class*="playButton" i]', '.play-button', '#play-button'
+                                    '[class*="playButton" i]', '.play-button', '#play-button',
+                                    '[data-action="play"]', '.em-play-btn', '#em-play'
                                 ];
                                 for (var k = 0; k < sels.length; k++) {
                                     var els = document.querySelectorAll(sels[k]);
                                     for (var j = 0; j < els.length; j++) { try { els[j].click(); } catch(e){} }
                                 }
 
-                                var v = document.querySelector('video');
                                 if (v) {
                                     if (v.currentSrc && v.currentSrc.indexOf('http') === 0) {
-                                        console.log('EM_HOOK_STREAM:' + v.currentSrc);
+                                        emEmit('STREAM', v.currentSrc);
+                                    } else if (v.currentSrc && v.currentSrc.indexOf('blob:') === 0) {
+                                        emEmit('LOG', 'video.currentSrc=' + v.currentSrc);
                                     }
                                     if (v.src && v.src.indexOf('http') === 0) {
-                                        console.log('EM_HOOK_STREAM:' + v.src);
+                                        emEmit('STREAM', v.src);
                                     }
-                                    document.querySelectorAll('video source').forEach(function(s){
-                                        if (s.src && s.src.indexOf('http') === 0) {
-                                            console.log('EM_HOOK_STREAM:' + s.src);
+                                    var vSources = document.querySelectorAll('video source');
+                                    for (var vsi = 0; vsi < vSources.length; vsi++) {
+                                        if (vSources[vsi].src && vSources[vsi].src.indexOf('http') === 0) {
+                                            emEmit('STREAM', vSources[vsi].src);
                                         }
-                                    });
+                                    }
                                     if (v.paused) {
                                         v.muted = true;
                                         var p = v.play();
@@ -1249,7 +1551,7 @@ class EmbedMasterExtractor {
                                     }
                                 } else if (iframes.length === 0 && bodyLow.length > 0 && bodyLow.length < 400) {
                                     if (bodyLow.indexOf('not found') !== -1 || bodyLow.indexOf('no sources') !== -1 || bodyLow.indexOf('unavailable') !== -1) {
-                                        console.log('EM_NOT_FOUND:' + bodyText.slice(0, 120));
+                                        emEmit('NOT_FOUND', bodyText.slice(0, 120));
                                     }
                                 }
                             } catch(e){}
@@ -1359,6 +1661,8 @@ class EmbedMasterExtractor {
 
                     var lastStateLog = ""
                     val loggedIframes = Collections.synchronizedSet(HashSet<String>())
+                    val loggedHooks = Collections.synchronizedSet(HashSet<String>())
+                    val loggedApis = Collections.synchronizedSet(HashSet<String>())
                     var tapLoopStarted = false
                     var taps = 0
                     fun tap() {
@@ -1379,6 +1683,134 @@ class EmbedMasterExtractor {
                         if (taps < 22) handler.postDelayed({ tap() }, 1_300)
                     }
 
+                    val hookPollRunnable = object : Runnable {
+                        override fun run() {
+                            if (finished.get()) return
+                            if (!cfShown) {
+                                runCatching { wv.evaluateJavascript(antiPopAndHookJs, null) }
+                            }
+                            handler.postDelayed(this, 1_100)
+                        }
+                    }
+
+                    fun handleBridgeMessage(kind: String, payload: String) {
+                        if (finished.get()) return
+                        when (kind) {
+                            "STATE" -> {
+                                val isCfNow = payload.startsWith("1|")
+                                val stateLine = payload.take(210)
+                                val coreState = payload.substringBefore("|txt=")
+                                if (coreState != lastStateLog) {
+                                    lastStateLog = coreState
+                                    EmbedMasterLog.logAndCopy("WV State", stateLine)
+                                }
+                                val htmlLen = Regex("""\|len=(\d+)""").find(payload)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+                                if (!isCfNow && htmlLen > 800 && !tapLoopStarted) {
+                                    tapLoopStarted = true
+                                    handler.postDelayed({ tap() }, 600)
+                                }
+                                if (payload.contains("u=chrome-error://", ignoreCase = true)) {
+                                    handler.postDelayed({ finish(SniffAttempt()) }, 500L)
+                                    return
+                                }
+                                if (isCfNow) {
+                                    if (!cfShown && cfPendingShowRunnable == null && act != null) {
+                                        val r = Runnable { openCfDialogIfNeeded() }
+                                        cfPendingShowRunnable = r
+                                        handler.postDelayed(r, 2_400L)
+                                    }
+                                } else {
+                                    val wasCfShown = cfShown
+                                    dismissCfDialogAndRestoreBg()
+                                    if (wasCfShown) {
+                                        resetTimeout(25_000L)
+                                        handler.postDelayed({ tap() }, 700)
+                                    }
+                                }
+                            }
+                            "IFRAME" -> {
+                                val iframeUrl = payload.trim()
+                                if (loggedIframes.add(iframeUrl)) {
+                                    EmbedMasterLog.logAndCopy("WV Iframe", iframeUrl.take(150))
+                                }
+                            }
+                            "NOT_FOUND" -> {
+                                EmbedMasterLog.logAndCopy("WV NotFound", payload)
+                                finish(SniffAttempt())
+                            }
+                            "STREAM" -> {
+                                val su = payload.trim()
+                                if (su.startsWith("http") && !segmentOrAssetRegex.containsMatchIn(su)) {
+                                    val effOrigin = currentOrigin.ifBlank { targetOrigin }
+                                    triggerProbe(su, mapOf("Referer" to "$effOrigin/", "Origin" to effOrigin), force = true)
+                                }
+                            }
+                            "SUB" -> {
+                                val subUrl = payload.trim()
+                                if (subUrl.startsWith("http") && !subUrl.contains("thumbnails.vtt", true)) {
+                                    capturedSubs.add(subUrl)
+                                }
+                            }
+                            "MANIFEST" -> {
+                                val idx = payload.indexOf('\n')
+                                if (idx > 0) {
+                                    val mUrl = payload.substring(0, idx).trim()
+                                    val mBody = payload.substring(idx + 1)
+                                    if (mUrl.startsWith("http") && mBody.isNotBlank()) {
+                                        capturedManifests[mUrl] = mBody
+                                    }
+                                }
+                            }
+                            "BLOB_M3U8" -> {
+                                val idx = payload.indexOf('\n')
+                                if (idx > 0) {
+                                    val blobUrl = payload.substring(0, idx).trim()
+                                    val mBody = payload.substring(idx + 1)
+                                    val preview = mBody.lines().take(6).joinToString(" | ").take(200)
+                                    if (loggedHooks.size < 25 && loggedHooks.add("BLOB:$blobUrl")) {
+                                        EmbedMasterLog.logAndCopy("WV Blob", "$blobUrl -> $preview")
+                                    }
+                                    val effOrigin = currentOrigin.ifBlank { targetOrigin }
+                                    val synthUrl = "$effOrigin/em-blob-${mBody.hashCode().toUInt()}.m3u8"
+                                    handler.postDelayed({
+                                        if (finished.get()) return@postDelayed
+                                        Thread {
+                                            if (finished.get()) return@Thread
+                                            val verified = verifyCapturedM3u8Text(synthUrl, effOrigin, mBody)
+                                            if (verified != null && !finished.get()) {
+                                                handler.post { finish(SniffAttempt(result = verified)) }
+                                            }
+                                        }.apply { isDaemon = true }.start()
+                                    }, 1_400L)
+                                }
+                            }
+                            "API" -> {
+                                val key = payload.take(180)
+                                if (loggedApis.size < 12 && loggedApis.add(key)) {
+                                    EmbedMasterLog.logAndCopy("WV API", payload.take(260))
+                                }
+                            }
+                            "LOG" -> {
+                                val key = payload.take(160)
+                                if (loggedHooks.size < 25 && loggedHooks.add(key)) {
+                                    EmbedMasterLog.logAndCopy("WV Hook", payload.take(220))
+                                }
+                            }
+                        }
+                    }
+
+                    wv.addJavascriptInterface(
+                        object {
+                            @JavascriptInterface
+                            fun post(type: String?, payload: String?) {
+                                val k = type ?: return
+                                val v = payload ?: ""
+                                handler.post { handleBridgeMessage(k, v) }
+                            }
+                        },
+                        "__emBridge"
+                    )
+
                     wv.webChromeClient = object : WebChromeClient() {
                         override fun onCreateWindow(
                             view: WebView?,
@@ -1391,65 +1823,38 @@ class EmbedMasterExtractor {
                             val msg = consoleMessage?.message() ?: return super.onConsoleMessage(consoleMessage)
                             when {
                                 msg.startsWith("EM_STATE:") -> {
-                                    val payload = msg.removePrefix("EM_STATE:")
-                                    val isCfNow = payload.startsWith("1|")
-                                    val stateLine = payload.take(180)
-                                    val coreState = payload.substringBefore("|txt=")
-                                    if (coreState != lastStateLog) {
-                                        lastStateLog = coreState
-                                        EmbedMasterLog.logAndCopy("WV State", stateLine)
-                                    }
-                                    if (payload.contains("u=chrome-error://", ignoreCase = true)) {
-                                        handler.postDelayed({ finish(SniffAttempt()) }, 500L)
-                                        return true
-                                    }
-                                    if (isCfNow) {
-                                        if (!cfShown && cfPendingShowRunnable == null && act != null) {
-                                            val r = Runnable { openCfDialogIfNeeded() }
-                                            cfPendingShowRunnable = r
-                                            handler.postDelayed(r, 2_400L)
-                                        }
-                                    } else {
-                                        val wasCfShown = cfShown
-                                        dismissCfDialogAndRestoreBg()
-                                        if (wasCfShown) {
-                                            resetTimeout(25_000L)
-                                            handler.postDelayed({ tap() }, 700)
-                                        }
-                                    }
+                                    handleBridgeMessage("STATE", msg.removePrefix("EM_STATE:"))
                                     return true
                                 }
                                 msg.startsWith("EM_IFRAME:") -> {
-                                    val iframeUrl = msg.removePrefix("EM_IFRAME:").trim()
-                                    if (loggedIframes.add(iframeUrl)) {
-                                        EmbedMasterLog.logAndCopy("WV Iframe", iframeUrl.take(150))
-                                    }
+                                    handleBridgeMessage("IFRAME", msg.removePrefix("EM_IFRAME:"))
                                     return true
                                 }
                                 msg.startsWith("EM_NOT_FOUND:") -> {
-                                    EmbedMasterLog.logAndCopy("WV NotFound", msg.removePrefix("EM_NOT_FOUND:"))
-                                    handler.post { finish(SniffAttempt()) }
+                                    handleBridgeMessage("NOT_FOUND", msg.removePrefix("EM_NOT_FOUND:"))
                                     return true
                                 }
-                                msg.startsWith("EM_HOOK_STREAM:") -> {
-                                    val su = msg.removePrefix("EM_HOOK_STREAM:").trim()
-                                    if (su.startsWith("http") && !segmentOrAssetRegex.containsMatchIn(su)) {
-                                        triggerProbe(su, mapOf("Referer" to "$targetOrigin/", "Origin" to targetOrigin))
-                                    }
+                                msg.startsWith("EM_STREAM:") -> {
+                                    handleBridgeMessage("STREAM", msg.removePrefix("EM_STREAM:"))
                                     return true
                                 }
-                                msg.startsWith("EM_HOOK_SUB:") -> {
-                                    val subUrl = msg.removePrefix("EM_HOOK_SUB:").trim()
-                                    if (subUrl.startsWith("http") && !subUrl.contains("thumbnails.vtt", true)) {
-                                        capturedSubs.add(subUrl)
-                                    }
+                                msg.startsWith("EM_SUB:") -> {
+                                    handleBridgeMessage("SUB", msg.removePrefix("EM_SUB:"))
+                                    return true
+                                }
+                                msg.startsWith("EM_API:") -> {
+                                    handleBridgeMessage("API", msg.removePrefix("EM_API:"))
+                                    return true
+                                }
+                                msg.startsWith("EM_LOG:") -> {
+                                    handleBridgeMessage("LOG", msg.removePrefix("EM_LOG:"))
                                     return true
                                 }
                             }
                             if (consoleMessage.messageLevel() == ConsoleMessage.MessageLevel.ERROR &&
-                                msg.contains("embedmaster", ignoreCase = true)
+                                (msg.contains("embedmaster", true) || msg.contains("embdmstr", true) || msg.contains("scrapemaster", true))
                             ) {
-                                EmbedMasterLog.logAndCopy("WV ConsoleErr", msg.take(160))
+                                EmbedMasterLog.logAndCopy("WV ConsoleErr", msg.take(180))
                             }
                             return super.onConsoleMessage(consoleMessage)
                         }
@@ -1468,9 +1873,17 @@ class EmbedMasterExtractor {
                                 return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                             }
 
-                            val isNoise = segmentOrAssetRegex.containsMatchIn(u)
-                            if (!isNoise && seenRequests.size < 100) {
-                                seenRequests.add(u.take(200))
+                            val reqHdrs = request.requestHeaders
+                            if (!reqHdrs.isNullOrEmpty() && !segmentOrAssetRegex.containsMatchIn(u) && !jsAssetRegex.containsMatchIn(u)) {
+                                if (recentReqHeaders.size > 240) recentReqHeaders.clear()
+                                recentReqHeaders[u] = reqHdrs
+                            }
+
+                            val isFontOrNoise = segmentOrAssetRegex.containsMatchIn(u) ||
+                                u.contains("fonts.googleapis.com", ignoreCase = true) ||
+                                u.contains("fonts.gstatic.com", ignoreCase = true)
+                            if (!isFontOrNoise && seenRequests.size < 120) {
+                                seenRequests.add(u.take(220))
                             }
 
                             if (subRegex.containsMatchIn(u) && !u.contains("thumbnails.vtt", true)) {
@@ -1482,7 +1895,7 @@ class EmbedMasterExtractor {
                                 !segmentOrAssetRegex.containsMatchIn(u) &&
                                 !jsAssetRegex.containsMatchIn(u)
                             ) {
-                                triggerProbe(u, request.requestHeaders ?: emptyMap())
+                                triggerProbe(u, reqHdrs ?: emptyMap())
                             }
                             return null
                         }
@@ -1498,11 +1911,20 @@ class EmbedMasterExtractor {
                             if (request.isForMainFrame) {
                                 val allowMain = u.contains("embedmaster.link", ignoreCase = true) ||
                                     u.contains("embedmaster.com", ignoreCase = true) ||
+                                    u.contains("embdmstrplayer.com", ignoreCase = true) ||
+                                    u.contains("embdmstr.", ignoreCase = true) ||
+                                    u.contains("scrapemaster.net", ignoreCase = true) ||
                                     (targetHost.isNotBlank() && u.contains(targetHost, ignoreCase = true)) ||
                                     u.contains("challenges.cloudflare.com", ignoreCase = true)
-                                if (allowMain) return false
+                                if (allowMain) {
+                                    currentPageUrl = u
+                                    extractOrigin(u).takeIf { it.startsWith("http") }?.let { currentOrigin = it }
+                                    return false
+                                }
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && request.isRedirect) {
                                     EmbedMasterLog.logAndCopy("WV Redirect", u.take(150))
+                                    currentPageUrl = u
+                                    extractOrigin(u).takeIf { it.startsWith("http") }?.let { currentOrigin = it }
                                     return false
                                 }
                                 EmbedMasterLog.logAndCopy("WV BlockNav", u.take(150))
@@ -1520,10 +1942,10 @@ class EmbedMasterExtractor {
                             val code = errorResponse?.statusCode ?: 0
                             val reqU = request?.url?.toString().orEmpty()
                             val isMain = request?.isForMainFrame == true
-                            if (isMain || reqU.contains("embedmaster", true) || reqU.contains("cloudflare", true)) {
+                            if (isMain || reqU.contains("embedmaster", true) || reqU.contains("embdmstr", true) || reqU.contains("scrapemaster", true) || reqU.contains("cloudflare", true)) {
                                 EmbedMasterLog.logAndCopy("WV HTTP", "${if (isMain) "MAIN" else "SUB"} $code -> ${reqU.take(120)}")
                             }
-                            if (isMain && code == 403 && reqU.contains("embedmaster", ignoreCase = true) && !cfShown && cfPendingShowRunnable == null && act != null) {
+                            if (isMain && code == 403 && (reqU.contains("embedmaster", true) || reqU.contains("embdmstr", true)) && !cfShown && cfPendingShowRunnable == null && act != null) {
                                 val r = Runnable { openCfDialogIfNeeded() }
                                 cfPendingShowRunnable = r
                                 handler.postDelayed(r, 2_400L)
@@ -1569,7 +1991,8 @@ class EmbedMasterExtractor {
                                 "err=${error?.primaryError} url=${error?.url?.take(120)}"
                             )
                             sslHandler?.cancel()
-                            if (error?.url?.contains("embedmaster", ignoreCase = true) == true) {
+                            val errU = error?.url.orEmpty()
+                            if (errU.contains("embedmaster", true) || errU.contains("embdmstr", true)) {
                                 handler.postDelayed({ finish(SniffAttempt()) }, 300L)
                             }
                         }
@@ -1585,6 +2008,10 @@ class EmbedMasterExtractor {
                         }
 
                         override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                            if (!url.isNullOrBlank() && url.startsWith("http", ignoreCase = true)) {
+                                currentPageUrl = url
+                                extractOrigin(url).takeIf { it.startsWith("http") }?.let { currentOrigin = it }
+                            }
                             try {
                                 wv.evaluateJavascript(antiPopAndHookJs, null)
                             } catch (_: Exception) { }
@@ -1618,6 +2045,7 @@ class EmbedMasterExtractor {
                     }
 
                     resetTimeout(timeoutMs)
+                    handler.postDelayed(hookPollRunnable, 1_200L)
                     if (!refererUrl.isNullOrBlank()) {
                         wv.loadUrl(pageUrl, mapOf("Referer" to refererUrl))
                     } else {
@@ -1811,7 +2239,10 @@ class EmbedMasterExtractor {
             }
 
             if (sniffed == null) {
-                val sampleReqs = seenReqs.distinct().take(15).joinToString("\n")
+                val distinctReqs = seenReqs.distinct()
+                val nonJsReqs = distinctReqs.filterNot { it.contains(".js", ignoreCase = true) || it.contains(".css", ignoreCase = true) }
+                val prioritized = (nonJsReqs + distinctReqs).distinct().take(30)
+                val sampleReqs = prioritized.joinToString("\n")
                 val failInfo = if (probeFailures.isNotEmpty()) "\nProbe dead:\n${probeFailures.joinToString("\n")}" else ""
                 val msgPrefix = if (cancelledByUser) "Người dùng đã hủy xác minh Cloudflare" else "Không tìm thấy luồng sống từ embedmaster.link (${seenReqs.size} reqs)"
                 EmbedMasterLog.logAndCopy(
