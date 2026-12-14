@@ -43,7 +43,7 @@ subprojects {
 
     android {
         // ⚠️ Thay đổi namespace cho khớp với package của plugin
-        namespace = "com.lagradost.mephimchill"
+        namespace = "com.lagradost"
         defaultConfig {
             minSdk = 21
             compileSdkVersion(33)
