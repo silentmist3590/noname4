@@ -5,13 +5,12 @@ import android.content.ClipboardManager
 import android.content.Context
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.CommonActivity
-import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
-import com.lagradost.cloudstream3.plugins.Plugin
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import org.jsoup.nodes.Document
+import java.net.URLEncoder
 
 /* ================= AUTO CLIPBOARD ERROR LOGGER ================= */
 private object VegaLog {
@@ -27,13 +26,7 @@ private object VegaLog {
 }
 /* =============================================================== */
 
-@CloudstreamPlugin
-class VegaPlugin : Plugin() {
-    override fun load(context: Context) {
-        CloudflareHelper.appContext = context.applicationContext
-        registerMainAPI(VegaProvider())
-    }
-}
+// ✅ ĐÃ XÓA CLASS VegaPlugin KHỎI ĐÂY (Nó đã nằm trong VegaPlugin.kt)
 
 class VegaProvider : MainAPI() {
     override var mainUrl = "https://vegamoviee.co.in"
@@ -49,19 +42,17 @@ class VegaProvider : MainAPI() {
         "$mainUrl/dual-audio/page/%d/" to "Dual Audio"
     )
 
-    // Hàm fetch thông minh: HTTP nhanh -> Nếu bị chặn thì dùng WebView
     private suspend fun fetchWithCFBypass(url: String): Document? {
-        // 1. Fast path: Thử request thường với cookie đã lưu
         if (!CloudflareHelper.getCookies().isNullOrBlank()) {
             val fast = runCatching {
                 app.get(url, headers = CloudflareHelper.headersOf(mainUrl), timeout = 15).text
             }.getOrNull()
+            // ✅ Giờ đây có thể gọi CloudflareHelper.isBlockPage mà không bị lỗi private
             if (fast != null && fast.length > 1500 && !CloudflareHelper.isBlockPage(fast)) {
                 return org.jsoup.Jsoup.parse(fast, url)
             }
         }
 
-        // 2. Slow path: Bị chặn, mở WebView ẩn để vượt Cloudflare
         VegaLog.e("Fetch", "Cloudflare detected, switching to WebView for: $url")
         return CloudflareHelper.webViewFetch(url, mainUrl)
     }
@@ -135,7 +126,7 @@ class VegaProvider : MainAPI() {
 
     override suspend fun search(query: String): List<SearchResponse> {
         return try {
-            val encoded = java.net.URLEncoder.encode(query, "UTF-8")
+            val encoded = URLEncoder.encode(query, "UTF-8")
             val doc = fetchWithCFBypass("$mainUrl/?s=$encoded") ?: return emptyList()
             parseList(doc)
         } catch (e: Exception) {
@@ -208,7 +199,6 @@ class VegaProvider : MainAPI() {
 
             val videoHeaders = CloudflareHelper.headersOf(mainUrl)
 
-            // 1. Tìm Iframe trực tiếp
             doc.select("iframe").forEach { iframe ->
                 val src = iframe.attr("abs:src").ifBlank { iframe.attr("abs:data-src") }
                 if (src.isNotBlank() && src.startsWith("http")) {
@@ -218,7 +208,6 @@ class VegaProvider : MainAPI() {
                 }
             }
 
-            // 2. Quét JavaScript tìm M3U8/MP4
             val jsContent = doc.select("script").joinToString("\n") { it.data() }
             
             Regex("""(https?://[^"'\s]+?\.m3u8[^"'\s]*)""").findAll(jsContent).forEach { match ->
@@ -231,7 +220,6 @@ class VegaProvider : MainAPI() {
                 emitted = true
             }
 
-            // 3. Quét link trong vùng nội dung
             doc.select(".entry-content a, .server a, .btn-play, [data-iframe], [data-link]").forEach { a ->
                 val href = a.attr("abs:href").ifBlank { 
                     a.attr("data-iframe").ifBlank { a.attr("data-link") } 
