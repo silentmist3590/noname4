@@ -1,6 +1,7 @@
 include(":Vrock")
 include(":EmbedMaster")
 include(":Motphim")
+include(":Vega")
 
 
 pluginManagement {
