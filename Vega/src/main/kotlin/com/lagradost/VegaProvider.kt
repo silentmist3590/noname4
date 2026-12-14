@@ -12,29 +12,24 @@ import com.lagradost.cloudstream3.utils.newExtractorLink
 import org.jsoup.nodes.Document
 import java.net.URLEncoder
 
-/* ================= AUTO CLIPBOARD ERROR LOGGER (ĐÃ GIA CỐ) ================= */
+/* ================= AUTO CLIPBOARD ERROR LOGGER ================= */
 private object VegaLog {
     fun e(tag: String, msg: String, throwable: Throwable? = null) {
         val fullMsg = if (throwable != null) "[$tag] $msg ➔ ${throwable.message}" else "[$tag] $msg"
-        
-        // 1. Luôn ghi ra Logcat (adb logcat -s VegaPlugin) để đảm bảo có dấu vết
         android.util.Log.e("VegaPlugin", fullMsg)
         
-        // 2. Cố gắng copy vào clipboard
-        try {
+        runCatching {
             val ctx = CommonActivity.activity ?: run {
-                android.util.Log.w("VegaPlugin", "CommonActivity.activity is null, cannot copy to clipboard")
-                return
+                android.util.Log.w("VegaPlugin", "Context is null, cannot copy to clipboard")
+                return@runCatching
             }
             val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             clipboard.setPrimaryClip(ClipData.newPlainText("VegaPlugin_ErrorLog", fullMsg))
-            android.util.Log.d("VegaPlugin", "✅ Successfully copied to clipboard: $fullMsg")
-        } catch (e: Exception) {
-            android.util.Log.e("VegaPlugin", "❌ Clipboard copy failed: ${e.message}")
+            android.util.Log.d("VegaPlugin", "✅ Copied to clipboard: $fullMsg")
         }
     }
 }
-/* ============================================================================ */
+/* =============================================================== */
 
 class VegaProvider : MainAPI() {
     override var mainUrl = "https://vegamoviee.co.in"
@@ -42,6 +37,9 @@ class VegaProvider : MainAPI() {
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
     override var lang = "en"
     override val hasMainPage = true
+
+    // ✅ THÊM USER-AGENT THẬT ĐỂ TRÁNH BỊ CHẶN/TIMEOUT
+    private val headers = mapOf("User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 
     override val mainPage = mainPageOf(
         "$mainUrl/" to "Recent Updates",
@@ -58,13 +56,15 @@ class VegaProvider : MainAPI() {
                 val baseUrl = request.data.trimEnd('/')
                 "$baseUrl/page/$page/"
             }
-            val doc = app.get(url).document
-            val items = parseList(doc)
             
-            if (items.isEmpty()) {
-                VegaLog.e("getMainPage", "Parsed 0 items for URL: $url")
+            // ✅ TĂNG TIMEOUT VÀ DÙNG HEADERS ĐỂ TRÁNH BỊ CHẶN
+            val doc = app.get(url, headers = headers, timeout = 30).document
+            
+            if (doc.text().contains("cloudflare", true) || doc.text().contains("attention required", true)) {
+                VegaLog.e("getMainPage", "Blocked by Cloudflare at: $url")
             }
             
+            val items = parseList(doc)
             newHomePageResponse(request.name, items, hasNext = items.isNotEmpty())
         } catch (e: Exception) {
             VegaLog.e("getMainPage", "Failed to load ${request.name} page $page", e)
@@ -76,30 +76,36 @@ class VegaProvider : MainAPI() {
         val items = mutableListOf<SearchResponse>()
         val seenUrls = HashSet<String>()
 
-        // CHIẾN LƯỢC QUÉT RỘNG: Tìm TẤT CẢ thẻ <a> trên trang
         doc.select("a").forEach { a ->
             val href = a.attr("abs:href")
-            
-            // Lọc 1: Phải là link bài viết (.html hoặc /id-)
             if (href.isBlank() || href == mainUrl || seenUrls.contains(href)) return@forEach
             if (!href.contains(Regex("""/\d+-""")) && !href.endsWith(".html")) return@forEach
-            
-            // Lọc 2: Loại bỏ các link điều hướng (pagination, category, tag)
             if (href.contains(Regex("""/page/|/category/|/tag/|join-telegram""", RegexOption.IGNORE_CASE))) return@forEach
 
-            // Lọc 3: Phải có ảnh (đặc trưng của item phim)
+            // ✅ CẢI TIẾN: Lấy ảnh từ nhiều nguồn (img src, data-src, hoặc background-image trong style)
             val img = a.selectFirst("img")
-            if (img == null) return@forEach
+            val style = a.attr("style")
+            
+            var poster = ""
+            if (img != null) {
+                poster = img.absUrl("src").ifBlank { img.absUrl("data-src") }.ifBlank { img.absUrl("data-original") }
+            } else if (style.contains("background-image", true)) {
+                // Fallback cho trường hợp ảnh nằm trong style="background-image: url('...')"
+                val urlMatch = Regex("""url\(['"]?([^'"]+)['"]?\)""").find(style)
+                if (urlMatch != null) {
+                    poster = urlMatch.groupValues[1]
+                    if (!poster.startsWith("http")) poster = "$mainUrl$poster"
+                }
+            }
 
-            // Lấy tiêu đề
+            // ✅ LOẠI BỎ ITEM KHÔNG CÓ ẢNH HỢP LỆ ĐỂ TRÁNH LỖI COIL NULL
+            if (poster.isBlank() || !poster.startsWith("http")) return@forEach
+
             val title = a.attr("title").trim().ifBlank { 
                 a.selectFirst("h2, h3, h4, .title, .movie-title")?.text()?.trim() ?: a.text().trim() 
             }
-            
-            // Lọc 4: Tiêu đề phải đủ dài để loại bỏ các link "Next", "Previous", "1", "2"
             if (title.isBlank() || title.length < 8) return@forEach
 
-            val poster = img.absUrl("src").ifBlank { img.absUrl("data-src") }.ifBlank { img.absUrl("data-original") }
             val year = Regex("""\b(19|20)\d{2}\b""").find(title)?.value?.toIntOrNull()
             val isTv = title.contains(Regex("""Season|Episode|S\d{2}|Web Series""", RegexOption.IGNORE_CASE)) || href.contains("web-series")
 
@@ -123,7 +129,7 @@ class VegaProvider : MainAPI() {
     override suspend fun search(query: String): List<SearchResponse> {
         return try {
             val encoded = URLEncoder.encode(query, "UTF-8")
-            val doc = app.get("$mainUrl/?s=$encoded").document
+            val doc = app.get("$mainUrl/?s=$encoded", headers = headers, timeout = 30).document
             parseList(doc)
         } catch (e: Exception) {
             VegaLog.e("search", "Search failed for query: $query", e)
@@ -133,7 +139,7 @@ class VegaProvider : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse? {
         return try {
-            val doc = app.get(url).document
+            val doc = app.get(url, headers = headers, timeout = 30).document
             val title = doc.selectFirst("h1, .entry-title, .movie-title")?.text()?.trim() ?: return null
             
             val poster = doc.selectFirst("meta[property=og:image]")?.attr("content")
@@ -190,8 +196,14 @@ class VegaProvider : MainAPI() {
     ): Boolean {
         return try {
             var emitted = false
-            val doc = app.get(data).document
+            
+            // ✅ TĂNG TIMEOUT CHO TRANG CHI TIẾT ĐỂ TRÁNH LỖI 3003 DO TIMEOUT
+            val doc = app.get(data, headers = headers, timeout = 30).document
             val html = doc.html()
+
+            if (html.length < 1000) {
+                VegaLog.e("loadLinks", "HTML too short, likely blocked or redirected. Length: ${html.length}")
+            }
 
             // 1. Tìm Iframe trực tiếp
             doc.select("iframe").forEach { iframe ->
@@ -215,8 +227,7 @@ class VegaProvider : MainAPI() {
                 emitted = true
             }
 
-            // 3. Quét TẤT CẢ link trong vùng nội dung chính (.entry-content)
-            // Đây là nơi các site thường giấu link player hoặc AJAX endpoint
+            // 3. Quét link trong vùng nội dung
             doc.select(".entry-content a, .server a, .btn-play, [data-iframe], [data-link]").forEach { a ->
                 val href = a.attr("abs:href").ifBlank { 
                     a.attr("data-iframe").ifBlank { a.attr("data-link") } 
@@ -224,7 +235,6 @@ class VegaProvider : MainAPI() {
                 val text = a.text().trim()
                 
                 if (href.isNotBlank() && href.startsWith("http") && href != mainUrl) {
-                    // Bỏ qua các link rõ ràng là trang tổng hợp download để tránh lỗi 3003
                     if (!text.contains("download", true) && !href.contains(Regex("""neodrive|shrinkme|links/""", RegexOption.IGNORE_CASE))) {
                         if (loadExtractor(href, mainUrl, subtitleCallback, callback)) {
                             emitted = true
@@ -234,7 +244,6 @@ class VegaProvider : MainAPI() {
             }
 
             if (!emitted) {
-                // GỌI LOG Ở ĐÂY ĐỂ ĐẢM BẢO NÓ CHẠY
                 VegaLog.e("loadLinks", "No links emitted for: $data", Exception("No embed player or m3u8 found in HTML/JS"))
             }
             
