@@ -16,19 +16,19 @@ apply(plugin = "com.lagradost.cloudstream3.gradle")
 
 version = PLUGIN_VERSION_NAME
 
-// ===== Metadata plugin hiển thị trong CloudStream =====
-extensions.configure<CloudstreamExtension>("cloudstream") {
+// ===== CloudStream 扩展：使用简写，不要用 extensions.configure =====
+cloudstream {
     setRepo(System.getenv("GITHUB_REPOSITORY") ?: "silentmist3590/noname4")
-    authors = listOf("silentmist3590")          // ✅ Thuộc tính, không phải setAuthors()
+    authors = listOf("silentmist3590")
     description = "Plugin Mê Phim Chill - Xem phim online Việt Nam"
-    status = 1                                   // 1 = Working, 2 = Testing, 3 = Broken
-    language = "vi"                              // ✅ Thuộc tính, không phải setLanguage()
+    status = 1
+    language = "vi"
     version = PLUGIN_VERSION
 }
 
-// ===== Cấu hình Android =====
-extensions.configure<BaseExtension>("android") {
-    namespace = "com.lagradost"   // khớp với package trong source
+// ===== Android 扩展 =====
+android {
+    namespace = "com.lagradost"
     defaultConfig {
         minSdk = 21
         compileSdkVersion(33)
@@ -38,7 +38,6 @@ extensions.configure<BaseExtension>("android") {
         sourceCompatibility = JavaVersion.VERSION_1_8
         targetCompatibility = JavaVersion.VERSION_1_8
     }
-    // ✅ Chuyển từ kotlinOptions sang compilerOptions (Kotlin 2.0+)
     tasks.withType<KotlinCompile>().configureEach {
         compilerOptions {
             jvmTarget.set(JvmTarget.JVM_1_8)
@@ -53,7 +52,7 @@ extensions.configure<BaseExtension>("android") {
     }
 }
 
-// ===== Dependencies =====
+// ===== Dependencies：必须在顶层，不能放进 cloudstream { } 里 =====
 dependencies {
     val apk by configurations
     val implementation by configurations
