@@ -62,15 +62,23 @@ class VegaProvider : MainAPI() {
         val items = mutableListOf<SearchResponse>()
         val seenUrls = HashSet<String>()
 
-        doc.select("a").forEach { a ->
+        // Quét các container chứa bài viết
+        val containers = doc.select("article, .post, .movie-item, .flw-item, .item, .recent-movie, .col-item, .box, .post-item")
+        val elementsToScan = if (containers.isNotEmpty()) containers else doc.select("h2 a, h3 a, h4 a, .title a, .movie-title a")
+
+        elementsToScan.forEach { element ->
+            val a = if (element.tagName() == "a") element else element.selectFirst("a[href]") ?: return@forEach
             val href = a.attr("abs:href")
+            
             if (href.isBlank() || href == mainUrl || seenUrls.contains(href)) return@forEach
             if (!href.contains(Regex("""/\d+-""")) && !href.endsWith(".html")) return@forEach
 
-            val img = a.selectFirst("img") ?: a.selectFirst("source")?.parent()
+            val img = element.selectFirst("img") ?: a.selectFirst("img")
             if (img == null) return@forEach
 
-            val title = a.attr("title").trim().ifBlank { a.text().trim() }
+            val title = a.attr("title").trim().ifBlank { 
+                element.selectFirst("h2, h3, h4, .title, .movie-title")?.text()?.trim() ?: a.text().trim() 
+            }
             if (title.isBlank() || title.length < 5) return@forEach
 
             val poster = img.absUrl("src").ifBlank { img.absUrl("data-src") }.ifBlank { img.absUrl("data-original") }
@@ -125,10 +133,11 @@ class VegaProvider : MainAPI() {
                 val eps = mutableListOf<Episode>()
                 val seen = HashSet<String>()
                 
-                doc.select("a").forEach { a ->
+                // Đối với phim bộ, cố gắng tìm các tập trong nội dung bài viết
+                doc.select(".entry-content a").forEach { a ->
                     val epUrl = a.attr("abs:href")
                     val epName = a.text().trim()
-                    if (epUrl.isNotBlank() && seen.add(epUrl) && epName.contains(Regex("""\d+p|Download|Server""", RegexOption.IGNORE_CASE))) {
+                    if (epUrl.isNotBlank() && seen.add(epUrl) && epName.contains(Regex("""\d+p|Download|Server|Episode""", RegexOption.IGNORE_CASE))) {
                         eps.add(newEpisode(epUrl) {
                             this.name = epName.ifBlank { "Episode ${eps.size + 1}" }
                             this.episode = Regex("""(\d+)""").find(epName)?.groupValues?.get(1)?.toIntOrNull() ?: (eps.size + 1)
@@ -165,8 +174,11 @@ class VegaProvider : MainAPI() {
         return try {
             var emitted = false
             val doc = app.get(data).document
+            val html = doc.html()
 
-            // 1. ƯU TIÊN HÀNG ĐẦU: Tìm iframe (thường chứa link player trực tiếp)
+            // ==========================================
+            // CHIẾN LƯỢC 1: Tìm trực tiếp Iframe (Embed Player)
+            // ==========================================
             doc.select("iframe").forEach { iframe ->
                 val src = iframe.attr("abs:src").ifBlank { iframe.attr("abs:data-src") }
                 if (src.isNotBlank() && src.startsWith("http")) {
@@ -176,67 +188,88 @@ class VegaProvider : MainAPI() {
                 }
             }
 
-            // 2. XỬ LÝ LINK DOWNLOAD/SERVER
-            doc.select("a").forEach { a ->
-                val text = a.text().trim()
-                val href = a.attr("abs:href")
-                
-                if (href.isNotBlank() && text.contains(Regex("""\d+p|Download|Server|Watch""", RegexOption.IGNORE_CASE))) {
-                    
-                    // Bước A: Thử loadExtractor mặc định trước
-                    val extracted = runCatching { loadExtractor(href, mainUrl, subtitleCallback, callback) }.getOrDefault(false)
-                    
-                    if (extracted) {
+            // ==========================================
+            // CHIẾN LƯỢC 2: Quét JavaScript để tìm link M3U8/MP4 trực tiếp
+            // (Nhiều trang nhúng biến JS chứa link player như hetka452fer.com)
+            // ==========================================
+            val scripts = doc.select("script")
+            val jsContent = scripts.joinToString("\n") { it.data() }
+
+            // Regex tìm link m3u8
+            Regex("""(https?://[^"'\s]+?\.m3u8[^"'\s]*)""").findAll(jsContent).forEach { match ->
+                val url = match.groupValues[1].replace("\\", "")
+                callback(newExtractorLink(name, "Direct M3U8", url, ExtractorLinkType.M3U8) {
+                    referer = mainUrl
+                    quality = 1080
+                })
+                emitted = true
+            }
+
+            // Regex tìm link mp4/mkv
+            Regex("""(https?://[^"'\s]+?\.(?:mp4|mkv)[^"'\s]*)""").findAll(jsContent).forEach { match ->
+                val url = match.groupValues[1].replace("\\", "")
+                callback(newExtractorLink(name, "Direct Video", url, ExtractorLinkType.VIDEO) {
+                    referer = mainUrl
+                    quality = 1080
+                })
+                emitted = true
+            }
+
+            // Regex tìm các biến khởi tạo player phổ biến (file: "...", source: "...")
+            Regex("""(?:file|source|src)\s*:\s*["'](https?://[^"']+)["']""").findAll(jsContent).forEach { match ->
+                val url = match.groupValues[1]
+                if (url.contains(Regex("""\.(m3u8|mp4|mkv)""", RegexOption.IGNORE_CASE))) {
+                    callback(newExtractorLink(name, "Player Source", url, ExtractorLinkType.VIDEO) {
+                        referer = mainUrl
+                        quality = 1080
+                    })
+                    emitted = true
+                } else {
+                    // Nếu là link player trung gian, đưa vào loadExtractor
+                    if (loadExtractor(url, mainUrl, subtitleCallback, callback)) {
                         emitted = true
-                    } else {
-                        // Bước B: BYPASS SHORTENER (Chống lỗi 3003)
-                        if (href.contains(Regex("""(neodrive|links/|short|link|go)""", RegexOption.IGNORE_CASE))) {
-                            runCatching {
-                                val response = app.get(href, allowRedirects = false)
-                                
-                                // ✅ SỬA LỖI BIÊN DỊCH: Xử lý an toàn cho cả trường hợp header là List hoặc String
-                                val rawLocation = response.headers["location"] ?: response.headers["Location"]
-                                val redirectUrl = when (rawLocation) {
-                                    is List<*> -> rawLocation.firstOrNull()?.toString()
-                                    is String -> rawLocation
-                                    else -> rawLocation?.toString()
-                                }
-                                
-                                if (!redirectUrl.isNullOrBlank() && redirectUrl != href) {
-                                    if (loadExtractor(redirectUrl, mainUrl, subtitleCallback, callback)) {
-                                        emitted = true
-                                    } else if (redirectUrl.contains(Regex("""\.(mp4|mkv|m3u8)""", RegexOption.IGNORE_CASE))) {
-                                        callback(newExtractorLink(name, "$text (Resolved)", redirectUrl, ExtractorLinkType.VIDEO) {
-                                            referer = mainUrl
-                                            quality = getQualityFromText(text)
-                                        })
-                                        emitted = true
-                                    }
-                                }
-                            }
+                    }
+                }
+            }
+
+            // ==========================================
+            // CHIẾN LƯỢC 3: Xử lý các nút "Server" có chứa data-attribute
+            // ==========================================
+            doc.select(".server a, .btn-play, [data-iframe], [data-link], [data-server]").forEach { a ->
+                val dataSrc = a.attr("data-iframe").ifBlank { 
+                    a.attr("data-link").ifBlank { a.attr("data-server") } 
+                }
+                if (dataSrc.isNotBlank() && dataSrc.startsWith("http")) {
+                    if (loadExtractor(dataSrc, mainUrl, subtitleCallback, callback)) {
+                        emitted = true
+                    }
+                }
+            }
+
+            // ==========================================
+            // CHIẾN LƯỢC 4: Fallback - Thử loadExtractor cho các link không phải download
+            // ==========================================
+            if (!emitted) {
+                doc.select("a").forEach { a ->
+                    val text = a.text().trim()
+                    val href = a.attr("abs:href")
+                    // Bỏ qua các link rõ ràng là trang tổng hợp download
+                    if (href.isNotBlank() && !text.contains("download", true) && !href.contains("neodrive", true) && !href.contains("shrinkme", true)) {
+                        if (loadExtractor(href, mainUrl, subtitleCallback, callback)) {
+                            emitted = true
                         }
                     }
                 }
             }
 
             if (!emitted) {
-                VegaLog.e("loadLinks", "No links emitted for: $data", Exception("No extractors matched or all were shorteners"))
+                VegaLog.e("loadLinks", "No links emitted for: $data", Exception("No embed player or m3u8 found"))
             }
             
             emitted
         } catch (e: Exception) {
             VegaLog.e("loadLinks", "Critical failure extracting links for: $data", e)
             false
-        }
-    }
-
-    private fun getQualityFromText(text: String): Int {
-        return when {
-            text.contains("2160p", true) || text.contains("4k", true) -> 2160
-            text.contains("1080p", true) -> 1080
-            text.contains("720p", true) -> 720
-            text.contains("480p", true) -> 480
-            else -> 1080
         }
     }
 }
