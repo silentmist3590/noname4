@@ -16,7 +16,7 @@ apply(plugin = "com.lagradost.cloudstream3.gradle")
 
 version = PLUGIN_VERSION_NAME
 
-// ===== CloudStream 扩展：使用简写，不要用 extensions.configure =====
+// ===== CloudStream 扩展 =====
 cloudstream {
     setRepo(System.getenv("GITHUB_REPOSITORY") ?: "silentmist3590/noname4")
     authors = listOf("silentmist3590")
@@ -24,20 +24,38 @@ cloudstream {
     status = 1
     language = "vi"
     version = PLUGIN_VERSION
+
+    // ✅ Dependencies PHẢI nằm bên trong cloudstream { }
+    dependencies {
+        val apk by configurations
+        val implementation by configurations
+
+        apk("com.lagradost:cloudstream3:pre-release")
+
+        implementation(kotlin("stdlib"))
+        implementation("com.github.Blatzar:NiceHttp:0.4.13")
+        implementation("org.jsoup:jsoup:1.18.1")
+        implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.17.2")
+        implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.6.4")
+        implementation("org.mozilla:rhino:1.7.14")
+    }
 }
 
 // ===== Android 扩展 =====
 android {
     namespace = "com.lagradost"
+
     defaultConfig {
         minSdk = 21
-        compileSdkVersion(33)
-        targetSdk = 33
+        // ✅ Sửa cảnh báo: dùng compileSdk thay cho compileSdkVersion(Int)
+        compileSdk = 33
     }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_1_8
         targetCompatibility = JavaVersion.VERSION_1_8
     }
+
     tasks.withType<KotlinCompile>().configureEach {
         compilerOptions {
             jvmTarget.set(JvmTarget.JVM_1_8)
@@ -50,19 +68,4 @@ android {
             )
         }
     }
-}
-
-// ===== Dependencies：必须在顶层，不能放进 cloudstream { } 里 =====
-dependencies {
-    val apk by configurations
-    val implementation by configurations
-
-    apk("com.lagradost:cloudstream3:pre-release")
-
-    implementation(kotlin("stdlib"))
-    implementation("com.github.Blatzar:NiceHttp:0.4.13")
-    implementation("org.jsoup:jsoup:1.18.1")
-    implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.17.2")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.6.4")
-    implementation("org.mozilla:rhino:1.7.14")
 }
