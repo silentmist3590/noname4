@@ -37,8 +37,12 @@ subprojects {
     apply(plugin = "com.lagradost.cloudstream3.gradle")
 
     cloudstream {
-        // Tên repository trên GitHub, dùng cho workflow (có thể để mặc định)
-        setRepo(System.getenv("GITHUB_REPOSITORY") ?: "user/repo")
+    language = "en"
+    description = "Mephim - Phim mới, phim hay, xem vietsub"
+    authors = listOf("silentmist3590 adaptation")
+    version = 2
+    status = 1
+    tvTypes = listOf("Movie", "TvSeries")
     }
 
     android {
