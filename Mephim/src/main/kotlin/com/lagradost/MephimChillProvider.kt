@@ -357,7 +357,9 @@ class MephimChillProvider(
         return links.distinct()
     }
 
-    // ===== Trích xuất từ link trực tiếp =====
+    // ===== Trích xuất từ link trực tiếp (Cách 1: dùng loadExtractor — version-agnostic) =====
+    // loadExtractor tự detect M3U8 / VIDEO / DASH... dựa trên URL và nội dung,
+    // nên không cần chỉ định ExtractorLinkType thủ công → tránh lỗi khi CloudStream đổi tên enum.
     private suspend fun extractDirectLinks(
         links: List<String>,
         referer: String,
@@ -367,44 +369,36 @@ class MephimChillProvider(
         var found = false
         for (link in links) {
             try {
-                when {
-                    link.contains(".m3u8") -> {
-                        callback(
-                            newExtractorLink(
-                                source = name,
-                                name = name,
-                                url = link,
-                                type = ExtractorLinkType.M3U8
-                            ) {
-                                this.referer = referer
-                                this.headers = mapOf(
-                                    "Referer" to referer,
-                                    "User-Agent" to userAgent
-                                )
+                // loadExtractor cũng xử lý được link .m3u8/.mp4 trực tiếp
+                loadExtractor(link, referer, subtitleCallback) { l ->
+                    found = true
+                    callback(l)
+                }
+                if (!found) {
+                    println("MephimChill: loadExtractor không trả link cho $link, thử tạo thủ công")
+                    // Fallback: tạo ExtractorLink thủ công với type = VIDEO (thay cho MP4 cũ)
+                    callback(
+                        newExtractorLink(
+                            source = name,
+                            name = name,
+                            url = link,
+                            type = if (link.contains(".m3u8")) {
+                                ExtractorLinkType.M3U8
+                            } else {
+                                ExtractorLinkType.VIDEO
                             }
-                        )
-                        found = true
-                    }
-                    link.contains(".mp4") -> {
-                        callback(
-                            newExtractorLink(
-                                source = name,
-                                name = name,
-                                url = link,
-                                type = ExtractorLinkType.MP4
-                            ) {
-                                this.referer = referer
-                                this.headers = mapOf(
-                                    "Referer" to referer,
-                                    "User-Agent" to userAgent
-                                )
-                            }
-                        )
-                        found = true
-                    }
+                        ) {
+                            this.referer = referer
+                            this.headers = mapOf(
+                                "Referer" to referer,
+                                "User-Agent" to userAgent
+                            )
+                        }
+                    )
+                    found = true
                 }
             } catch (e: Exception) {
-                println("MephimChill: lỗi tạo link trực tiếp $link: ${e.message}")
+                println("MephimChill: lỗi extract $link: ${e.message}")
             }
         }
         return found
