@@ -39,7 +39,8 @@ object CloudflareHelper {
         }
     }
 
-    private fun isBlockPage(html: String): Boolean {
+    // ✅ ĐÃ SỬA: Bỏ 'private' để VegaProvider có thể gọi được
+    fun isBlockPage(html: String): Boolean {
         val h = html.take(4000)
         return h.contains("Attention Required", true) ||
                 h.contains("Just a moment", true) ||
@@ -87,7 +88,7 @@ object CloudflareHelper {
                 }
 
                 val watchdog = Runnable { finish(null) }
-                handler.postDelayed(watchdog, 20_000) // 20 giây timeout
+                handler.postDelayed(watchdog, 20_000)
 
                 try {
                     CookieManager.getInstance().setAcceptCookie(true)
@@ -104,7 +105,6 @@ object CloudflareHelper {
                         runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(this, true) }
                     }
                     
-                    // Thêm WebView ẩn vào activity để Cloudflare không chặn headless
                     runCatching {
                         (CommonActivity.activity)?.addContentView(wv, ViewGroup.LayoutParams(1, 1))
                     }
