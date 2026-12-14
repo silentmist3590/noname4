@@ -1,0 +1,7 @@
+<!-- Cloudstream Plugin Manifest for 1vegamovie.co -->
+<plugin>
+    <name>Vega</name>
+    <package>com.lagradost.vega</package>
+    <version>1</version>
+    <author>silentmist3590</author>
+</plugin>
