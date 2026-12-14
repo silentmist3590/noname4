@@ -59,6 +59,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.coroutines.suspendCoroutine
@@ -959,8 +960,8 @@ class EmbedMasterExtractor {
                     val probedUrls = Collections.synchronizedSet(HashSet<String>())
                     val targetOrigin = extractOrigin(pageUrl).ifBlank { EMBED_BASE_URL }
                     val targetHost = runCatching { URI(pageUrl).host.orEmpty() }.getOrDefault("")
-                    @Volatile var currentPageUrl = pageUrl
-                    @Volatile var currentOrigin = targetOrigin
+                    val currentPageUrl = AtomicReference(pageUrl)
+                    val currentOrigin = AtomicReference(targetOrigin)
                     val recentReqHeaders = ConcurrentHashMap<String, Map<String, String>>()
                     val capturedManifests = ConcurrentHashMap<String, String>()
                     // Giữ nguyên User-Agent gốc của Android WebView để Cloudflare Turnstile không phát hiện sai lệch fingerprint
@@ -1119,7 +1120,7 @@ class EmbedMasterExtractor {
                         val capturedHdrs = HashMap<String, String>()
                         recentReqHeaders[cleanUrl]?.forEach { (k, v) -> capturedHdrs[k] = v }
                         rawHeaders.forEach { (k, v) -> if (v.isNotBlank()) capturedHdrs[k] = v }
-                        val effOrigin = currentOrigin.ifBlank { targetOrigin }
+                        val effOrigin = currentOrigin.get().ifBlank { targetOrigin }
                         if (capturedHdrs.keys.none { it.equals("Referer", ignoreCase = true) }) {
                             capturedHdrs["Referer"] = "$effOrigin/"
                         }
@@ -1741,7 +1742,7 @@ class EmbedMasterExtractor {
                             "STREAM" -> {
                                 val su = payload.trim()
                                 if (su.startsWith("http") && !segmentOrAssetRegex.containsMatchIn(su)) {
-                                    val effOrigin = currentOrigin.ifBlank { targetOrigin }
+                                    val effOrigin = currentOrigin.get().ifBlank { targetOrigin }
                                     triggerProbe(su, mapOf("Referer" to "$effOrigin/", "Origin" to effOrigin), force = true)
                                 }
                             }
@@ -1770,7 +1771,7 @@ class EmbedMasterExtractor {
                                     if (loggedHooks.size < 25 && loggedHooks.add("BLOB:$blobUrl")) {
                                         EmbedMasterLog.logAndCopy("WV Blob", "$blobUrl -> $preview")
                                     }
-                                    val effOrigin = currentOrigin.ifBlank { targetOrigin }
+                                    val effOrigin = currentOrigin.get().ifBlank { targetOrigin }
                                     val synthUrl = "$effOrigin/em-blob-${mBody.hashCode().toUInt()}.m3u8"
                                     handler.postDelayed({
                                         if (finished.get()) return@postDelayed
@@ -1917,14 +1918,14 @@ class EmbedMasterExtractor {
                                     (targetHost.isNotBlank() && u.contains(targetHost, ignoreCase = true)) ||
                                     u.contains("challenges.cloudflare.com", ignoreCase = true)
                                 if (allowMain) {
-                                    currentPageUrl = u
-                                    extractOrigin(u).takeIf { it.startsWith("http") }?.let { currentOrigin = it }
+                                    currentPageUrl.set(u)
+                                    extractOrigin(u).takeIf { it.startsWith("http") }?.let { currentOrigin.set(it) }
                                     return false
                                 }
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && request.isRedirect) {
                                     EmbedMasterLog.logAndCopy("WV Redirect", u.take(150))
-                                    currentPageUrl = u
-                                    extractOrigin(u).takeIf { it.startsWith("http") }?.let { currentOrigin = it }
+                                    currentPageUrl.set(u)
+                                    extractOrigin(u).takeIf { it.startsWith("http") }?.let { currentOrigin.set(it) }
                                     return false
                                 }
                                 EmbedMasterLog.logAndCopy("WV BlockNav", u.take(150))
@@ -2009,8 +2010,8 @@ class EmbedMasterExtractor {
 
                         override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                             if (!url.isNullOrBlank() && url.startsWith("http", ignoreCase = true)) {
-                                currentPageUrl = url
-                                extractOrigin(url).takeIf { it.startsWith("http") }?.let { currentOrigin = it }
+                                currentPageUrl.set(url)
+                                extractOrigin(url).takeIf { it.startsWith("http") }?.let { currentOrigin.set(it) }
                             }
                             try {
                                 wv.evaluateJavascript(antiPopAndHookJs, null)
