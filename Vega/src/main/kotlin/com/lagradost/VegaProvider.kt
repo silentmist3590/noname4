@@ -5,31 +5,35 @@ import android.content.ClipboardManager
 import android.content.Context
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.CommonActivity
+import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
+import com.lagradost.cloudstream3.plugins.Plugin
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import org.jsoup.nodes.Document
-import java.net.URLEncoder
 
 /* ================= AUTO CLIPBOARD ERROR LOGGER ================= */
 private object VegaLog {
     fun e(tag: String, msg: String, throwable: Throwable? = null) {
         val fullMsg = if (throwable != null) "[$tag] $msg ➔ ${throwable.message}" else "[$tag] $msg"
         android.util.Log.e("VegaPlugin", fullMsg)
-        
         runCatching {
-            val ctx = CommonActivity.activity ?: run {
-                android.util.Log.w("VegaPlugin", "Context is null, cannot copy to clipboard")
-                return@runCatching
-            }
+            val ctx = CommonActivity.activity ?: return@runCatching
             val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             clipboard.setPrimaryClip(ClipData.newPlainText("VegaPlugin_ErrorLog", fullMsg))
-            android.util.Log.d("VegaPlugin", "✅ Copied to clipboard: $fullMsg")
         }
     }
 }
 /* =============================================================== */
+
+@CloudstreamPlugin
+class VegaPlugin : Plugin() {
+    override fun load(context: Context) {
+        CloudflareHelper.appContext = context.applicationContext
+        registerMainAPI(VegaProvider())
+    }
+}
 
 class VegaProvider : MainAPI() {
     override var mainUrl = "https://vegamoviee.co.in"
@@ -38,9 +42,6 @@ class VegaProvider : MainAPI() {
     override var lang = "en"
     override val hasMainPage = true
 
-    // ✅ THÊM USER-AGENT THẬT ĐỂ TRÁNH BỊ CHẶN/TIMEOUT
-    private val headers = mapOf("User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-
     override val mainPage = mainPageOf(
         "$mainUrl/" to "Recent Updates",
         "$mainUrl/page/%d/" to "All Movies",
@@ -48,20 +49,30 @@ class VegaProvider : MainAPI() {
         "$mainUrl/dual-audio/page/%d/" to "Dual Audio"
     )
 
+    // Hàm fetch thông minh: HTTP nhanh -> Nếu bị chặn thì dùng WebView
+    private suspend fun fetchWithCFBypass(url: String): Document? {
+        // 1. Fast path: Thử request thường với cookie đã lưu
+        if (!CloudflareHelper.getCookies().isNullOrBlank()) {
+            val fast = runCatching {
+                app.get(url, headers = CloudflareHelper.headersOf(mainUrl), timeout = 15).text
+            }.getOrNull()
+            if (fast != null && fast.length > 1500 && !CloudflareHelper.isBlockPage(fast)) {
+                return org.jsoup.Jsoup.parse(fast, url)
+            }
+        }
+
+        // 2. Slow path: Bị chặn, mở WebView ẩn để vượt Cloudflare
+        VegaLog.e("Fetch", "Cloudflare detected, switching to WebView for: $url")
+        return CloudflareHelper.webViewFetch(url, mainUrl)
+    }
+
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         return try {
-            val url = if (page == 1 && request.data == "$mainUrl/") {
-                mainUrl
-            } else {
-                val baseUrl = request.data.trimEnd('/')
-                "$baseUrl/page/$page/"
-            }
+            val url = request.data.format(page)
+            val doc = fetchWithCFBypass(url) ?: throw Exception("Failed to fetch document")
             
-            // ✅ TĂNG TIMEOUT VÀ DÙNG HEADERS ĐỂ TRÁNH BỊ CHẶN
-            val doc = app.get(url, headers = headers, timeout = 30).document
-            
-            if (doc.text().contains("cloudflare", true) || doc.text().contains("attention required", true)) {
-                VegaLog.e("getMainPage", "Blocked by Cloudflare at: $url")
+            if (doc.text().contains("cloudflare", true) && doc.text().contains("attention", true)) {
+                VegaLog.e("getMainPage", "Still blocked by Cloudflare after WebView attempt")
             }
             
             val items = parseList(doc)
@@ -82,7 +93,6 @@ class VegaProvider : MainAPI() {
             if (!href.contains(Regex("""/\d+-""")) && !href.endsWith(".html")) return@forEach
             if (href.contains(Regex("""/page/|/category/|/tag/|join-telegram""", RegexOption.IGNORE_CASE))) return@forEach
 
-            // ✅ CẢI TIẾN: Lấy ảnh từ nhiều nguồn (img src, data-src, hoặc background-image trong style)
             val img = a.selectFirst("img")
             val style = a.attr("style")
             
@@ -90,7 +100,6 @@ class VegaProvider : MainAPI() {
             if (img != null) {
                 poster = img.absUrl("src").ifBlank { img.absUrl("data-src") }.ifBlank { img.absUrl("data-original") }
             } else if (style.contains("background-image", true)) {
-                // Fallback cho trường hợp ảnh nằm trong style="background-image: url('...')"
                 val urlMatch = Regex("""url\(['"]?([^'"]+)['"]?\)""").find(style)
                 if (urlMatch != null) {
                     poster = urlMatch.groupValues[1]
@@ -98,7 +107,6 @@ class VegaProvider : MainAPI() {
                 }
             }
 
-            // ✅ LOẠI BỎ ITEM KHÔNG CÓ ẢNH HỢP LỆ ĐỂ TRÁNH LỖI COIL NULL
             if (poster.isBlank() || !poster.startsWith("http")) return@forEach
 
             val title = a.attr("title").trim().ifBlank { 
@@ -122,14 +130,13 @@ class VegaProvider : MainAPI() {
             }
             seenUrls.add(href)
         }
-
         return items.distinctBy { it.url }
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
         return try {
-            val encoded = URLEncoder.encode(query, "UTF-8")
-            val doc = app.get("$mainUrl/?s=$encoded", headers = headers, timeout = 30).document
+            val encoded = java.net.URLEncoder.encode(query, "UTF-8")
+            val doc = fetchWithCFBypass("$mainUrl/?s=$encoded") ?: return emptyList()
             parseList(doc)
         } catch (e: Exception) {
             VegaLog.e("search", "Search failed for query: $query", e)
@@ -139,7 +146,7 @@ class VegaProvider : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse? {
         return try {
-            val doc = app.get(url, headers = headers, timeout = 30).document
+            val doc = fetchWithCFBypass(url) ?: return null
             val title = doc.selectFirst("h1, .entry-title, .movie-title")?.text()?.trim() ?: return null
             
             val poster = doc.selectFirst("meta[property=og:image]")?.attr("content")
@@ -196,14 +203,10 @@ class VegaProvider : MainAPI() {
     ): Boolean {
         return try {
             var emitted = false
-            
-            // ✅ TĂNG TIMEOUT CHO TRANG CHI TIẾT ĐỂ TRÁNH LỖI 3003 DO TIMEOUT
-            val doc = app.get(data, headers = headers, timeout = 30).document
+            val doc = fetchWithCFBypass(data) ?: return false
             val html = doc.html()
 
-            if (html.length < 1000) {
-                VegaLog.e("loadLinks", "HTML too short, likely blocked or redirected. Length: ${html.length}")
-            }
+            val videoHeaders = CloudflareHelper.headersOf(mainUrl)
 
             // 1. Tìm Iframe trực tiếp
             doc.select("iframe").forEach { iframe ->
@@ -222,6 +225,7 @@ class VegaProvider : MainAPI() {
                 val url = match.groupValues[1].replace("\\", "")
                 callback(newExtractorLink(name, "Direct M3U8", url, ExtractorLinkType.M3U8) {
                     referer = mainUrl
+                    headers = videoHeaders
                     quality = 1080
                 })
                 emitted = true
@@ -244,7 +248,7 @@ class VegaProvider : MainAPI() {
             }
 
             if (!emitted) {
-                VegaLog.e("loadLinks", "No links emitted for: $data", Exception("No embed player or m3u8 found in HTML/JS"))
+                VegaLog.e("loadLinks", "No links emitted for: $data", Exception("No embed player or m3u8 found"))
             }
             
             emitted
