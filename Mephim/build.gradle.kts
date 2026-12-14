@@ -1,86 +1,64 @@
 import com.lagradost.cloudstream3.gradle.CloudstreamExtension
 import com.android.build.gradle.BaseExtension
+import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 
-buildscript {
-    repositories {
-        google()
-        mavenCentral()
-        // Kho chứa các công cụ và dependency của CloudStream
-        maven("https://jitpack.io")
+// ============================================================
+// 📌 SỬA 2 DÒNG DƯỚI MỖI LẦN PHÁT HÀNH VERSION MỚI
+// ============================================================
+val PLUGIN_VERSION = 2              // ← Tăng 1, 2, 3... (versionCode)
+val PLUGIN_VERSION_NAME = "2.0.0"   // ← Đổi 1.0.1, 1.1.0... (hiển thị)
+// ============================================================
+
+apply(plugin = "com.android.library")
+apply(plugin = "org.jetbrains.kotlin.android")
+apply(plugin = "com.lagradost.cloudstream3.gradle")
+
+version = PLUGIN_VERSION_NAME
+
+// ===== Metadata plugin hiển thị trong CloudStream =====
+extensions.configure<CloudstreamExtension>("cloudstream") {
+    setRepo(System.getenv("GITHUB_REPOSITORY") ?: "silentmist3590/noname4")
+    setAuthors(listOf("silentmist3590"))
+    setDescription("Plugin Mê Phim Chill - Xem phim online Việt Nam")
+    setStatus(1)       // 1 = Working, 2 = Testing, 3 = Broken
+    setLanguage("vi")
+    setVersion(PLUGIN_VERSION)
+}
+
+// ===== Cấu hình Android =====
+extensions.configure<BaseExtension>("android") {
+    namespace = "com.lagradost"   // khớp với package trong source
+    defaultConfig {
+        minSdk = 21
+        compileSdkVersion(33)
+        targetSdk = 33
     }
-    dependencies {
-        classpath("com.android.tools.build:gradle:8.7.3")
-        // Plugin Gradle chính thức của CloudStream, giúp build plugin
-        classpath("com.github.recloudstream:gradle:-SNAPSHOT")
-        classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:2.1.0")
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_1_8
+        targetCompatibility = JavaVersion.VERSION_1_8
+    }
+    tasks.withType<KotlinCompile> {
+        kotlinOptions {
+            jvmTarget = "1.8"
+            freeCompilerArgs = freeCompilerArgs + "-Xno-call-assertions" +
+                    "-Xno-param-assertions" +
+                    "-Xno-receiver-assertions"
+        }
     }
 }
 
-allprojects {
-    repositories {
-        google()
-        mavenCentral()
-        maven("https://jitpack.io")
-    }
-}
+// ===== Dependencies =====
+dependencies {
+    val apk by configurations
+    val implementation by configurations
 
-// Các hàm tiện ích để cấu hình CloudStream và Android
-fun Project.cloudstream(configuration: CloudstreamExtension.() -> Unit) =
-    extensions.getByName<CloudstreamExtension>("cloudstream").configuration()
+    // Stub CloudStream — chỉ dùng lúc compile, không đóng gói vào APK
+    apk("com.lagradost:cloudstream3:pre-release")
 
-fun Project.android(configuration: BaseExtension.() -> Unit) =
-    extensions.getByName<BaseExtension>("android").configuration()
-
-subprojects {
-    apply(plugin = "com.android.library")
-    apply(plugin = "kotlin-android")
-    apply(plugin = "com.lagradost.cloudstream3.gradle")
-
-    cloudstream {
-    language = "en"
-    description = "Mephim - Phim mới, phim hay, xem vietsub"
-    authors = listOf("silentmist3590 adaptation")
-    version = 2
-    status = 1
-    tvTypes = listOf("Movie", "TvSeries")
-    }
-
-    android {
-        // ⚠️ Thay đổi namespace cho khớp với package của plugin
-        namespace = "com.lagradost"
-        defaultConfig {
-            minSdk = 21
-            compileSdkVersion(33)
-            targetSdk = 33
-        }
-        compileOptions {
-            sourceCompatibility = JavaVersion.VERSION_1_8
-            targetCompatibility = JavaVersion.VERSION_1_8
-        }
-        tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile> {
-            kotlinOptions {
-                jvmTarget = "1.8"
-                // Vô hiệu hóa một số kiểm tra không cần thiết
-                freeCompilerArgs = freeCompilerArgs + "-Xno-call-assertions" +
-                        "-Xno-param-assertions" +
-                        "-Xno-receiver-assertions"
-            }
-        }
-    }
-
-    dependencies {
-        val apk by configurations
-        val implementation by configurations
-
-        // Stub cho tất cả các class của CloudStream
-        apk("com.lagradost:cloudstream3:pre-release")
-
-        // Các dependency cần thiết khác
-        implementation(kotlin("stdlib"))
-        implementation("com.github.Blatzar:NiceHttp:0.4.13") // Thư viện HTTP
-        implementation("org.jsoup:jsoup:1.18.1") // Phân tích HTML
-        implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.17.2")
-        implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.6.4")
-        implementation("org.mozilla:rhino:1.7.14") // Chạy JavaScript (nếu cần)
-    }
+    implementation(kotlin("stdlib"))
+    implementation("com.github.Blatzar:NiceHttp:0.4.13")
+    implementation("org.jsoup:jsoup:1.18.1")
+    implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.17.2")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.6.4")
+    implementation("org.mozilla:rhino:1.7.14")
 }
