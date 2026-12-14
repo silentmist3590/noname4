@@ -12,20 +12,29 @@ import com.lagradost.cloudstream3.utils.newExtractorLink
 import org.jsoup.nodes.Document
 import java.net.URLEncoder
 
-/* ================= AUTO CLIPBOARD ERROR LOGGER ================= */
+/* ================= AUTO CLIPBOARD ERROR LOGGER (ĐÃ GIA CỐ) ================= */
 private object VegaLog {
     fun e(tag: String, msg: String, throwable: Throwable? = null) {
         val fullMsg = if (throwable != null) "[$tag] $msg ➔ ${throwable.message}" else "[$tag] $msg"
+        
+        // 1. Luôn ghi ra Logcat (adb logcat -s VegaPlugin) để đảm bảo có dấu vết
         android.util.Log.e("VegaPlugin", fullMsg)
         
-        runCatching {
-            val ctx = CommonActivity.activity ?: return@runCatching
+        // 2. Cố gắng copy vào clipboard
+        try {
+            val ctx = CommonActivity.activity ?: run {
+                android.util.Log.w("VegaPlugin", "CommonActivity.activity is null, cannot copy to clipboard")
+                return
+            }
             val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             clipboard.setPrimaryClip(ClipData.newPlainText("VegaPlugin_ErrorLog", fullMsg))
+            android.util.Log.d("VegaPlugin", "✅ Successfully copied to clipboard: $fullMsg")
+        } catch (e: Exception) {
+            android.util.Log.e("VegaPlugin", "❌ Clipboard copy failed: ${e.message}")
         }
     }
 }
-/* =============================================================== */
+/* ============================================================================ */
 
 class VegaProvider : MainAPI() {
     override var mainUrl = "https://vegamoviee.co.in"
@@ -51,6 +60,11 @@ class VegaProvider : MainAPI() {
             }
             val doc = app.get(url).document
             val items = parseList(doc)
+            
+            if (items.isEmpty()) {
+                VegaLog.e("getMainPage", "Parsed 0 items for URL: $url")
+            }
+            
             newHomePageResponse(request.name, items, hasNext = items.isNotEmpty())
         } catch (e: Exception) {
             VegaLog.e("getMainPage", "Failed to load ${request.name} page $page", e)
@@ -62,24 +76,28 @@ class VegaProvider : MainAPI() {
         val items = mutableListOf<SearchResponse>()
         val seenUrls = HashSet<String>()
 
-        // Quét các container chứa bài viết
-        val containers = doc.select("article, .post, .movie-item, .flw-item, .item, .recent-movie, .col-item, .box, .post-item")
-        val elementsToScan = if (containers.isNotEmpty()) containers else doc.select("h2 a, h3 a, h4 a, .title a, .movie-title a")
-
-        elementsToScan.forEach { element ->
-            val a = if (element.tagName() == "a") element else element.selectFirst("a[href]") ?: return@forEach
+        // CHIẾN LƯỢC QUÉT RỘNG: Tìm TẤT CẢ thẻ <a> trên trang
+        doc.select("a").forEach { a ->
             val href = a.attr("abs:href")
             
+            // Lọc 1: Phải là link bài viết (.html hoặc /id-)
             if (href.isBlank() || href == mainUrl || seenUrls.contains(href)) return@forEach
             if (!href.contains(Regex("""/\d+-""")) && !href.endsWith(".html")) return@forEach
+            
+            // Lọc 2: Loại bỏ các link điều hướng (pagination, category, tag)
+            if (href.contains(Regex("""/page/|/category/|/tag/|join-telegram""", RegexOption.IGNORE_CASE))) return@forEach
 
-            val img = element.selectFirst("img") ?: a.selectFirst("img")
+            // Lọc 3: Phải có ảnh (đặc trưng của item phim)
+            val img = a.selectFirst("img")
             if (img == null) return@forEach
 
+            // Lấy tiêu đề
             val title = a.attr("title").trim().ifBlank { 
-                element.selectFirst("h2, h3, h4, .title, .movie-title")?.text()?.trim() ?: a.text().trim() 
+                a.selectFirst("h2, h3, h4, .title, .movie-title")?.text()?.trim() ?: a.text().trim() 
             }
-            if (title.isBlank() || title.length < 5) return@forEach
+            
+            // Lọc 4: Tiêu đề phải đủ dài để loại bỏ các link "Next", "Previous", "1", "2"
+            if (title.isBlank() || title.length < 8) return@forEach
 
             val poster = img.absUrl("src").ifBlank { img.absUrl("data-src") }.ifBlank { img.absUrl("data-original") }
             val year = Regex("""\b(19|20)\d{2}\b""").find(title)?.value?.toIntOrNull()
@@ -133,8 +151,7 @@ class VegaProvider : MainAPI() {
                 val eps = mutableListOf<Episode>()
                 val seen = HashSet<String>()
                 
-                // Đối với phim bộ, cố gắng tìm các tập trong nội dung bài viết
-                doc.select(".entry-content a").forEach { a ->
+                doc.select(".entry-content a, .server a, .btn-play").forEach { a ->
                     val epUrl = a.attr("abs:href")
                     val epName = a.text().trim()
                     if (epUrl.isNotBlank() && seen.add(epUrl) && epName.contains(Regex("""\d+p|Download|Server|Episode""", RegexOption.IGNORE_CASE))) {
@@ -176,9 +193,7 @@ class VegaProvider : MainAPI() {
             val doc = app.get(data).document
             val html = doc.html()
 
-            // ==========================================
-            // CHIẾN LƯỢC 1: Tìm trực tiếp Iframe (Embed Player)
-            // ==========================================
+            // 1. Tìm Iframe trực tiếp
             doc.select("iframe").forEach { iframe ->
                 val src = iframe.attr("abs:src").ifBlank { iframe.attr("abs:data-src") }
                 if (src.isNotBlank() && src.startsWith("http")) {
@@ -188,14 +203,9 @@ class VegaProvider : MainAPI() {
                 }
             }
 
-            // ==========================================
-            // CHIẾN LƯỢC 2: Quét JavaScript để tìm link M3U8/MP4 trực tiếp
-            // (Nhiều trang nhúng biến JS chứa link player như hetka452fer.com)
-            // ==========================================
-            val scripts = doc.select("script")
-            val jsContent = scripts.joinToString("\n") { it.data() }
-
-            // Regex tìm link m3u8
+            // 2. Quét JavaScript tìm M3U8/MP4
+            val jsContent = doc.select("script").joinToString("\n") { it.data() }
+            
             Regex("""(https?://[^"'\s]+?\.m3u8[^"'\s]*)""").findAll(jsContent).forEach { match ->
                 val url = match.groupValues[1].replace("\\", "")
                 callback(newExtractorLink(name, "Direct M3U8", url, ExtractorLinkType.M3U8) {
@@ -205,56 +215,17 @@ class VegaProvider : MainAPI() {
                 emitted = true
             }
 
-            // Regex tìm link mp4/mkv
-            Regex("""(https?://[^"'\s]+?\.(?:mp4|mkv)[^"'\s]*)""").findAll(jsContent).forEach { match ->
-                val url = match.groupValues[1].replace("\\", "")
-                callback(newExtractorLink(name, "Direct Video", url, ExtractorLinkType.VIDEO) {
-                    referer = mainUrl
-                    quality = 1080
-                })
-                emitted = true
-            }
-
-            // Regex tìm các biến khởi tạo player phổ biến (file: "...", source: "...")
-            Regex("""(?:file|source|src)\s*:\s*["'](https?://[^"']+)["']""").findAll(jsContent).forEach { match ->
-                val url = match.groupValues[1]
-                if (url.contains(Regex("""\.(m3u8|mp4|mkv)""", RegexOption.IGNORE_CASE))) {
-                    callback(newExtractorLink(name, "Player Source", url, ExtractorLinkType.VIDEO) {
-                        referer = mainUrl
-                        quality = 1080
-                    })
-                    emitted = true
-                } else {
-                    // Nếu là link player trung gian, đưa vào loadExtractor
-                    if (loadExtractor(url, mainUrl, subtitleCallback, callback)) {
-                        emitted = true
-                    }
+            // 3. Quét TẤT CẢ link trong vùng nội dung chính (.entry-content)
+            // Đây là nơi các site thường giấu link player hoặc AJAX endpoint
+            doc.select(".entry-content a, .server a, .btn-play, [data-iframe], [data-link]").forEach { a ->
+                val href = a.attr("abs:href").ifBlank { 
+                    a.attr("data-iframe").ifBlank { a.attr("data-link") } 
                 }
-            }
-
-            // ==========================================
-            // CHIẾN LƯỢC 3: Xử lý các nút "Server" có chứa data-attribute
-            // ==========================================
-            doc.select(".server a, .btn-play, [data-iframe], [data-link], [data-server]").forEach { a ->
-                val dataSrc = a.attr("data-iframe").ifBlank { 
-                    a.attr("data-link").ifBlank { a.attr("data-server") } 
-                }
-                if (dataSrc.isNotBlank() && dataSrc.startsWith("http")) {
-                    if (loadExtractor(dataSrc, mainUrl, subtitleCallback, callback)) {
-                        emitted = true
-                    }
-                }
-            }
-
-            // ==========================================
-            // CHIẾN LƯỢC 4: Fallback - Thử loadExtractor cho các link không phải download
-            // ==========================================
-            if (!emitted) {
-                doc.select("a").forEach { a ->
-                    val text = a.text().trim()
-                    val href = a.attr("abs:href")
-                    // Bỏ qua các link rõ ràng là trang tổng hợp download
-                    if (href.isNotBlank() && !text.contains("download", true) && !href.contains("neodrive", true) && !href.contains("shrinkme", true)) {
+                val text = a.text().trim()
+                
+                if (href.isNotBlank() && href.startsWith("http") && href != mainUrl) {
+                    // Bỏ qua các link rõ ràng là trang tổng hợp download để tránh lỗi 3003
+                    if (!text.contains("download", true) && !href.contains(Regex("""neodrive|shrinkme|links/""", RegexOption.IGNORE_CASE))) {
                         if (loadExtractor(href, mainUrl, subtitleCallback, callback)) {
                             emitted = true
                         }
@@ -263,7 +234,8 @@ class VegaProvider : MainAPI() {
             }
 
             if (!emitted) {
-                VegaLog.e("loadLinks", "No links emitted for: $data", Exception("No embed player or m3u8 found"))
+                // GỌI LOG Ở ĐÂY ĐỂ ĐẢM BẢO NÓ CHẠY
+                VegaLog.e("loadLinks", "No links emitted for: $data", Exception("No embed player or m3u8 found in HTML/JS"))
             }
             
             emitted
