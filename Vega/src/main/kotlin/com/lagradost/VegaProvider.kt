@@ -36,53 +36,97 @@ class VegaProvider : MainAPI() {
 
     override val mainPage = mainPageOf(
         "$mainUrl/" to "Recent Updates",
-        "$mainUrl/category/bollywood/" to "Bollywood",
-        "$mainUrl/category/hollywood/" to "Hollywood",
-        "$mainUrl/category/web-series/" to "Web Series",
-        "$mainUrl/category/dual-audio/" to "Dual Audio"
+        "$mainUrl/page/%d/" to "All Movies",
+        "$mainUrl/web-series/page/%d/" to "Web Series",
+        "$mainUrl/dual-audio/page/%d/" to "Dual Audio"
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         return try {
-            val url = if (page == 1) request.data else "${request.data}page/$page/"
+            val url = if (page == 1 && request.data == "$mainUrl/") {
+                mainUrl
+            } else {
+                val baseUrl = request.data.trimEnd('/')
+                "$baseUrl/page/$page/"
+            }
             val doc = app.get(url).document
             val items = parseList(doc)
             newHomePageResponse(request.name, items, hasNext = items.isNotEmpty())
         } catch (e: Exception) {
-            VegaLog.e("getMainPage", "Failed to load page $page", e)
+            VegaLog.e("getMainPage", "Failed to load ${request.name} page $page", e)
             newHomePageResponse(request.name, emptyList(), hasNext = false)
         }
     }
 
     private fun parseList(doc: Document): List<SearchResponse> {
-        return doc.select("article, .post-item, .movie-item, .flw-item, .item, .recent-movie").mapNotNull { item ->
-            val a = item.selectFirst("a[href]") ?: return@mapNotNull null
+        val items = mutableListOf<SearchResponse>()
+        val seenUrls = HashSet<String>()
+
+        // CÁCH 1: Tìm qua các thẻ heading chứa link (Cấu trúc phổ biến nhất của site này)
+        doc.select("h2 a, h3 a, h4 a, .title a, .movie-title a").forEach { a ->
             val href = a.attr("abs:href")
-            if (href.isBlank() || href == mainUrl) return@mapNotNull null
+            if (href.isBlank() || href == mainUrl || seenUrls.contains(href)) return@forEach
             
-            val title = item.selectFirst("h2, h3, .title, .movie-title, h1")?.text()?.trim() 
-                ?: a.attr("title").trim().ifBlank { a.text().trim() }
-            if (title.isBlank()) return@mapNotNull null
-            
-            val img = item.selectFirst("img")
-            val poster = img?.absUrl("data-src") ?: img?.absUrl("data-original") ?: img?.absUrl("src")
-            
-            val year = Regex("""\b(19|20)\d{2}\b""").find(item.text())?.value?.toIntOrNull()
-            val isTv = href.contains("web-series", true) || href.contains("season", true) || 
-                       item.text().contains("Season", true) || item.text().contains("Episode", true)
-            
+            // Lọc sơ bộ: link phải trông giống trang chi tiết phim (có /id- hoặc .html)
+            if (!href.contains(Regex("""/\d+-""")) && !href.endsWith(".html")) return@forEach
+
+            val title = a.text().trim().ifBlank { a.attr("title").trim() }
+            if (title.isBlank() || title.length < 5) return@forEach
+
+            // Tìm ảnh: thường nằm ở thẻ a ngay trước hoặc trong cùng một container cha
+            val container = a.parent()?.parent() ?: a
+            val img = container.selectFirst("img") ?: a.selectFirst("img")
+            val poster = img?.absUrl("src") ?: img?.absUrl("data-src") ?: img?.absUrl("data-original")
+
+            val year = Regex("""\b(19|20)\d{2}\b""").find(title)?.value?.toIntOrNull()
+            val isTv = href.contains("web-series", true) || title.contains(Regex("""Season|Episode|S\d{2}""", RegexOption.IGNORE_CASE))
+
             if (isTv) {
-                newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
+                items.add(newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
                     this.posterUrl = poster
                     this.year = year
-                }
+                })
             } else {
-                newMovieSearchResponse(title, href, TvType.Movie) {
+                items.add(newMovieSearchResponse(title, href, TvType.Movie) {
                     this.posterUrl = poster
                     this.year = year
+                })
+            }
+            seenUrls.add(href)
+        }
+
+        // CÁCH 2: Fallback nếu cách 1 không tìm thấy, tìm tất cả thẻ <a> có chứa ảnh và có title hợp lệ
+        if (items.isEmpty()) {
+            doc.select("a").forEach { a ->
+                val href = a.attr("abs:href")
+                if (href.isBlank() || href == mainUrl || seenUrls.contains(href)) return@forEach
+                if (!href.contains(Regex("""/\d+-""")) && !href.endsWith(".html")) return@forEach
+
+                val img = a.selectFirst("img")
+                val title = a.attr("title").trim().ifBlank { a.text().trim() }
+                
+                if (img != null && title.length >= 5) {
+                    val poster = img.absUrl("src").ifBlank { img.absUrl("data-src") }
+                    val year = Regex("""\b(19|20)\d{2}\b""").find(title)?.value?.toIntOrNull()
+                    val isTv = title.contains(Regex("""Season|Episode|S\d{2}""", RegexOption.IGNORE_CASE))
+
+                    if (isTv) {
+                        items.add(newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
+                            this.posterUrl = poster
+                            this.year = year
+                        })
+                    } else {
+                        items.add(newMovieSearchResponse(title, href, TvType.Movie) {
+                            this.posterUrl = poster
+                            this.year = year
+                        })
+                    }
+                    seenUrls.add(href)
                 }
             }
-        }.distinctBy { it.url }
+        }
+
+        return items.distinctBy { it.url }
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
@@ -110,18 +154,18 @@ class VegaProvider : MainAPI() {
             val year = Regex("""\b(19|20)\d{2}\b""").find(doc.text())?.value?.toIntOrNull()
             
             val isTv = url.contains("web-series", true) || url.contains("season", true) || 
-                       doc.select(".entry-content a").count { it.text().contains(Regex("""(E\d+|Episode|Tập|Season)""", RegexOption.IGNORE_CASE)) } > 2
+                       doc.select("a").count { it.text().contains(Regex("""(E\d+|Episode|Tập|Season|S\d{2})""", RegexOption.IGNORE_CASE)) } > 2
 
             if (isTv) {
                 val eps = mutableListOf<Episode>()
                 val seen = HashSet<String>()
                 
-                doc.select(".entry-content a, .download-links a, .server a").forEach { a ->
+                doc.select("a").forEach { a ->
                     val epUrl = a.attr("abs:href")
-                    val epName = a.text().trim().ifBlank { "Episode ${eps.size + 1}" }
-                    if (epUrl.isNotBlank() && seen.add(epUrl) && (epUrl.contains("drive") || epUrl.contains("link") || epName.contains(Regex("""\d+""")))) {
+                    val epName = a.text().trim()
+                    if (epUrl.isNotBlank() && seen.add(epUrl) && epName.contains(Regex("""\d+p|Download|Server""", RegexOption.IGNORE_CASE))) {
                         eps.add(newEpisode(epUrl) {
-                            this.name = epName
+                            this.name = epName.ifBlank { "Episode ${eps.size + 1}" }
                             this.episode = Regex("""(\d+)""").find(epName)?.groupValues?.get(1)?.toIntOrNull() ?: (eps.size + 1)
                         })
                     }
@@ -156,13 +200,15 @@ class VegaProvider : MainAPI() {
         return try {
             var emitted = false
             val doc = app.get(data).document
-            val html = doc.html()
 
-            // 1. Trích xuất link download/stream trực tiếp
-            doc.select(".entry-content a, .download-links a, p a").forEach { a ->
+            // Quét tất cả các thẻ <a> để tìm link download/server
+            doc.select("a").forEach { a ->
                 val text = a.text().trim()
                 val href = a.attr("abs:href")
+                
                 if (href.isNotBlank() && (text.contains("Download", true) || text.contains("Server", true) || text.contains(Regex("""\d+p""")))) {
+                    
+                    // 1. Nếu là link video trực tiếp
                     if (href.contains(Regex("""\.(mp4|mkv|avi|mov|m3u8)""", RegexOption.IGNORE_CASE))) {
                         callback(newExtractorLink(name, text, href, ExtractorLinkType.VIDEO) {
                             referer = mainUrl
@@ -170,8 +216,21 @@ class VegaProvider : MainAPI() {
                         })
                         emitted = true
                     } else {
-                        runCatching {
-                            if (loadExtractor(href, mainUrl, subtitleCallback, callback)) {
+                        // 2. Thử dùng loadExtractor mặc định của CloudStream
+                        val extracted = runCatching {
+                            loadExtractor(href, mainUrl, subtitleCallback, callback)
+                        }.getOrDefault(false)
+                        
+                        if (extracted) {
+                            emitted = true
+                        } else {
+                            // 3. FALLBACK QUAN TRỌNG: Nếu loadExtractor thất bại nhưng đây là link host quen thuộc, 
+                            // vẫn thêm vào dưới dạng link thô để người dùng có thể thử mở bằng trình phát ngoài
+                            if (href.contains(Regex("""(neodrive|drive\.google|links/|filepress|gdflix|hubcloud)""", RegexOption.IGNORE_CASE))) {
+                                callback(newExtractorLink(name, "$text (External)", href, ExtractorLinkType.VIDEO) {
+                                    referer = mainUrl
+                                    quality = getQualityFromText(text)
+                                })
                                 emitted = true
                             }
                         }
@@ -179,33 +238,12 @@ class VegaProvider : MainAPI() {
                 }
             }
 
-            // 2. Trích xuất iframe nhúng
+            // 4. Quét thêm iframe nếu có
             doc.select("iframe[src], iframe[data-src]").forEach { iframe ->
                 val src = iframe.attr("abs:src").ifBlank { iframe.attr("abs:data-src") }
                 if (src.isNotBlank()) {
                     runCatching {
-                        if (loadExtractor(src, mainUrl, subtitleCallback, callback)) {
-                            emitted = true
-                        }
-                    }
-                }
-            }
-
-            // 3. Regex tìm link video trực tiếp trong script
-            val videoPatterns = listOf(
-                """file:\s*['"]([^'"]+)['"]""",
-                """src:\s*['"]([^'"]+)['"]""",
-                """url:\s*['"]([^'"]+)['"]"""
-            )
-            for (pattern in videoPatterns) {
-                Regex(pattern).findAll(html).forEach { match ->
-                    val videoUrl = match.groupValues[1]
-                    if (videoUrl.contains(Regex("""\.(mp4|mkv|m3u8)""", RegexOption.IGNORE_CASE))) {
-                        callback(newExtractorLink(name, "Direct Link", videoUrl, ExtractorLinkType.VIDEO) {
-                            referer = mainUrl
-                            quality = 1080
-                        })
-                        emitted = true
+                        if (loadExtractor(src, mainUrl, subtitleCallback, callback)) emitted = true
                     }
                 }
             }
