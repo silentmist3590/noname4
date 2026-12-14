@@ -11,7 +11,7 @@ cloudstream {
     description = "Vega - Latest Bollywood, Hollywood Movies, Web Series & Dual Audio"
     authors = listOf("silentmist3590")
     version = 1
-    status = 1
+    status = 1 // 0: Down, 1: Ok, 2: Slow, 3: Beta-only
     tvTypes = listOf("Movie", "TvSeries")
 }
 
