@@ -1,4 +1,4 @@
-package com.lagradost.cloudstream3.plugins.mephimchill
+package com.lagradost.mephimchill
 
 import android.content.Context
 import com.lagradost.cloudstream3.*
