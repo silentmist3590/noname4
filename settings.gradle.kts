@@ -2,6 +2,7 @@ include(":Vrock")
 include(":EmbedMaster")
 include(":Motphim")
 include(":Vega")
+include(":Mephim")
 
 
 pluginManagement {
