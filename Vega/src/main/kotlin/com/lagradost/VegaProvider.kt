@@ -28,7 +28,6 @@ private object VegaLog {
 /* =============================================================== */
 
 class VegaProvider : MainAPI() {
-    // Sử dụng domain mirror ổn định dựa trên log của bạn
     override var mainUrl = "https://vegamoviee.co.in"
     override var name = "Vega"
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
@@ -63,15 +62,11 @@ class VegaProvider : MainAPI() {
         val items = mutableListOf<SearchResponse>()
         val seenUrls = HashSet<String>()
 
-        // BỘ QUÉT SIÊU RỘNG: Tìm mọi thẻ <a> có chứa .html hoặc /id- và có chứa ảnh
         doc.select("a").forEach { a ->
             val href = a.attr("abs:href")
-            
-            // Lọc sơ bộ: Chỉ lấy link trông giống trang chi tiết phim
             if (href.isBlank() || href == mainUrl || seenUrls.contains(href)) return@forEach
             if (!href.contains(Regex("""/\d+-""")) && !href.endsWith(".html")) return@forEach
 
-            // Phải có ảnh thì mới coi là item hợp lệ (loại bỏ link text thuần túy)
             val img = a.selectFirst("img") ?: a.selectFirst("source")?.parent()
             if (img == null) return@forEach
 
@@ -195,18 +190,22 @@ class VegaProvider : MainAPI() {
                         emitted = true
                     } else {
                         // Bước B: BYPASS SHORTENER (Chống lỗi 3003)
-                        // Nếu là link rút gọn, ta chặn redirect để lấy URL đích thực sự
                         if (href.contains(Regex("""(neodrive|links/|short|link|go)""", RegexOption.IGNORE_CASE))) {
                             runCatching {
                                 val response = app.get(href, allowRedirects = false)
-                                val redirectUrl = response.headers["location"]?.firstOrNull()
+                                
+                                // ✅ SỬA LỖI BIÊN DỊCH: Xử lý an toàn cho cả trường hợp header là List hoặc String
+                                val rawLocation = response.headers["location"] ?: response.headers["Location"]
+                                val redirectUrl = when (rawLocation) {
+                                    is List<*> -> rawLocation.firstOrNull()?.toString()
+                                    is String -> rawLocation
+                                    else -> rawLocation?.toString()
+                                }
                                 
                                 if (!redirectUrl.isNullOrBlank() && redirectUrl != href) {
-                                    // Thử extract trên URL đã được mở khóa
                                     if (loadExtractor(redirectUrl, mainUrl, subtitleCallback, callback)) {
                                         emitted = true
                                     } else if (redirectUrl.contains(Regex("""\.(mp4|mkv|m3u8)""", RegexOption.IGNORE_CASE))) {
-                                        // Nếu là link trực tiếp, phát luôn
                                         callback(newExtractorLink(name, "$text (Resolved)", redirectUrl, ExtractorLinkType.VIDEO) {
                                             referer = mainUrl
                                             quality = getQualityFromText(text)
