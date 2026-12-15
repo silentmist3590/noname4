@@ -24,6 +24,19 @@ private object VegaLog {
     }
 }
 
+// ==========================================================
+// CƠ CHẾ QUẢN LÝ API KEY CHO CÁC NGUỒN PHỤ ĐỀ
+// ==========================================================
+private object VegaKeys {
+    const val OPENSUB_API_KEY = "opensub_api_key"
+    const val SUBDL_API_KEY = "subdl_api_key"
+    const val WYZIE_API_KEY = "wyzie_api_key"
+    
+    // Fallback public keys (nếu API cho phép dùng không cần key riêng)
+    const val OPENSUB_PUBLIC_KEY = "IEC2p9z1B9JQXcq2VlF5QZz0QZz0QZz0" // Thay bằng key public nếu có
+    const val SUBDL_PUBLIC_KEY = "public_key" // Thay bằng key public nếu có
+}
+
 class VegaProvider : MainAPI() {
     override var mainUrl = "https://vegamoviee.co.in"
     override var name = "Vega"
@@ -43,8 +56,7 @@ class VegaProvider : MainAPI() {
             "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
             "Accept-Language" to "en-US,en;q=0.9,vi;q=0.8",
-            "Referer" to mainUrl,
-            "Origin" to mainUrl
+            "Referer" to mainUrl
         )
 
         val response = runCatching { app.get(url, headers = headers, timeout = 20) }.getOrNull()
@@ -52,29 +64,18 @@ class VegaProvider : MainAPI() {
             val html = response.text
             if (html.length > 1000 && !CloudflareHelper.isBlockPage(html)) {
                 return org.jsoup.Jsoup.parse(html, url)
-            } else {
-                VegaLog.e("Fetch", "Standard request returned block page or short HTML. Length: ${html.length}")
             }
-        } else {
-            VegaLog.e("Fetch", "Standard request failed for: $url")
         }
 
-        VegaLog.e("Fetch", "Switching to WebView bypass for: $url")
         val doc = CloudflareHelper.webViewFetch(url, mainUrl)
         if (doc != null) return doc
-        
-        VegaLog.e("Fetch", "❌ WebView bypass ALSO FAILED for: $url")
 
-        // LAST RESORT: Mobile User-Agent
         val mobileHeaders = headers + ("User-Agent" to "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Mobile Safari/537.36")
         val lastResort = runCatching { app.get(url, headers = mobileHeaders, timeout = 20) }.getOrNull()
         
-        if (lastResort != null && lastResort.text.length > 1000 && !CloudflareHelper.isBlockPage(lastResort.text)) {
-            VegaLog.e("Fetch", "✅ LAST RESORT SUCCESSFUL with Mobile UA!")
-            return org.jsoup.Jsoup.parse(lastResort.text, url)
-        }
-        
-        return null
+        return if (lastResort != null && lastResort.text.length > 1000 && !CloudflareHelper.isBlockPage(lastResort.text)) {
+            org.jsoup.Jsoup.parse(lastResort.text, url)
+        } else null
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
@@ -85,10 +86,8 @@ class VegaProvider : MainAPI() {
             } else {
                 "$baseUrl/page/$page/"
             }
-            
             val doc = fetchWithCFBypass(url) ?: throw Exception("Failed to fetch document")
-            val items = parseList(doc)
-            newHomePageResponse(request.name, items, hasNext = items.isNotEmpty())
+            newHomePageResponse(request.name, parseList(doc), hasNext = true)
         } catch (e: Exception) {
             VegaLog.e("getMainPage", "Failed to load ${request.name} page $page", e)
             newHomePageResponse(request.name, emptyList(), hasNext = false)
@@ -107,7 +106,6 @@ class VegaProvider : MainAPI() {
 
             val img = a.selectFirst("img")
             val style = a.attr("style")
-            
             var poster = ""
             if (img != null) {
                 poster = img.absUrl("src").ifBlank { img.absUrl("data-src") }.ifBlank { img.absUrl("data-original") }
@@ -175,8 +173,7 @@ class VegaProvider : MainAPI() {
             if (isTv) {
                 val eps = mutableListOf<Episode>()
                 val seen = HashSet<String>()
-                
-                doc.select("a").forEach { a ->
+                doc.select(".entry-content a, .server a, .btn-play").forEach { a ->
                     val epUrl = a.attr("abs:href")
                     val epName = a.text().trim()
                     if (epUrl.isNotBlank() && seen.add(epUrl) && epName.contains(Regex("""\d+p|Download|Server|Episode""", RegexOption.IGNORE_CASE))) {
@@ -186,7 +183,6 @@ class VegaProvider : MainAPI() {
                         })
                     }
                 }
-                
                 if (eps.isEmpty()) eps.add(newEpisode(url) { this.name = "Episode 1"; this.episode = 1 })
                 
                 newTvSeriesLoadResponse(title, url, TvType.TvSeries, eps) {
@@ -207,6 +203,123 @@ class VegaProvider : MainAPI() {
         }
     }
 
+    // ==========================================================
+    // CƠ CHẾ LOAD PHỤ ĐỀ 3 LỚP VỚI API KEY
+    // ==========================================================
+    private suspend fun fetchExternalSubtitles(
+        title: String,
+        year: Int?,
+        subtitleCallback: (SubtitleFile) -> Unit
+    ) {
+        val query = if (year != null) "$title $year" else title
+        val encodedQuery = URLEncoder.encode(query, "UTF-8")
+        
+        var viCount = 0
+        var enCount = 0
+        val maxVi = 2
+        val maxEn = 2
+        
+        val viLangs = listOf("vi", "vie", "vietnamese", "tiếng việt")
+        val enLangs = listOf("en", "eng", "english", "tiếng anh")
+
+        fun processSub(name: String, url: String, lang: String) {
+            val lowerLang = lang.lowercase()
+            val isVi = viLangs.any { lowerLang.contains(it) }
+            val isEn = enLangs.any { lowerLang.contains(it) }
+
+            if (isVi && viCount < maxVi) {
+                subtitleCallback(SubtitleFile(name, url))
+                viCount++
+            } else if (isEn && viCount == 0 && enCount < maxEn) {
+                subtitleCallback(SubtitleFile(name, url))
+                enCount++
+            }
+        }
+
+        // Đọc API key từ storage của plugin
+        val openSubKey = getKey(VegaKeys.OPENSUB_API_KEY) ?: VegaKeys.OPENSUB_PUBLIC_KEY
+        val subdlKey = getKey(VegaKeys.SUBDL_API_KEY) ?: VegaKeys.SUBDL_PUBLIC_KEY
+        val wyzieKey = getKey(VegaKeys.WYZIE_API_KEY)
+
+        // LỚP 1: OpenSubtitles
+        if (openSubKey.isNotBlank()) {
+            runCatching {
+                val osUrl = "https://api.opensubtitles.com/api/v1/subtitles?query=$encodedQuery"
+                val headers = mapOf(
+                    "Api-Key" to openSubKey,
+                    "Content-Type" to "application/json",
+                    "User-Agent" to "VegaProvider v1.0"
+                )
+                val res = app.get(osUrl, headers = headers, timeout = 10)
+                val json = org.json.JSONObject(res.text)
+                val data = json.optJSONArray("data")
+                if (data != null) {
+                    for (i in 0 until data.length()) {
+                        val obj = data.getJSONObject(i)
+                        val attributes = obj.optJSONObject("attributes")
+                        if (attributes != null) {
+                            val lang = attributes.optString("language")
+                            val files = attributes.optJSONArray("files")
+                            if (files != null && files.length() > 0) {
+                                val fileId = files.getJSONObject(0).optInt("file_id")
+                                val subName = attributes.optString("release") ?: title
+                                val downloadUrl = "https://api.opensubtitles.com/api/v1/download?file_id=$fileId"
+                                
+                                // Gọi API download để lấy link thật
+                                val downloadRes = app.get(downloadUrl, headers = headers, timeout = 10)
+                                val downloadJson = org.json.JSONObject(downloadRes.text)
+                                val link = downloadJson.optString("link")
+                                
+                                if (link.isNotBlank()) {
+                                    processSub(subName, link, lang)
+                                }
+                            }
+                        }
+                    }
+                }
+            }.onFailure { VegaLog.e("OpenSub", "Failed to fetch subtitles", it) }
+        }
+
+        // LỚP 2: SubDL
+        if (subdlKey.isNotBlank()) {
+            runCatching {
+                val subdlUrl = "https://api.subdl.com/api/v1/subtitles?api_key=$subdlKey&query=$encodedQuery"
+                val res = app.get(subdlUrl, timeout = 10)
+                val json = org.json.JSONObject(res.text)
+                val subtitles = json.optJSONArray("subtitles")
+                if (subtitles != null) {
+                    for (i in 0 until subtitles.length()) {
+                        val obj = subtitles.getJSONObject(i)
+                        val lang = obj.optString("language")
+                        val url = obj.optString("url")
+                        val name = obj.optString("release") ?: title
+                        if (url.isNotBlank()) {
+                            processSub(name, url, lang)
+                        }
+                    }
+                }
+            }.onFailure { VegaLog.e("SubDL", "Failed to fetch subtitles", it) }
+        }
+
+        // LỚP 3: Wyzie Sub
+        if (!wyzieKey.isNullOrBlank()) {
+            runCatching {
+                val wyzieUrl = "https://api.wyzie.com/subtitles?search=$encodedQuery&api_key=$wyzieKey"
+                val res = app.get(wyzieUrl, timeout = 10)
+                val jsonArray = org.json.JSONArray(res.text)
+                for (i in 0 until jsonArray.length()) {
+                    val obj = jsonArray.getJSONObject(i)
+                    val lang = obj.optString("language")
+                    val url = obj.optString("download_url")
+                    val name = obj.optString("name") ?: title
+                    if (url.isNotBlank()) {
+                        processSub(name, url, lang)
+                    }
+                }
+            }.onFailure { VegaLog.e("Wyzie", "Failed to fetch subtitles", it) }
+        }
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -218,77 +331,68 @@ class VegaProvider : MainAPI() {
             val doc = fetchWithCFBypass(data) ?: return false
             val html = doc.html()
             val videoHeaders = CloudflareHelper.headersOf(mainUrl)
-            val logBuilder = StringBuilder()
-            val emittedUrls = mutableListOf<String>()
 
-            // 1. Tìm trong các thẻ media chuẩn
-            val mediaTags = doc.select("iframe, source, video")
-            logBuilder.append("📺 Media tags found: ${mediaTags.size}\n")
-            mediaTags.forEach { el ->
-                val src = el.attr("abs:src").ifBlank { el.attr("abs:data-src") }.ifBlank { el.attr("abs:data-lazy-src") }
-                if (src.isNotBlank() && src.startsWith("http")) {
-                    if (loadExtractor(src, mainUrl, subtitleCallback, callback)) {
-                        emittedUrls.add("Media Tag: $src")
+            // Lấy tiêu đề và năm để tìm phụ đề bên ngoài
+            val title = doc.selectFirst("h1, .entry-title, .movie-title")?.text()?.trim() ?: "Unknown"
+            val year = Regex("""\b(19|20)\d{2}\b""").find(doc.text())?.value?.toIntOrNull()
+
+            // Load phụ đề từ chính trang web
+            doc.select("track[kind=subtitles], track[kind=captions]").forEach { track ->
+                val src = track.attr("abs:src")
+                val lang = track.attr("srclang").ifBlank { "Unknown" }
+                val label = track.attr("label").ifBlank { lang }
+                if (src.isNotBlank()) {
+                    subtitleCallback(SubtitleFile(label, src))
+                }
+            }
+
+            doc.select("a").forEach { a ->
+                val href = a.attr("abs:href")
+                val text = a.text().trim().lowercase()
+                if (href.isNotBlank() && (href.endsWith(".srt") || href.endsWith(".vtt") || href.endsWith(".ass") || 
+                    text.contains("subtitle") || text.contains("vietsub") || text.contains("phụ đề"))) {
+                    
+                    val lang = when {
+                        text.contains("vietsub") || text.contains("vietnamese") || text.contains("tiếng việt") -> "Vietnamese"
+                        text.contains("english") || text.contains("eng") || text.contains("anh") -> "English"
+                        else -> "Unknown"
+                    }
+                    subtitleCallback(SubtitleFile(lang, href))
+                }
+            }
+
+            // Load phụ đề từ OpenSub, SubDL, Wyzie
+            fetchExternalSubtitles(title, year, subtitleCallback)
+
+            // Load video links (IMDb ID mechanism)
+            val imdbId = doc.selectFirst("#video-player-module")?.attr("data-videoid")
+            if (!imdbId.isNullOrBlank()) {
+                val servers = listOf(
+                    "https://geffe448mik.com/play/$imdbId",
+                    "https://vidsrc.sh/embed/movie/$imdbId",
+                    "https://2embed.cc/embed/$imdbId"
+                )
+                for (server in servers) {
+                    if (loadExtractor(server, mainUrl, subtitleCallback, callback)) {
                         emitted = true
                     }
                 }
             }
 
-            // 2. Tìm trong các thuộc tính data- của thẻ a
-            doc.select("a[data-iframe], a[data-link], a[data-server], .server a, .btn-play").forEach { a ->
-                val href = a.attr("data-iframe").ifBlank { 
-                    a.attr("data-link").ifBlank { a.attr("data-server").ifBlank { a.attr("abs:href") } } 
-                }
-                if (href.isNotBlank() && href.startsWith("http") && !href.contains("neodrive", true) && !href.contains("shrinkme", true)) {
-                    if (loadExtractor(href, mainUrl, subtitleCallback, callback)) {
-                        emittedUrls.add("Data Attribute: $href")
-                        emitted = true
-                    }
-                }
-            }
-
-            // 3. ✅ QUÉT TOÀN BỘ HTML ĐỂ TÌM LINK PHÁT VIDEO THẬT (Brute-force scan)
-            val playerKeywords = listOf("m3u8", "mp4", "mkv", "hetka", "vcloud", "vegadrive", "filebee", "fastdl", "mixdrop", "dood", "streamtape", "vidcloud", "filelions", "vidhide", "embed", "player", "stream")
-            val urlRegex = Regex("""https?://[^\s"'\[\],]+""")
-            val allUrls = urlRegex.findAll(html).map { 
-                it.value.replace("\\", "").trimEnd('.', ',', ';', ')', ']').trimStart('(') 
-            }.distinct()
-            
-            var potentialPlayersChecked = 0
-            for (url in allUrls) {
-                // Chỉ xử lý các URL chứa từ khóa player và KHÔNG phải là trang trung gian download
-                if (playerKeywords.any { url.contains(it, ignoreCase = true) } && 
-                    !url.contains("neodrive", ignoreCase = true) && 
-                    !url.contains("shrinkme", ignoreCase = true) &&
-                    !url.contains("vegamoviee.co.in", ignoreCase = true)) {
-                    
-                    potentialPlayersChecked++
-                    
-                    if (url.contains(".m3u8", ignoreCase = true) || url.contains(".mp4", ignoreCase = true) || url.contains(".mkv", ignoreCase = true)) {
-                        callback(newExtractorLink(name, "Direct Stream", url, ExtractorLinkType.VIDEO) {
-                            referer = mainUrl
-                            headers = videoHeaders
-                            quality = 1080
-                        })
-                        emittedUrls.add("Direct Video: $url")
-                        emitted = true
-                    } else {
-                        if (loadExtractor(url, mainUrl, subtitleCallback, callback)) {
-                            emittedUrls.add("Extractor Match: $url")
+            // Fallback: quét iframe và data-attributes
+            if (!emitted) {
+                doc.select("iframe, source, video").forEach { el ->
+                    val src = el.attr("abs:src").ifBlank { el.attr("abs:data-src") }.ifBlank { el.attr("abs:data-lazy-src") }
+                    if (src.isNotBlank() && src.startsWith("http") && !src.contains("neodrive", true)) {
+                        if (loadExtractor(src, mainUrl, subtitleCallback, callback)) {
                             emitted = true
                         }
                     }
                 }
             }
-            logBuilder.append("🔍 Total potential player URLs checked in HTML: $potentialPlayersChecked\n")
 
-            // 4. Báo cáo kết quả
-            if (emitted) {
-                logBuilder.append("✅ Successfully emitted URLs:\n${emittedUrls.distinct().joinToString("\n") { "   - $it" }}\n")
-                VegaLog.e("loadLinks", "✅ Successfully emitted links for: $data\n\n$logBuilder")
-            } else {
-                logBuilder.append("⚠️ HTML Snippet (First 500 chars): ${html.take(500).replace("\n", " ")}...\n")
-                VegaLog.e("loadLinks", "❌ No links emitted for: $data\n\n$logBuilder")
+            if (!emitted) {
+                VegaLog.e("loadLinks", "No links emitted for: $data", Exception("No embed player or m3u8 found"))
             }
             
             emitted
