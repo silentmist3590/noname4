@@ -10,3 +10,7 @@ cloudstream {
 android {
     namespace = "com.lagradost.motphimss"
 }
+
+dependencies {
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
+}
