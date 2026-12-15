@@ -10,7 +10,7 @@ cloudstream {
     language = "en"
     description = "Vega - Latest Bollywood, Hollywood Movies, Web Series & Dual Audio"
     authors = listOf("silentmist3590")
-    version = 12
+    version = 1
     status = 1
     tvTypes = listOf("Movie", "TvSeries")
 }
@@ -36,8 +36,9 @@ kotlin {
 }
 
 dependencies {
-    // ✅ ĐÃ SỬA: Sử dụng phiên bản cụ thể 4.5.2 để đảm bảo tương thích và tránh lỗi JitPack -SNAPSHOT
-    compileOnly("com.github.recloudstream.cloudstream:library:4.5.2")
+    // ✅ ĐÃ XÓA: Không cần khai báo dependency cloudstream ở đây.
+    // File build.gradle.kts gốc của repo đã tự động thêm "com.lagradost:cloudstream3:pre-release" 
+    // vào cấu hình "cloudstream" cho tất cả các module con.
     
     implementation("org.jsoup:jsoup:1.17.2")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
