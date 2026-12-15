@@ -10,8 +10,8 @@ cloudstream {
     language = "en"
     description = "Vega - Latest Bollywood, Hollywood Movies, Web Series & Dual Audio"
     authors = listOf("silentmist3590")
-    version = 11
-    status = 1 // 0: Down, 1: Ok, 2: Slow, 3: Beta-only
+    version = 1
+    status = 1
     tvTypes = listOf("Movie", "TvSeries")
 }
 
@@ -36,7 +36,7 @@ kotlin {
 }
 
 dependencies {
-    compileOnly("com.github.recloudstream:cloudstream:-SNAPSHOT")
-    implementation("org.jsoup:jsoup:1.17.2")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
-}
+    // ✅ ĐÃ SỬA: Tên artifact chính xác là 'library' thuộc group 'com.github.recloudstream.cloudstream'
+    compileOnly("com.github.recloudstream.cloudstream:library:-SNAPSHOT")
+    
+    implementation("org.jsoup:jsoup:1
