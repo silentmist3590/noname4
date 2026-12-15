@@ -94,7 +94,7 @@ class MephimChillProvider(
         "$mainUrl/the-loai/phim-18" to "Phim 18+"
     )
 
-    // ===== Trích xuất poster đúng =====
+    // ===== Trích xuất poster đúng (bỏ ảnh play button, giải mã proxy Next.js) =====
     private fun extractPosterUrl(anchor: Element): String {
         val imgs = anchor.select("img")
         if (imgs.isEmpty()) return ""
@@ -420,52 +420,37 @@ class MephimChillProvider(
                 println("MephimChill: thử WebViewResolver cho $embedUrl")
                 try {
                     val resolver = WebViewResolver(Regex("""\.m3u8|\.mp4"""))
-                    val sniffed = resolver.resolveUsingWebView(
+                    // resolveUsingWebView trả về Pair<Request?, List<...>>
+                    // .first là Request? đã bắt được (có .url)
+                    val sniffedRequest = resolver.resolveUsingWebView(
                         requestCreator(
                             "GET", embedUrl,
-                            headers = mapOf(
-                                "Referer" to referers.first(),
-                                "User-Agent" to userAgent
-                            )
+                            headers = mapOf("User-Agent" to userAgent),
+                            referer = referers.first()
                         )
-                    )
-                    sniffed?.forEach { url ->
-                        println("MephimChill: WebView sniff được: $url")
-                        if (url.contains(".m3u8")) {
-                            callback(
-                                newExtractorLink(
-                                    source = name,
-                                    name = name,
-                                    url = url,
-                                    type = ExtractorLinkType.M3U8
-                                ) {
-                                    this.referer = referers.first()
-                                    this.headers = mapOf(
-                                        "Referer" to referers.first(),
-                                        "User-Agent" to userAgent
-                                    )
-                                }
-                            )
-                            found = true
-                            extracted = true
-                        } else if (url.contains(".mp4")) {
-                            callback(
-                                newExtractorLink(
-                                    source = name,
-                                    name = name,
-                                    url = url,
-                                    type = ExtractorLinkType.VIDEO
-                                ) {
-                                    this.referer = referers.first()
-                                    this.headers = mapOf(
-                                        "Referer" to referers.first(),
-                                        "User-Agent" to userAgent
-                                    )
-                                }
-                            )
-                            found = true
-                            extracted = true
-                        }
+                    ).first
+
+                    val videoUrl = sniffedRequest?.url?.toString()
+                    println("MephimChill: WebView sniff được: $videoUrl")
+
+                    if (!videoUrl.isNullOrBlank()) {
+                        val isM3u8 = videoUrl.contains(".m3u8")
+                        callback(
+                            newExtractorLink(
+                                source = name,
+                                name = name,
+                                url = videoUrl,
+                                type = if (isM3u8) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+                            ) {
+                                this.referer = referers.first()
+                                this.headers = mapOf(
+                                    "Referer" to referers.first(),
+                                    "User-Agent" to userAgent
+                                )
+                            }
+                        )
+                        found = true
+                        extracted = true
                     }
                 } catch (e: Exception) {
                     println("MephimChill: WebViewResolver lỗi: ${e.message}")
