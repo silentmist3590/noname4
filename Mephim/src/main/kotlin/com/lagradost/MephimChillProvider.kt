@@ -1,5 +1,7 @@
 package com.lagradost
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.CloudflareKiller
@@ -46,6 +48,18 @@ class MephimChillProvider(
             "Origin" to mainUrl
         )
 
+    // ===== Hàm copy clipboard để debug =====
+    private fun copyToClipboard(label: String, text: String) {
+        try {
+            val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clip = ClipData.newPlainText(label, text)
+            clipboard.setPrimaryClip(clip)
+            println("MephimChill: đã copy '$label' vào clipboard (${text.length} chars)")
+        } catch (e: Exception) {
+            println("MephimChill: copyToClipboard lỗi: ${e.message}")
+        }
+    }
+
     // ===== Request an toàn: timeout + vượt Cloudflare =====
     private suspend fun safeGet(
         url: String,
@@ -55,7 +69,6 @@ class MephimChillProvider(
         val headers = defaultHeaders + extraHeaders + mapOf("Referer" to referer)
 
         return withTimeoutOrNull(15_000L) {
-            // Lớp 1: app.get thường
             val first = runCatching { app.get(url, headers = headers) }.getOrNull()
             if (first != null && first.code !in 400..499 &&
                 !first.text.contains("Just a moment", ignoreCase = true) &&
@@ -66,7 +79,6 @@ class MephimChillProvider(
             }
             println("MephimChill: lớp 1 thất bại code=${first?.code}, len=${first?.text?.length} → $url")
 
-            // Lớp 2: CloudflareKiller
             val second = runCatching {
                 app.get(url, headers = headers, interceptor = CloudflareKiller()).text
             }.getOrNull()
@@ -82,10 +94,8 @@ class MephimChillProvider(
         } ?: "".also { println("MephimChill: safeGet TIMEOUT cho $url") }
     }
 
-    // ===== Parse HTML =====
     private fun parseHtml(html: String): Document = Jsoup.parse(html, mainUrl)
 
-    // ===== 5 hàng phim theo yêu cầu =====
     override val mainPage = mainPageOf(
         "$mainUrl/the-loai/hanh-dong" to "Hành Động",
         "$mainUrl/the-loai/phim-hai" to "Hài",
@@ -94,12 +104,11 @@ class MephimChillProvider(
         "$mainUrl/the-loai/phim-18" to "Phim 18+"
     )
 
-    // ===== Trích xuất poster đúng (bỏ ảnh play button, giải mã proxy Next.js) =====
+    // ===== Trích xuất poster =====
     private fun extractPosterUrl(anchor: Element): String {
         val imgs = anchor.select("img")
         if (imgs.isEmpty()) return ""
 
-        // Bỏ qua ảnh có alt/class/src chứa "icon" hoặc "play"
         val posterImg = imgs.firstOrNull { img ->
             val alt = img.attr("alt").lowercase()
             val cls = img.className().lowercase()
@@ -108,13 +117,11 @@ class MephimChillProvider(
                     !cls.contains("play") && !src.contains("play-button")
         } ?: return ""
 
-        // Ưu tiên data-src, sau đó data-original, cuối cùng src
         val rawUrl = posterImg.attr("data-src").ifBlank {
             posterImg.attr("data-original").ifBlank { posterImg.attr("src") }
         }
         if (rawUrl.isBlank()) return ""
 
-        // Giải mã proxy Next.js: /_next/image?url=...&w=...&q=75
         if (rawUrl.contains("/_next/image") && rawUrl.contains("url=")) {
             val encoded = rawUrl.substringAfter("url=").substringBefore("&")
             try {
@@ -126,7 +133,6 @@ class MephimChillProvider(
         return fixUrl(rawUrl)
     }
 
-    // ===== Trích xuất phim từ HTML (dùng chung cho mainPage & search) =====
     private fun extractMovies(html: String, label: String): List<SearchResponse> {
         val document = parseHtml(html)
 
@@ -163,31 +169,23 @@ class MephimChillProvider(
             if (items.isNotEmpty()) return items
         }
 
-        val allHrefs = document.select("a[href]").map { it.attr("href") }
-            .filter { it.contains("phim", ignoreCase = true) }
-            .distinct().take(20)
-        println("MephimChill: [$label] không tìm thấy phim. Mẫu href: $allHrefs")
         return emptyList()
     }
 
-    // ===== Lấy danh sách phim cho trang chính =====
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         return try {
             val url = "${request.data}?page=$page"
             println("MephimChill: getMainPage → $url")
-
             val html = safeGet(url)
             println("MephimChill: getMainPage HTML length=${html.length}")
 
             if (html.length < 1000) {
-                println("MephimChill: HTML quá ngắn, nội dung: ${html.take(300)}")
                 return newHomePageResponse(request.name, emptyList())
             }
 
             val items = extractMovies(html, request.name)
             newHomePageResponse(request.name, items)
         } catch (e: CancellationException) {
-            println("MephimChill: getMainPage bị hủy (CancellationException)")
             newHomePageResponse(request.name, emptyList())
         } catch (e: Exception) {
             println("MephimChill: getMainPage lỗi: ${e.message}")
@@ -195,7 +193,6 @@ class MephimChillProvider(
         }
     }
 
-    // ===== Tìm kiếm =====
     override suspend fun search(query: String): List<SearchResponse> {
         return try {
             val encoded = URLEncoder.encode(query, "UTF-8")
@@ -203,7 +200,6 @@ class MephimChillProvider(
             val html = safeGet(url)
             extractMovies(html, "search:$query")
         } catch (e: CancellationException) {
-            println("MephimChill: search bị hủy")
             emptyList()
         } catch (e: Exception) {
             println("MephimChill: search lỗi: ${e.message}")
@@ -211,7 +207,6 @@ class MephimChillProvider(
         }
     }
 
-    // ===== Load chi tiết phim =====
     override suspend fun load(url: String): LoadResponse? {
         return try {
             val html = safeGet(url)
@@ -231,7 +226,6 @@ class MephimChillProvider(
                 ?: document.selectFirst("meta[property=video:release_date]")
                     ?.attr("content")?.take(4)?.toIntOrNull()
 
-            // Danh sách tập (nếu là phim bộ)
             val episodes = document.select(
                 "div.episode a, div.list-episode a, a.episode, div.server a"
             ).mapIndexed { i, el ->
@@ -257,7 +251,6 @@ class MephimChillProvider(
                 }
             }
         } catch (e: CancellationException) {
-            println("MephimChill: load bị hủy")
             null
         } catch (e: Exception) {
             println("MephimChill: load lỗi: ${e.message}")
@@ -265,20 +258,32 @@ class MephimChillProvider(
         }
     }
 
-    // ===== Load link video =====
+    // ===== Load link video (đã bổ sung clipboard log và cải thiện tìm watchUrl) =====
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        return try {
-            println("MephimChill: loadLinks bắt đầu với data=$data")
+        val debugLog = StringBuilder()
+        fun log(msg: String) {
+            println("MephimChill: $msg")
+            debugLog.appendLine(msg)
+        }
 
-            // Bước 1: Tải trang chi tiết phim
+        try {
+            log("=== loadLinks BẮT ĐẦU ===")
+            log("data = $data")
+
+            // Bước 1: Tải trang chi tiết
             val detailHtml = safeGet(data, referer = mainUrl)
             val detailDoc = parseHtml(detailHtml)
-            println("MephimChill: trang chi tiết HTML len=${detailHtml.length}")
+            log("trang chi tiết HTML len = ${detailHtml.length}")
+
+            // Ghi lại tất cả các href có chứa "tap" hoặc "maychu" để debug
+            val specialHrefs = detailDoc.select("a[href]").map { it.attr("href") }
+                .filter { it.contains("tap=", true) || it.contains("maychu=", true) }
+            log("Các href chứa tap/maychu: $specialHrefs")
 
             // Bước 2: Tìm nút "Xem phim"
             val watchSelectors = listOf(
@@ -286,6 +291,8 @@ class MephimChillProvider(
                 "a:contains(Xem)",
                 "a[href*=/xem-phim/]",
                 "a[href*=/watch/]",
+                "a[href*=tap=]",
+                "a[href*=maychu=]",
                 "a.watch-btn",
                 "a.btn-watch",
                 "button:contains(Xem phim)",
@@ -298,42 +305,42 @@ class MephimChillProvider(
                 val element = detailDoc.selectFirst(selector)
                 if (element != null) {
                     val href = element.attr("href").ifBlank { element.attr("data-href") }
+                    log("selector '$selector' → href='$href'")
                     if (href.isNotBlank()) {
                         watchUrl = fixUrl(href)
-                        println("MephimChill: nút xem selector='$selector' → $watchUrl")
+                        log("→ watchUrl = $watchUrl")
                         break
                     }
                 }
             }
 
-            // Fallback: iframe có sẵn trong trang chi tiết
+            // Fallback: nếu không tìm thấy nút, thử xây dựng URL từ data + query parameters
             if (watchUrl == null) {
-                println("MephimChill: không có nút Xem phim, thử iframe trong trang chi tiết")
-                val iframes = detailDoc.select(
-                    "iframe, div.player-embed iframe, div.embed-responsive iframe"
-                ).mapNotNull {
-                    it.attr("src").ifBlank { it.attr("data-src") }.ifBlank { null }
+                log("Không tìm thấy nút Xem phim. Thử fallback xây dựng URL từ data.")
+                // Thử thêm ?tap=FULL&maychu=vietsub (dựa trên thông tin người dùng)
+                val fallbackUrl = if (data.contains("?")) {
+                    "$data&tap=FULL&maychu=vietsub"
+                } else {
+                    "$data?tap=FULL&maychu=vietsub"
                 }
-                if (iframes.isNotEmpty()) {
-                    val referers = listOf(data, mainUrl)
-                    return extractFromIframes(iframes, referers, subtitleCallback, callback)
-                }
-                println("MephimChill: không có iframe trong trang chi tiết")
-                return false
+                log("Fallback URL thử nghiệm: $fallbackUrl")
+                // Tạm thời dùng fallback này để kiểm tra
+                watchUrl = fallbackUrl
             }
 
-            // Bước 3: Tải trang xem phim (referer là trang chi tiết)
-            println("MephimChill: tải trang xem → $watchUrl")
+            // Bước 3: Tải trang xem
+            log("tải trang xem → $watchUrl")
             val watchHtml = safeGet(watchUrl, referer = data)
             val watchDoc = parseHtml(watchHtml)
-            println("MephimChill: trang xem HTML len=${watchHtml.length}")
+            log("trang xem HTML len = ${watchHtml.length}")
 
             if (watchHtml.length < 500) {
-                println("MephimChill: trang xem quá ngắn, có thể bị chặn")
+                log("trang xem quá ngắn, có thể bị chặn hoặc URL sai")
+                copyToClipboard("MephimChill Debug", debugLog.toString())
                 return false
             }
 
-            // Bước 4: Tìm iframe trong trang xem
+            // Bước 4: Tìm iframe
             val iframes = watchDoc.select(
                 "iframe, div.player-embed iframe, div.embed-responsive iframe, div#player iframe"
             ).mapNotNull { el ->
@@ -341,87 +348,95 @@ class MephimChillProvider(
                 src.ifBlank { null }
             }
 
-            println("MephimChill: tìm thấy ${iframes.size} iframe trong trang xem")
+            log("tìm thấy ${iframes.size} iframe trong trang xem")
+            iframes.forEachIndexed { i, url -> log("iframe[$i] = $url") }
 
-            // Danh sách referer theo thứ tự ưu tiên
             val referers = listOf(watchUrl, data, mainUrl)
 
             if (iframes.isEmpty()) {
-                // Fallback: tìm link m3u8/mp4 trực tiếp trong HTML/script
                 val directLinks = findDirectVideoLinks(watchHtml)
+                log("không có iframe, tìm thấy ${directLinks.size} link trực tiếp")
                 if (directLinks.isNotEmpty()) {
-                    println("MephimChill: tìm thấy ${directLinks.size} link trực tiếp")
-                    return extractDirectLinks(directLinks, watchUrl, subtitleCallback, callback)
+                    directLinks.forEachIndexed { i, l -> log("direct[$i] = $l") }
+                    val result = extractDirectLinks(directLinks, watchUrl, subtitleCallback, callback)
+                    copyToClipboard("MephimChill Debug", debugLog.toString())
+                    return result
                 }
-                println("MephimChill: không có iframe hoặc link trực tiếp")
+                log("không có iframe hoặc link trực tiếp")
+                copyToClipboard("MephimChill Debug", debugLog.toString())
                 return false
             }
 
-            // Bước 5: Trích xuất video từ iframe (nhiều referer + fallback)
-            return extractFromIframes(iframes, referers, subtitleCallback, callback)
+            // Bước 5: Trích xuất từ iframe
+            val result = extractFromIframesWithLog(iframes, referers, subtitleCallback, callback, ::log)
+            copyToClipboard("MephimChill Debug", debugLog.toString())
+            return result
 
         } catch (e: CancellationException) {
-            println("MephimChill: loadLinks bị hủy")
-            false
+            log("loadLinks bị hủy")
+            copyToClipboard("MephimChill Debug", debugLog.toString())
+            return false
         } catch (e: Exception) {
-            println("MephimChill: loadLinks lỗi: ${e.message}")
-            false
+            log("loadLinks lỗi: ${e.message}")
+            copyToClipboard("MephimChill Debug", debugLog.toString())
+            return false
         }
     }
 
-    // ===== Trích xuất từ iframe: 3 cách fallback =====
-    private suspend fun extractFromIframes(
+    // ===== Trích xuất từ iframe (có log) =====
+    private suspend fun extractFromIframesWithLog(
         iframes: List<String>,
         referers: List<String>,
         subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
+        callback: (ExtractorLink) -> Unit,
+        log: (String) -> Unit
     ): Boolean {
         var found = false
 
         for (raw in iframes) {
             val embedUrl = fixUrl(raw)
             var extracted = false
-            println("MephimChill: xử lý iframe → $embedUrl")
+            log("xử lý iframe → $embedUrl")
 
-            // --- Cách 1: loadExtractor với nhiều referer ---
+            // Cách 1: loadExtractor với nhiều referer
             for (ref in referers) {
                 if (extracted) break
                 try {
-                    println("MephimChill: thử loadExtractor ref=$ref")
+                    log("thử loadExtractor ref=$ref")
                     loadExtractor(embedUrl, ref, subtitleCallback) { link ->
                         found = true
                         extracted = true
                         callback(link)
+                        log("loadExtractor THÀNH CÔNG: ${link.url}")
                     }
                 } catch (e: Exception) {
-                    println("MephimChill: loadExtractor lỗi (ref=$ref): ${e.message}")
+                    log("loadExtractor lỗi (ref=$ref): ${e.message}")
                 }
             }
 
-            // --- Cách 2: tải iframe và tìm link tĩnh ---
+            // Cách 2: tải iframe và tìm link tĩnh
             if (!extracted) {
-                println("MephimChill: loadExtractor thất bại, thử tải iframe trực tiếp")
+                log("loadExtractor thất bại, thử tải iframe trực tiếp")
                 try {
                     val iframeHtml = safeGet(embedUrl, referer = referers.first())
                     val directLinks = findDirectVideoLinks(iframeHtml)
+                    log("tìm thấy ${directLinks.size} link trong iframe")
                     if (directLinks.isNotEmpty()) {
-                        println("MephimChill: tìm thấy ${directLinks.size} link trong iframe")
+                        directLinks.forEachIndexed { i, l -> log("iframeDirect[$i] = $l") }
                         extractDirectLinks(directLinks, referers.first(), subtitleCallback, callback)
                         found = true
                         extracted = true
                     }
                 } catch (e: Exception) {
-                    println("MephimChill: tải iframe lỗi: ${e.message}")
+                    log("tải iframe lỗi: ${e.message}")
                 }
             }
 
-            // --- Cách 3: WebViewResolver sniff link động ---
+            // Cách 3: WebViewResolver
             if (!extracted) {
-                println("MephimChill: thử WebViewResolver cho $embedUrl")
+                log("thử WebViewResolver cho $embedUrl")
                 try {
                     val resolver = WebViewResolver(Regex("""\.m3u8|\.mp4"""))
-                    // resolveUsingWebView trả về Pair<Request?, List<...>>
-                    // .first là Request? đã bắt được (có .url)
                     val sniffedRequest = resolver.resolveUsingWebView(
                         requestCreator(
                             "GET", embedUrl,
@@ -431,7 +446,7 @@ class MephimChillProvider(
                     ).first
 
                     val videoUrl = sniffedRequest?.url?.toString()
-                    println("MephimChill: WebView sniff được: $videoUrl")
+                    log("WebView sniff được: $videoUrl")
 
                     if (!videoUrl.isNullOrBlank()) {
                         val isM3u8 = videoUrl.contains(".m3u8")
@@ -453,19 +468,18 @@ class MephimChillProvider(
                         extracted = true
                     }
                 } catch (e: Exception) {
-                    println("MephimChill: WebViewResolver lỗi: ${e.message}")
+                    log("WebViewResolver lỗi: ${e.message}")
                 }
             }
 
             if (!extracted) {
-                println("MephimChill: KHÔNG trích xuất được link từ $embedUrl")
+                log("KHÔNG trích xuất được link từ $embedUrl")
             }
         }
 
         return found
     }
 
-    // ===== Tìm link video trực tiếp trong HTML/script =====
     private fun findDirectVideoLinks(html: String): List<String> {
         val links = mutableListOf<String>()
         Regex("""(https?://[^\s"'<>]+\.m3u8[^\s"'<>]*)""").findAll(html).forEach {
@@ -477,7 +491,6 @@ class MephimChillProvider(
         return links.distinct()
     }
 
-    // ===== Trích xuất từ link trực tiếp (dùng loadExtractor — version-agnostic) =====
     private suspend fun extractDirectLinks(
         links: List<String>,
         referer: String,
@@ -494,8 +507,6 @@ class MephimChillProvider(
                     callback(l)
                 }
                 if (!extractedThis) {
-                    // Fallback tạo ExtractorLink thủ công
-                    println("MephimChill: loadExtractor không trả link, tạo thủ công cho $link")
                     callback(
                         newExtractorLink(
                             source = name,
@@ -523,7 +534,6 @@ class MephimChillProvider(
         return found
     }
 
-    // ===== Chuẩn hóa URL =====
     private fun fixUrl(url: String): String {
         return when {
             url.startsWith("http") -> url
