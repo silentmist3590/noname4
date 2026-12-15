@@ -5,10 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
-import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKey
 import com.lagradost.cloudstream3.CommonActivity
-import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
-import com.lagradost.cloudstream3.plugins.Plugin
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.loadExtractor
@@ -28,16 +25,7 @@ private object VegaLog {
     }
 }
 
-@CloudstreamPlugin
-class VegaPlugin : Plugin() {
-    override fun load(context: Context) {
-        CloudflareHelper.appContext = context.applicationContext
-        // Bạn có thể điền API key tại đây hoặc để người dùng tự điền qua UI
-        // setKey("vega_opensub_key", "YOUR_API_KEY")
-        registerMainAPI(VegaProvider())
-    }
-}
-
+// ⚠️ CHÚ Ý: Class VegaProvider bắt đầu từ đây. KHÔNG có class VegaPlugin ở file này.
 class VegaProvider : MainAPI() {
     override var mainUrl = "https://vegamoviee.co.in"
     override var name = "Vega"
@@ -65,18 +53,19 @@ class VegaProvider : MainAPI() {
             val html = response.text
             if (html.length > 1000 && !CloudflareHelper.isBlockPage(html)) {
                 return org.jsoup.Jsoup.parse(html, url)
+            } else {
+                VegaLog.e("Fetch", "Standard request returned block page or short HTML. Length: ${html.length}")
             }
+        } else {
+            VegaLog.e("Fetch", "Standard request failed for: $url")
         }
 
+        VegaLog.e("Fetch", "Switching to WebView bypass for: $url")
         val doc = CloudflareHelper.webViewFetch(url, mainUrl)
-        if (doc != null) return doc
-
-        val mobileHeaders = headers + ("User-Agent" to "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Mobile Safari/537.36")
-        val lastResort = runCatching { app.get(url, headers = mobileHeaders, timeout = 20) }.getOrNull()
-        
-        return if (lastResort != null && lastResort.text.length > 1000 && !CloudflareHelper.isBlockPage(lastResort.text)) {
-            org.jsoup.Jsoup.parse(lastResort.text, url)
-        } else null
+        if (doc == null) {
+            VegaLog.e("Fetch", "❌ WebView bypass ALSO FAILED or returned null for: $url")
+        }
+        return doc
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
@@ -88,7 +77,11 @@ class VegaProvider : MainAPI() {
                 "$baseUrl/page/$page/"
             }
             val doc = fetchWithCFBypass(url) ?: throw Exception("Failed to fetch document")
-            newHomePageResponse(request.name, parseList(doc), hasNext = true)
+            if (doc.text().contains("cloudflare", true) && doc.text().contains("attention", true)) {
+                VegaLog.e("getMainPage", "Still blocked by Cloudflare after WebView attempt")
+            }
+            val items = parseList(doc)
+            newHomePageResponse(request.name, items, hasNext = items.isNotEmpty())
         } catch (e: Exception) {
             VegaLog.e("getMainPage", "Failed to load ${request.name} page $page", e)
             newHomePageResponse(request.name, emptyList(), hasNext = false)
@@ -223,172 +216,4 @@ class VegaProvider : MainAPI() {
         fun processSub(name: String, url: String, lang: String) {
             val lowerLang = lang.lowercase()
             val isVi = viLangs.any { lowerLang.contains(it) }
-            val isEn = enLangs.any { lowerLang.contains(it) }
-
-            if (isVi && viCount < maxVi) {
-                subtitleCallback(SubtitleFile(name, url))
-                viCount++
-            } else if (isEn && viCount == 0 && enCount < maxEn) {
-                subtitleCallback(SubtitleFile(name, url))
-                enCount++
-            }
-        }
-
-        // Lấy API key từ storage (sẽ trả về null nếu chưa được set)
-        val openSubKey = getKey("vega_opensub_key")
-        val subdlKey = getKey("vega_subdl_key")
-        val wyzieKey = getKey("vega_wyzie_key")
-
-        // LỚP 1: OpenSubtitles (chỉ chạy nếu có key)
-        if (!openSubKey.isNullOrBlank()) {
-            runCatching {
-                val osUrl = "https://api.opensubtitles.com/api/v1/subtitles?query=$encodedQuery"
-                val headers = mapOf("Api-Key" to openSubKey, "Content-Type" to "application/json")
-                val res = app.get(osUrl, headers = headers, timeout = 10)
-                val json = org.json.JSONObject(res.text)
-                val data = json.optJSONArray("data")
-                if (data != null) {
-                    for (i in 0 until data.length()) {
-                        val obj = data.getJSONObject(i)
-                        val attributes = obj.optJSONObject("attributes")
-                        if (attributes != null) {
-                            val lang = attributes.optString("language")
-                            val files = attributes.optJSONArray("files")
-                            if (files != null && files.length() > 0) {
-                                val fileId = files.getJSONObject(0).optInt("file_id")
-                                val subName = attributes.optString("release") ?: title
-                                val downloadUrl = "https://api.opensubtitles.com/api/v1/download?file_id=$fileId"
-                                
-                                val downloadRes = app.get(downloadUrl, headers = headers, timeout = 10)
-                                val downloadJson = org.json.JSONObject(downloadRes.text)
-                                val link = downloadJson.optString("link")
-                                
-                                if (link.isNotBlank()) {
-                                    processSub(subName, link, lang)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // LỚP 2: SubDL (chỉ chạy nếu có key)
-        if (!subdlKey.isNullOrBlank()) {
-            runCatching {
-                val subdlUrl = "https://api.subdl.com/api/v1/subtitles?api_key=$subdlKey&query=$encodedQuery"
-                val res = app.get(subdlUrl, timeout = 10)
-                val json = org.json.JSONObject(res.text)
-                val subtitles = json.optJSONArray("subtitles")
-                if (subtitles != null) {
-                    for (i in 0 until subtitles.length()) {
-                        val obj = subtitles.getJSONObject(i)
-                        val lang = obj.optString("language")
-                        val url = obj.optString("url")
-                        val name = obj.optString("release") ?: title
-                        if (url.isNotBlank()) {
-                            processSub(name, url, lang)
-                        }
-                    }
-                }
-            }
-        }
-
-        // LỚP 3: Wyzie Sub (chỉ chạy nếu có key)
-        if (!wyzieKey.isNullOrBlank()) {
-            runCatching {
-                val wyzieUrl = "https://api.wyzie.com/subtitles?search=$encodedQuery&api_key=$wyzieKey"
-                val res = app.get(wyzieUrl, timeout = 10)
-                val jsonArray = org.json.JSONArray(res.text)
-                for (i in 0 until jsonArray.length()) {
-                    val obj = jsonArray.getJSONObject(i)
-                    val lang = obj.optString("language")
-                    val url = obj.optString("download_url")
-                    val name = obj.optString("name") ?: title
-                    if (url.isNotBlank()) {
-                        processSub(name, url, lang)
-                    }
-                }
-            }
-        }
-    }
-
-    override suspend fun loadLinks(
-        data: String,
-        isCasting: Boolean,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
-    ): Boolean {
-        return try {
-            var emitted = false
-            val doc = fetchWithCFBypass(data) ?: return false
-            val html = doc.html()
-            val videoHeaders = CloudflareHelper.headersOf(mainUrl)
-
-            val title = doc.selectFirst("h1, .entry-title, .movie-title")?.text()?.trim() ?: "Unknown"
-            val year = Regex("""\b(19|20)\d{2}\b""").find(doc.text())?.value?.toIntOrNull()
-
-            // 1. Load phụ đề từ chính trang web
-            doc.select("track[kind=subtitles], track[kind=captions]").forEach { track ->
-                val src = track.attr("abs:src")
-                val lang = track.attr("srclang").ifBlank { "Unknown" }
-                val label = track.attr("label").ifBlank { lang }
-                if (src.isNotBlank()) subtitleCallback(SubtitleFile(label, src))
-            }
-
-            doc.select("a").forEach { a ->
-                val href = a.attr("abs:href")
-                val text = a.text().trim().lowercase()
-                if (href.isNotBlank() && (href.endsWith(".srt") || href.endsWith(".vtt") || href.endsWith(".ass") || 
-                    text.contains("subtitle") || text.contains("vietsub") || text.contains("phụ đề"))) {
-                    
-                    val lang = when {
-                        text.contains("vietsub") || text.contains("vietnamese") || text.contains("tiếng việt") -> "Vietnamese"
-                        text.contains("english") || text.contains("eng") || text.contains("anh") -> "English"
-                        else -> "Unknown"
-                    }
-                    subtitleCallback(SubtitleFile(lang, href))
-                }
-            }
-
-            // 2. Load phụ đề từ bên ngoài (OpenSub, SubDL, Wyzie)
-            fetchExternalSubtitles(title, year, subtitleCallback)
-
-            // 3. Load video links qua IMDb ID mechanism
-            val imdbId = doc.selectFirst("#video-player-module")?.attr("data-videoid")
-            if (!imdbId.isNullOrBlank()) {
-                val servers = listOf(
-                    "https://geffe448mik.com/play/$imdbId",
-                    "https://vidsrc.sh/embed/movie/$imdbId",
-                    "https://2embed.cc/embed/$imdbId"
-                )
-                for (server in servers) {
-                    if (loadExtractor(server, mainUrl, subtitleCallback, callback)) {
-                        emitted = true
-                    }
-                }
-            }
-
-            // 4. Fallback: quét iframe và data-attributes
-            if (!emitted) {
-                doc.select("iframe, source, video").forEach { el ->
-                    val src = el.attr("abs:src").ifBlank { el.attr("abs:data-src") }.ifBlank { el.attr("abs:data-lazy-src") }
-                    if (src.isNotBlank() && src.startsWith("http") && !src.contains("neodrive", true)) {
-                        if (loadExtractor(src, mainUrl, subtitleCallback, callback)) {
-                            emitted = true
-                        }
-                    }
-                }
-            }
-
-            if (!emitted) {
-                VegaLog.e("loadLinks", "No links emitted for: $data", Exception("No embed player or m3u8 found"))
-            }
-            
-            emitted
-        } catch (e: Exception) {
-            VegaLog.e("loadLinks", "Critical failure extracting links for: $data", e)
-            false
-        }
-    }
-}
+            val isEn = enLangs.any { lowerLang.contains(it)
