@@ -4,7 +4,11 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
+import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKey
 import com.lagradost.cloudstream3.CommonActivity
+import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
+import com.lagradost.cloudstream3.plugins.Plugin
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.loadExtractor
@@ -24,17 +28,14 @@ private object VegaLog {
     }
 }
 
-// ==========================================================
-// CƠ CHẾ QUẢN LÝ API KEY CHO CÁC NGUỒN PHỤ ĐỀ
-// ==========================================================
-private object VegaKeys {
-    const val OPENSUB_API_KEY = "opensub_api_key"
-    const val SUBDL_API_KEY = "subdl_api_key"
-    const val WYZIE_API_KEY = "wyzie_api_key"
-    
-    // Fallback public keys (nếu API cho phép dùng không cần key riêng)
-    const val OPENSUB_PUBLIC_KEY = "IEC2p9z1B9JQXcq2VlF5QZz0QZz0QZz0" // Thay bằng key public nếu có
-    const val SUBDL_PUBLIC_KEY = "public_key" // Thay bằng key public nếu có
+@CloudstreamPlugin
+class VegaPlugin : Plugin() {
+    override fun load(context: Context) {
+        CloudflareHelper.appContext = context.applicationContext
+        // Bạn có thể điền API key tại đây hoặc để người dùng tự điền qua UI
+        // setKey("vega_opensub_key", "YOUR_API_KEY")
+        registerMainAPI(VegaProvider())
+    }
 }
 
 class VegaProvider : MainAPI() {
@@ -203,9 +204,6 @@ class VegaProvider : MainAPI() {
         }
     }
 
-    // ==========================================================
-    // CƠ CHẾ LOAD PHỤ ĐỀ 3 LỚP VỚI API KEY
-    // ==========================================================
     private suspend fun fetchExternalSubtitles(
         title: String,
         year: Int?,
@@ -236,20 +234,16 @@ class VegaProvider : MainAPI() {
             }
         }
 
-        // Đọc API key từ storage của plugin
-        val openSubKey = getKey(VegaKeys.OPENSUB_API_KEY) ?: VegaKeys.OPENSUB_PUBLIC_KEY
-        val subdlKey = getKey(VegaKeys.SUBDL_API_KEY) ?: VegaKeys.SUBDL_PUBLIC_KEY
-        val wyzieKey = getKey(VegaKeys.WYZIE_API_KEY)
+        // Lấy API key từ storage (sẽ trả về null nếu chưa được set)
+        val openSubKey = getKey("vega_opensub_key")
+        val subdlKey = getKey("vega_subdl_key")
+        val wyzieKey = getKey("vega_wyzie_key")
 
-        // LỚP 1: OpenSubtitles
-        if (openSubKey.isNotBlank()) {
+        // LỚP 1: OpenSubtitles (chỉ chạy nếu có key)
+        if (!openSubKey.isNullOrBlank()) {
             runCatching {
                 val osUrl = "https://api.opensubtitles.com/api/v1/subtitles?query=$encodedQuery"
-                val headers = mapOf(
-                    "Api-Key" to openSubKey,
-                    "Content-Type" to "application/json",
-                    "User-Agent" to "VegaProvider v1.0"
-                )
+                val headers = mapOf("Api-Key" to openSubKey, "Content-Type" to "application/json")
                 val res = app.get(osUrl, headers = headers, timeout = 10)
                 val json = org.json.JSONObject(res.text)
                 val data = json.optJSONArray("data")
@@ -265,7 +259,6 @@ class VegaProvider : MainAPI() {
                                 val subName = attributes.optString("release") ?: title
                                 val downloadUrl = "https://api.opensubtitles.com/api/v1/download?file_id=$fileId"
                                 
-                                // Gọi API download để lấy link thật
                                 val downloadRes = app.get(downloadUrl, headers = headers, timeout = 10)
                                 val downloadJson = org.json.JSONObject(downloadRes.text)
                                 val link = downloadJson.optString("link")
@@ -277,11 +270,11 @@ class VegaProvider : MainAPI() {
                         }
                     }
                 }
-            }.onFailure { VegaLog.e("OpenSub", "Failed to fetch subtitles", it) }
+            }
         }
 
-        // LỚP 2: SubDL
-        if (subdlKey.isNotBlank()) {
+        // LỚP 2: SubDL (chỉ chạy nếu có key)
+        if (!subdlKey.isNullOrBlank()) {
             runCatching {
                 val subdlUrl = "https://api.subdl.com/api/v1/subtitles?api_key=$subdlKey&query=$encodedQuery"
                 val res = app.get(subdlUrl, timeout = 10)
@@ -298,10 +291,10 @@ class VegaProvider : MainAPI() {
                         }
                     }
                 }
-            }.onFailure { VegaLog.e("SubDL", "Failed to fetch subtitles", it) }
+            }
         }
 
-        // LỚP 3: Wyzie Sub
+        // LỚP 3: Wyzie Sub (chỉ chạy nếu có key)
         if (!wyzieKey.isNullOrBlank()) {
             runCatching {
                 val wyzieUrl = "https://api.wyzie.com/subtitles?search=$encodedQuery&api_key=$wyzieKey"
@@ -316,7 +309,7 @@ class VegaProvider : MainAPI() {
                         processSub(name, url, lang)
                     }
                 }
-            }.onFailure { VegaLog.e("Wyzie", "Failed to fetch subtitles", it) }
+            }
         }
     }
 
@@ -332,18 +325,15 @@ class VegaProvider : MainAPI() {
             val html = doc.html()
             val videoHeaders = CloudflareHelper.headersOf(mainUrl)
 
-            // Lấy tiêu đề và năm để tìm phụ đề bên ngoài
             val title = doc.selectFirst("h1, .entry-title, .movie-title")?.text()?.trim() ?: "Unknown"
             val year = Regex("""\b(19|20)\d{2}\b""").find(doc.text())?.value?.toIntOrNull()
 
-            // Load phụ đề từ chính trang web
+            // 1. Load phụ đề từ chính trang web
             doc.select("track[kind=subtitles], track[kind=captions]").forEach { track ->
                 val src = track.attr("abs:src")
                 val lang = track.attr("srclang").ifBlank { "Unknown" }
                 val label = track.attr("label").ifBlank { lang }
-                if (src.isNotBlank()) {
-                    subtitleCallback(SubtitleFile(label, src))
-                }
+                if (src.isNotBlank()) subtitleCallback(SubtitleFile(label, src))
             }
 
             doc.select("a").forEach { a ->
@@ -361,10 +351,10 @@ class VegaProvider : MainAPI() {
                 }
             }
 
-            // Load phụ đề từ OpenSub, SubDL, Wyzie
+            // 2. Load phụ đề từ bên ngoài (OpenSub, SubDL, Wyzie)
             fetchExternalSubtitles(title, year, subtitleCallback)
 
-            // Load video links (IMDb ID mechanism)
+            // 3. Load video links qua IMDb ID mechanism
             val imdbId = doc.selectFirst("#video-player-module")?.attr("data-videoid")
             if (!imdbId.isNullOrBlank()) {
                 val servers = listOf(
@@ -379,7 +369,7 @@ class VegaProvider : MainAPI() {
                 }
             }
 
-            // Fallback: quét iframe và data-attributes
+            // 4. Fallback: quét iframe và data-attributes
             if (!emitted) {
                 doc.select("iframe, source, video").forEach { el ->
                     val src = el.attr("abs:src").ifBlank { el.attr("abs:data-src") }.ifBlank { el.attr("abs:data-lazy-src") }
