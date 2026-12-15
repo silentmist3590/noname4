@@ -42,8 +42,10 @@ kotlin {
 }
 
 dependencies {
-    compileOnly("com.github.recloudstream:cloudstream:-SNAPSHOT")
+    // ✅ Dependency đúng: library của recloudstream
+    compileOnly("com.github.recloudstream.cloudstream:library:-SNAPSHOT")
 
+    // Các dependency khác của bạn giữ nguyên
     implementation("org.jsoup:jsoup:1.17.2")
     implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.13.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
