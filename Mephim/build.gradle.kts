@@ -14,15 +14,13 @@ cloudstream {
     status = 1
     tvTypes = listOf("Movie", "TvSeries", "Anime", "AsianDrama")
 
-    // ✅ Đặt dependency bên trong khối cloudstream
     dependencies {
-        val apk by configurations
+        val cloudstream by configurations
         val implementation by configurations
 
-        // Stub chính thức cho tất cả class CloudStream
-        apk("com.lagradost:cloudstream3:pre-release")
+        // ✅ Thay 'apk' bằng 'cloudstream' cho phiên bản plugin mới
+        cloudstream("com.lagradost:cloudstream3:pre-release")
 
-        // Các dependency khác của bạn
         implementation("org.jsoup:jsoup:1.17.2")
         implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.13.1")
         implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
