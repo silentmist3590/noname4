@@ -34,19 +34,21 @@ class VegaProvider : MainAPI() {
     override val mainPage = mainPageOf(
         "$mainUrl/" to "Recent Updates",
         "$mainUrl/page/%d/" to "All Movies",
-        "$mainUrl/web-series/" to "Web Series", // ✅ BỎ /page/%d/ ở đây, xử lý riêng bên dưới
+        "$mainUrl/web-series/" to "Web Series",
         "$mainUrl/dual-audio/" to "Dual Audio"
     )
 
     private suspend fun fetchWithCFBypass(url: String): Document? {
+        // ✅ THÊM ORIGIN HEADER: Giúp vượt chặn Cloudflare cho các request như Tìm kiếm
         val headers = mapOf(
             "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
             "Accept-Language" to "en-US,en;q=0.9,vi;q=0.8",
-            "Referer" to mainUrl
+            "Referer" to mainUrl,
+            "Origin" to mainUrl
         )
 
-        // 1. Thử request chuẩn với header đầy đủ trước
+        // 1. Thử request chuẩn
         val response = runCatching {
             app.get(url, headers = headers, timeout = 20)
         }.getOrNull()
@@ -66,17 +68,29 @@ class VegaProvider : MainAPI() {
         VegaLog.e("Fetch", "Switching to WebView bypass for: $url")
         val doc = CloudflareHelper.webViewFetch(url, mainUrl)
         
-        if (doc == null) {
-            VegaLog.e("Fetch", "❌ WebView bypass ALSO FAILED or returned null for: $url")
+        if (doc != null) return doc
+        
+        VegaLog.e("Fetch", "❌ WebView bypass ALSO FAILED or returned null for: $url")
+
+        // 3. LAST RESORT: Thử lại với User-Agent Mobile
+        VegaLog.e("Fetch", "Attempting LAST RESORT with Mobile User-Agent...")
+        val mobileHeaders = headers + ("User-Agent" to "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Mobile Safari/537.36")
+        val lastResort = runCatching { 
+            app.get(url, headers = mobileHeaders, timeout = 20) 
+        }.getOrNull()
+        
+        if (lastResort != null && lastResort.text.length > 1000 && !CloudflareHelper.isBlockPage(lastResort.text)) {
+            VegaLog.e("Fetch", "✅ LAST RESORT SUCCESSFUL with Mobile UA!")
+            return org.jsoup.Jsoup.parse(lastResort.text, url)
         }
         
-        return doc
+        VegaLog.e("Fetch", "❌ ALL ATTEMPTS FAILED for: $url")
+        return null
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         return try {
             val baseUrl = request.data.trimEnd('/')
-            // ✅ XỬ LÝ TRANG 1: Không thêm /page/1/ vì nhiều site WP sẽ lỗi hoặc redirect vòng
             val url = if (page == 1) {
                 if (baseUrl.endsWith("/")) baseUrl else "$baseUrl/"
             } else {
@@ -86,7 +100,7 @@ class VegaProvider : MainAPI() {
             val doc = fetchWithCFBypass(url) ?: throw Exception("Failed to fetch document (WebView also failed)")
             
             if (doc.text().contains("cloudflare", true) && doc.text().contains("attention", true)) {
-                VegaLog.e("getMainPage", "Still blocked by Cloudflare after WebView attempt")
+                VegaLog.e("getMainPage", "Still blocked by Cloudflare after all attempts")
             }
             
             val items = parseList(doc)
@@ -219,22 +233,29 @@ class VegaProvider : MainAPI() {
             var emitted = false
             val doc = fetchWithCFBypass(data) ?: return false
             val html = doc.html()
-
             val videoHeaders = CloudflareHelper.headersOf(mainUrl)
+            val logBuilder = StringBuilder()
 
-            doc.select("iframe").forEach { iframe ->
-                val src = iframe.attr("abs:src").ifBlank { iframe.attr("abs:data-src") }
+            // 1. Tìm iframe chuẩn
+            val iframes = doc.select("iframe, source, video")
+            logBuilder.append("📺 Iframes/Video tags found: ${iframes.size}\n")
+            iframes.forEach { el ->
+                val src = el.attr("abs:src").ifBlank { el.attr("abs:data-src") }.ifBlank { el.attr("abs:data-lazy-src") }
                 if (src.isNotBlank() && src.startsWith("http")) {
+                    logBuilder.append("   - Found src: $src\n")
                     if (loadExtractor(src, mainUrl, subtitleCallback, callback)) {
                         emitted = true
                     }
                 }
             }
 
+            // 2. Quét JS tìm m3u8/mp4 trực tiếp
             val jsContent = doc.select("script").joinToString("\n") { it.data() }
-            
-            Regex("""(https?://[^"'\s]+?\.m3u8[^"'\s]*)""").findAll(jsContent).forEach { match ->
+            val m3u8Matches = Regex("""(https?://[^"'\s]+?\.m3u8[^"'\s]*)""").findAll(jsContent).toList()
+            logBuilder.append("🎬 Direct M3U8 found in JS: ${m3u8Matches.size}\n")
+            m3u8Matches.forEach { match ->
                 val url = match.groupValues[1].replace("\\", "")
+                logBuilder.append("   - M3U8: $url\n")
                 callback(newExtractorLink(name, "Direct M3U8", url, ExtractorLinkType.M3U8) {
                     referer = mainUrl
                     headers = videoHeaders
@@ -243,13 +264,41 @@ class VegaProvider : MainAPI() {
                 emitted = true
             }
 
-            doc.select(".entry-content a, .server a, .btn-play, [data-iframe], [data-link]").forEach { a ->
+            // 3. ✅ QUÉT TOÀN BỘ HTML TÌM CÁC DOMAIN PLAYER PHỔ BIẾN (Fallback mạnh mẽ)
+            // Bắt các link chứa từ khóa của các host stream phổ biến mà trang này hay dùng
+            val playerDomains = listOf("hetka", "vcloud", "vegadrive", "filebee", "fastdl", "mixdrop", "dood", "streamtape", "embed", "player")
+            for (domain in playerDomains) {
+                val regex = Regex("""https?://[^\s"']+${domain}[^\s"']*""", RegexOption.IGNORE_CASE)
+                val matches = regex.findAll(html).map { it.value.replace("\\", "") }.distinct()
+                matches.forEach { url ->
+                    if (url != data && url != mainUrl) {
+                        logBuilder.append("   - Regex caught player link ($domain): $url\n")
+                        if (loadExtractor(url, mainUrl, subtitleCallback, callback)) {
+                            emitted = true
+                        } else if (url.contains(".m3u8", true) || url.contains(".mp4", true)) {
+                            callback(newExtractorLink(name, "Regex Direct", url, ExtractorLinkType.VIDEO) {
+                                referer = mainUrl
+                                headers = videoHeaders
+                                quality = 1080
+                            })
+                            emitted = true
+                        }
+                    }
+                }
+            }
+
+            // 4. Kiểm tra các nút Server/Download thông thường
+            val links = doc.select(".entry-content a, .server a, .btn-play, [data-iframe], [data-link]")
+            var checkedLinks = 0
+            links.forEach { a ->
+                val text = a.text().trim()
                 val href = a.attr("abs:href").ifBlank { 
                     a.attr("data-iframe").ifBlank { a.attr("data-link") } 
-                }
-                val text = a.text().trim()
+                }.trim()
                 
                 if (href.isNotBlank() && href.startsWith("http") && href != mainUrl) {
+                    checkedLinks++
+                    // Bỏ qua các trang tổng hợp download, chỉ tập trung vào player
                     if (!text.contains("download", true) && !href.contains(Regex("""neodrive|shrinkme|links/""", RegexOption.IGNORE_CASE))) {
                         if (loadExtractor(href, mainUrl, subtitleCallback, callback)) {
                             emitted = true
@@ -257,9 +306,14 @@ class VegaProvider : MainAPI() {
                     }
                 }
             }
+            logBuilder.append("🔗 Standard links checked: $checkedLinks\n")
 
+            // 5. Báo cáo kết quả
             if (!emitted) {
-                VegaLog.e("loadLinks", "No links emitted for: $data", Exception("No embed player or m3u8 found"))
+                logBuilder.append("⚠️ HTML Snippet (First 500 chars): ${html.take(500).replace("\n", " ")}...\n")
+                VegaLog.e("loadLinks", "❌ No links emitted for: $data\n\n$logBuilder")
+            } else {
+                VegaLog.e("loadLinks", "✅ Successfully emitted links for: $data\n\n$logBuilder")
             }
             
             emitted
