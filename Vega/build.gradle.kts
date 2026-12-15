@@ -36,7 +36,9 @@ kotlin {
 }
 
 dependencies {
-    // ✅ ĐÃ SỬA: Tên artifact chính xác là 'library' thuộc group 'com.github.recloudstream.cloudstream'
+    // Tên artifact chính xác là 'library' thuộc group 'com.github.recloudstream.cloudstream'
     compileOnly("com.github.recloudstream.cloudstream:library:-SNAPSHOT")
     
-    implementation("org.jsoup:jsoup:1
+    implementation("org.jsoup:jsoup:1.17.2")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
+}
