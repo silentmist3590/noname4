@@ -29,10 +29,7 @@ class MephimChillProvider(
     override val usesWebView = true
 
     override val supportedTypes = setOf(
-        TvType.Movie,
-        TvType.TvSeries,
-        TvType.Anime,
-        TvType.AsianDrama
+        TvType.Movie, TvType.TvSeries, TvType.Anime, TvType.AsianDrama
     )
 
     // ===== Header giả lập trình duyệt =====
@@ -258,7 +255,7 @@ class MephimChillProvider(
         }
     }
 
-    // ===== Load link video (đã bổ sung clipboard log và cải thiện tìm watchUrl) =====
+    // ===== Load link video (đã cải tiến với URL xem phim chính xác) =====
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -275,17 +272,13 @@ class MephimChillProvider(
             log("=== loadLinks BẮT ĐẦU ===")
             log("data = $data")
 
-            // Bước 1: Tải trang chi tiết
+            // Bước 1: Tải trang chi tiết phim
             val detailHtml = safeGet(data, referer = mainUrl)
             val detailDoc = parseHtml(detailHtml)
             log("trang chi tiết HTML len = ${detailHtml.length}")
 
-            // Ghi lại tất cả các href có chứa "tap" hoặc "maychu" để debug
-            val specialHrefs = detailDoc.select("a[href]").map { it.attr("href") }
-                .filter { it.contains("tap=", true) || it.contains("maychu=", true) }
-            log("Các href chứa tap/maychu: $specialHrefs")
-
-            // Bước 2: Tìm nút "Xem phim"
+            // Bước 2: Tìm nút "Xem phim" hoặc xây dựng URL xem phim
+            var watchUrl: String? = null
             val watchSelectors = listOf(
                 "a:contains(Xem phim)",
                 "a:contains(Xem)",
@@ -300,7 +293,6 @@ class MephimChillProvider(
                 "div.buttons a"
             )
 
-            var watchUrl: String? = null
             for (selector in watchSelectors) {
                 val element = detailDoc.selectFirst(selector)
                 if (element != null) {
@@ -308,24 +300,24 @@ class MephimChillProvider(
                     log("selector '$selector' → href='$href'")
                     if (href.isNotBlank()) {
                         watchUrl = fixUrl(href)
-                        log("→ watchUrl = $watchUrl")
+                        log("→ watchUrl từ nút = $watchUrl")
                         break
                     }
                 }
             }
 
-            // Fallback: nếu không tìm thấy nút, thử xây dựng URL từ data + query parameters
+            // Fallback quan trọng: nếu không tìm thấy nút, xây dựng URL từ data + query parameters
             if (watchUrl == null) {
-                log("Không tìm thấy nút Xem phim. Thử fallback xây dựng URL từ data.")
-                // Thử thêm ?tap=FULL&maychu=vietsub (dựa trên thông tin người dùng)
-                val fallbackUrl = if (data.contains("?")) {
-                    "$data&tap=FULL&maychu=vietsub"
-                } else {
-                    "$data?tap=FULL&maychu=vietsub"
-                }
-                log("Fallback URL thử nghiệm: $fallbackUrl")
-                // Tạm thời dùng fallback này để kiểm tra
-                watchUrl = fallbackUrl
+                log("Không tìm thấy nút Xem phim. Xây dựng URL từ data + query parameters.")
+                val baseUrl = data.substringBefore("?")
+                // Thử tổ hợp tham số phổ biến (dựa trên thông tin người dùng)
+                val paramSets = listOf(
+                    "?tap=FULL&maychu=vietsub",
+                    "?tap=FULL&maychu=vietsub&server=0",
+                    "?tap=Full&maychu=Vietsub"
+                )
+                watchUrl = baseUrl + paramSets.first() // Chọn tổ hợp đầu tiên
+                log("Fallback watchUrl = $watchUrl")
             }
 
             // Bước 3: Tải trang xem
@@ -340,7 +332,7 @@ class MephimChillProvider(
                 return false
             }
 
-            // Bước 4: Tìm iframe
+            // Bước 4: Tìm iframe trong trang xem
             val iframes = watchDoc.select(
                 "iframe, div.player-embed iframe, div.embed-responsive iframe, div#player iframe"
             ).mapNotNull { el ->
