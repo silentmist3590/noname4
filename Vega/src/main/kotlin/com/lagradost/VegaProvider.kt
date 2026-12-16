@@ -4,7 +4,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import com.lagradost.cloudstream3.*
-import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
@@ -25,7 +24,6 @@ private object VegaLog {
     }
 }
 
-// ⚠️ CHÚ Ý: Class VegaProvider bắt đầu từ đây. KHÔNG có class VegaPlugin ở file này.
 class VegaProvider : MainAPI() {
     override var mainUrl = "https://vegamoviee.co.in"
     override var name = "Vega"
@@ -76,10 +74,12 @@ class VegaProvider : MainAPI() {
             } else {
                 "$baseUrl/page/$page/"
             }
-            val doc = fetchWithCFBypass(url) ?: throw Exception("Failed to fetch document")
+            
+            val doc = fetchWithCFBypass(url) ?: throw Exception("Failed to fetch document for: $url")
             if (doc.text().contains("cloudflare", true) && doc.text().contains("attention", true)) {
                 VegaLog.e("getMainPage", "Still blocked by Cloudflare after WebView attempt")
             }
+            
             val items = parseList(doc)
             newHomePageResponse(request.name, items, hasNext = items.isNotEmpty())
         } catch (e: Exception) {
@@ -197,120 +197,9 @@ class VegaProvider : MainAPI() {
         }
     }
 
-    private suspend fun fetchExternalSubtitles(
-        title: String,
-        year: Int?,
-        subtitleCallback: (SubtitleFile) -> Unit
-    ) {
-        val query = if (year != null) "$title $year" else title
-        val encodedQuery = URLEncoder.encode(query, "UTF-8")
-        
-        var viCount = 0
-        var enCount = 0
-        val maxVi = 2
-        val maxEn = 2
-        
-        val viLangs = listOf("vi", "vie", "vietnamese", "tiếng việt")
-        val enLangs = listOf("en", "eng", "english", "tiếng anh")
-
-        fun processSub(name: String, url: String, lang: String) {
-            val lowerLang = lang.lowercase()
-            val isVi = viLangs.any { lowerLang.contains(it) }
-            val isEn = enLangs.any { lowerLang.contains(it) }
-
-            if (isVi && viCount < maxVi) {
-                subtitleCallback(SubtitleFile(name, url))
-                viCount++
-            } else if (isEn && viCount == 0 && enCount < maxEn) {
-                subtitleCallback(SubtitleFile(name, url))
-                enCount++
-            }
-        }
-
-        // ✅ SỬA LỖI TYPE: Ép kiểu rõ ràng <String> cho getKey để tránh lỗi JVM target và Map<String, Any>
-        val openSubKey = getKey<String>("vega_opensub_key")
-        val subdlKey = getKey<String>("vega_subdl_key")
-        val wyzieKey = getKey<String>("vega_wyzie_key")
-
-        // LỚP 1: OpenSubtitles
-        if (!openSubKey.isNullOrBlank()) {
-            runCatching {
-                val osUrl = "https://api.opensubtitles.com/api/v1/subtitles?query=$encodedQuery"
-                // ✅ SỬA LỖI TYPE: Ép kiểu rõ ràng Map<String, String>
-                val headers: Map<String, String> = mapOf(
-                    "Api-Key" to openSubKey,
-                    "Content-Type" to "application/json",
-                    "User-Agent" to "VegaProvider v1.0"
-                )
-                val res = app.get(osUrl, headers = headers, timeout = 10)
-                val json = org.json.JSONObject(res.text)
-                val data = json.optJSONArray("data")
-                if (data != null) {
-                    for (i in 0 until data.length()) {
-                        val obj = data.getJSONObject(i)
-                        val attributes = obj.optJSONObject("attributes")
-                        if (attributes != null) {
-                            val lang = attributes.optString("language")
-                            val files = attributes.optJSONArray("files")
-                            if (files != null && files.length() > 0) {
-                                val fileId = files.getJSONObject(0).optInt("file_id")
-                                val subName = attributes.optString("release") ?: title
-                                val downloadUrl = "https://api.opensubtitles.com/api/v1/download?file_id=$fileId"
-                                
-                                val downloadRes = app.get(downloadUrl, headers = headers, timeout = 10)
-                                val downloadJson = org.json.JSONObject(downloadRes.text)
-                                val link = downloadJson.optString("link")
-                                
-                                if (link.isNotBlank()) {
-                                    processSub(subName, link, lang)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // LỚP 2: SubDL
-        if (!subdlKey.isNullOrBlank()) {
-            runCatching {
-                val subdlUrl = "https://api.subdl.com/api/v1/subtitles?api_key=$subdlKey&query=$encodedQuery"
-                val res = app.get(subdlUrl, timeout = 10)
-                val json = org.json.JSONObject(res.text)
-                val subtitles = json.optJSONArray("subtitles")
-                if (subtitles != null) {
-                    for (i in 0 until subtitles.length()) {
-                        val obj = subtitles.getJSONObject(i)
-                        val lang = obj.optString("language")
-                        val url = obj.optString("url")
-                        val name = obj.optString("release") ?: title
-                        if (url.isNotBlank()) {
-                            processSub(name, url, lang)
-                        }
-                    }
-                }
-            }
-        }
-
-        // LỚP 3: Wyzie Sub
-        if (!wyzieKey.isNullOrBlank()) {
-            runCatching {
-                val wyzieUrl = "https://api.wyzie.com/subtitles?search=$encodedQuery&api_key=$wyzieKey"
-                val res = app.get(wyzieUrl, timeout = 10)
-                val jsonArray = org.json.JSONArray(res.text)
-                for (i in 0 until jsonArray.length()) {
-                    val obj = jsonArray.getJSONObject(i)
-                    val lang = obj.optString("language")
-                    val url = obj.optString("download_url")
-                    val name = obj.optString("name") ?: title
-                    if (url.isNotBlank()) {
-                        processSub(name, url, lang)
-                    }
-                }
-            }
-        }
-    }
-
+    // ==========================================================
+    // ✅ ĐÃ SỬA: CƠ CHẾ LOAD LINK VIDEO CHÍNH XÁC (IMDb ID)
+    // ==========================================================
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -321,66 +210,64 @@ class VegaProvider : MainAPI() {
             var emitted = false
             val doc = fetchWithCFBypass(data) ?: return false
             val html = doc.html()
-            val videoHeaders: Map<String, String> = CloudflareHelper.headersOf(mainUrl)
+            val videoHeaders = CloudflareHelper.headersOf(mainUrl)
+            val logBuilder = StringBuilder()
+            val emittedUrls = mutableListOf<String>()
 
-            val title = doc.selectFirst("h1, .entry-title, .movie-title")?.text()?.trim() ?: "Unknown"
-            val year = Regex("""\b(19|20)\d{2}\b""").find(doc.text())?.value?.toIntOrNull()
-
-            // 1. Load phụ đề từ chính trang web
-            doc.select("track[kind=subtitles], track[kind=captions]").forEach { track ->
-                val src = track.attr("abs:src")
-                val lang = track.attr("srclang").ifBlank { "Unknown" }
-                val label = track.attr("label").ifBlank { lang }
-                if (src.isNotBlank()) subtitleCallback(SubtitleFile(label, src))
-            }
-
-            doc.select("a").forEach { a ->
-                val href = a.attr("abs:href")
-                val text = a.text().trim().lowercase()
-                if (href.isNotBlank() && (href.endsWith(".srt") || href.endsWith(".vtt") || href.endsWith(".ass") || 
-                    text.contains("subtitle") || text.contains("vietsub") || text.contains("phụ đề"))) {
-                    
-                    val lang = when {
-                        text.contains("vietsub") || text.contains("vietnamese") || text.contains("tiếng việt") -> "Vietnamese"
-                        text.contains("english") || text.contains("eng") || text.contains("anh") -> "English"
-                        else -> "Unknown"
-                    }
-                    subtitleCallback(SubtitleFile(lang, href))
-                }
-            }
-
-            // 2. Load phụ đề từ bên ngoài
-            fetchExternalSubtitles(title, year, subtitleCallback)
-
-            // 3. Load video links qua IMDb ID mechanism
+            // 1. CƠ CHẾ CHÍNH: Lấy IMDb ID từ data-videoid
             val imdbId = doc.selectFirst("#video-player-module")?.attr("data-videoid")
+            
             if (!imdbId.isNullOrBlank()) {
+                logBuilder.append("🎯 Found IMDb ID: $imdbId\n")
                 val servers = listOf(
                     "https://geffe448mik.com/play/$imdbId",
                     "https://vidsrc.sh/embed/movie/$imdbId",
                     "https://2embed.cc/embed/$imdbId"
                 )
                 for (server in servers) {
+                    logBuilder.append("   - Trying server: $server\n")
                     if (loadExtractor(server, mainUrl, subtitleCallback, callback)) {
+                        emittedUrls.add("IMDb Embed Success: $server")
                         emitted = true
                     }
                 }
+            } else {
+                logBuilder.append("⚠️ IMDb ID not found in #video-player-module\n")
             }
 
-            // 4. Fallback: quét iframe và data-attributes
+            // 2. FALLBACK: Quét iframe và data-attributes nếu không có IMDb ID
             if (!emitted) {
                 doc.select("iframe, source, video").forEach { el ->
                     val src = el.attr("abs:src").ifBlank { el.attr("abs:data-src") }.ifBlank { el.attr("abs:data-lazy-src") }
                     if (src.isNotBlank() && src.startsWith("http") && !src.contains("neodrive", true)) {
                         if (loadExtractor(src, mainUrl, subtitleCallback, callback)) {
+                            emittedUrls.add("Fallback Media: $src")
                             emitted = true
+                        }
+                    }
+                }
+                
+                doc.select(".entry-content a, .server a, .btn-play, [data-iframe], [data-link]").forEach { a ->
+                    val href = a.attr("abs:href").ifBlank { a.attr("data-iframe").ifBlank { a.attr("data-link") } }
+                    val text = a.text().trim()
+                    if (href.isNotBlank() && href.startsWith("http") && href != mainUrl) {
+                        if (!text.contains("download", true) && !href.contains(Regex("""neodrive|shrinkme|links/""", RegexOption.IGNORE_CASE))) {
+                            if (loadExtractor(href, mainUrl, subtitleCallback, callback)) {
+                                emittedUrls.add("Fallback Link: $href")
+                                emitted = true
+                            }
                         }
                     }
                 }
             }
 
-            if (!emitted) {
-                VegaLog.e("loadLinks", "No links emitted for: $data", Exception("No embed player or m3u8 found"))
+            // 3. Báo cáo kết quả chi tiết vào Clipboard
+            if (emitted) {
+                logBuilder.append("✅ Successfully emitted URLs:\n${emittedUrls.distinct().joinToString("\n") { "   - $it" }}\n")
+                VegaLog.e("loadLinks", "✅ Successfully emitted links for: $data\n\n$logBuilder")
+            } else {
+                logBuilder.append("⚠️ HTML Snippet (First 500 chars): ${html.take(500).replace("\n", " ")}...\n")
+                VegaLog.e("loadLinks", "❌ No links emitted for: $data\n\n$logBuilder")
             }
             
             emitted
