@@ -43,7 +43,8 @@ class VegaProvider : MainAPI() {
             "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
             "Accept-Language" to "en-US,en;q=0.9,vi;q=0.8",
-            "Referer" to mainUrl
+            "Referer" to mainUrl,
+            "Origin" to mainUrl
         )
 
         val response = runCatching { app.get(url, headers = headers, timeout = 20) }.getOrNull()
@@ -80,7 +81,7 @@ class VegaProvider : MainAPI() {
                 VegaLog.e("getMainPage", "Still blocked by Cloudflare after WebView attempt")
             }
             
-            val items = parseList(doc)
+            val items = parseList(doc, isSearch = false)
             newHomePageResponse(request.name, items, hasNext = items.isNotEmpty())
         } catch (e: Exception) {
             VegaLog.e("getMainPage", "Failed to load ${request.name} page $page", e)
@@ -88,14 +89,23 @@ class VegaProvider : MainAPI() {
         }
     }
 
-    private fun parseList(doc: Document): List<SearchResponse> {
+    // ✅ ĐÃ TỐI ƯU: Tách riêng logic parse để xử lý tìm kiếm linh hoạt hơn
+    private fun parseList(doc: Document, isSearch: Boolean = false): List<SearchResponse> {
         val items = mutableListOf<SearchResponse>()
         val seenUrls = HashSet<String>()
 
         doc.select("a").forEach { a ->
             val href = a.attr("abs:href")
             if (href.isBlank() || href == mainUrl || seenUrls.contains(href)) return@forEach
-            if (!href.contains(Regex("""/\d+-""")) && !href.endsWith(".html")) return@forEach
+            
+            // Nới lỏng điều kiện cho tìm kiếm
+            val isValidPost = if (isSearch) {
+                href.endsWith(".html") || href.contains(Regex("""/\d+-""")) || Regex("""/[^/]+/$""").containsMatchIn(href)
+            } else {
+                href.contains(Regex("""/\d+-""")) || href.endsWith(".html")
+            }
+            
+            if (!isValidPost) return@forEach
             if (href.contains(Regex("""/page/|/category/|/tag/|join-telegram""", RegexOption.IGNORE_CASE))) return@forEach
 
             val img = a.selectFirst("img")
@@ -114,9 +124,12 @@ class VegaProvider : MainAPI() {
             if (poster.isBlank() || !poster.startsWith("http")) return@forEach
 
             val title = a.attr("title").trim().ifBlank { 
-                a.selectFirst("h2, h3, h4, .title, .movie-title")?.text()?.trim() ?: a.text().trim() 
+                a.selectFirst("h2, h3, h4, .title, .movie-title, .entry-title")?.text()?.trim() ?: a.text().trim() 
             }
-            if (title.isBlank() || title.length < 8) return@forEach
+            
+            // ✅ SỬA LỖI TÌM KIẾM: Giảm độ dài tối thiểu của tiêu đề xuống 3 ký tự cho tìm kiếm
+            val minTitleLength = if (isSearch) 3 else 8
+            if (title.isBlank() || title.length < minTitleLength) return@forEach
 
             val year = Regex("""\b(19|20)\d{2}\b""").find(title)?.value?.toIntOrNull()
             val isTv = title.contains(Regex("""Season|Episode|S\d{2}|Web Series""", RegexOption.IGNORE_CASE)) || href.contains("web-series")
@@ -137,11 +150,12 @@ class VegaProvider : MainAPI() {
         return items.distinctBy { it.url }
     }
 
+    // ✅ SỬA LỖI TÌM KIẾM: Sử dụng parseList với isSearch = true
     override suspend fun search(query: String): List<SearchResponse> {
         return try {
             val encoded = URLEncoder.encode(query, "UTF-8")
             val doc = fetchWithCFBypass("$mainUrl/?s=$encoded") ?: return emptyList()
-            parseList(doc)
+            parseList(doc, isSearch = true)
         } catch (e: Exception) {
             VegaLog.e("search", "Search failed for query: $query", e)
             emptyList()
@@ -197,9 +211,7 @@ class VegaProvider : MainAPI() {
         }
     }
 
-    // ==========================================================
-    // ✅ ĐÃ SỬA: CƠ CHẾ LOAD LINK VIDEO CHÍNH XÁC (IMDb ID)
-    // ==========================================================
+    // ✅ SỬA LỖI PHÁT VIDEO: Trích xuất trực tiếp và gán Header/Referer chính xác
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -214,28 +226,67 @@ class VegaProvider : MainAPI() {
             val logBuilder = StringBuilder()
             val emittedUrls = mutableListOf<String>()
 
-            // 1. CƠ CHẾ CHÍNH: Lấy IMDb ID từ data-videoid
             val imdbId = doc.selectFirst("#video-player-module")?.attr("data-videoid")
             
             if (!imdbId.isNullOrBlank()) {
                 logBuilder.append("🎯 Found IMDb ID: $imdbId\n")
-                val servers = listOf(
+                
+                // Ưu tiên trích xuất thủ công để kiểm soát Header/Referer
+                val embedServers = listOf(
                     "https://geffe448mik.com/play/$imdbId",
                     "https://vidsrc.sh/embed/movie/$imdbId",
                     "https://2embed.cc/embed/$imdbId"
                 )
-                for (server in servers) {
-                    logBuilder.append("   - Trying server: $server\n")
-                    if (loadExtractor(server, mainUrl, subtitleCallback, callback)) {
-                        emittedUrls.add("IMDb Embed Success: $server")
-                        emitted = true
+                
+                for (embedUrl in embedServers) {
+                    try {
+                        logBuilder.append("   - Fetching embed: $embedUrl\n")
+                        // Fetch trang embed với header đầy đủ
+                        val embedDoc = app.get(embedUrl, headers = videoHeaders, timeout = 15).document
+                        val embedHtml = embedDoc.html()
+                        var serverEmitted = false
+
+                        // 1. Tìm trực tiếp link .m3u8 hoặc .mp4 trong HTML/JS của embed
+                        val videoRegex = Regex("""(https?://[^"'\s]+?\.(?:m3u8|mp4|mkv)[^"'\s]*)""")
+                        videoRegex.findAll(embedHtml).forEach { match ->
+                            val videoUrl = match.groupValues[1].replace("\\", "")
+                            callback(newExtractorLink(name, "Direct Stream", videoUrl, ExtractorLinkType.VIDEO) {
+                                referer = embedUrl // ✅ QUAN TRỌNG: Referer phải là link embed
+                                headers = videoHeaders // ✅ QUAN TRỌNG: Gửi đầy đủ header
+                                quality = 1080
+                            })
+                            emittedUrls.add("Direct from ${embedUrl}: $videoUrl")
+                            serverEmitted = true
+                            emitted = true
+                        }
+
+                        // 2. Nếu không tìm thấy link trực tiếp, thử tìm iframe lồng bên trong và dùng loadExtractor
+                        if (!serverEmitted) {
+                            embedDoc.select("iframe").forEach { iframe ->
+                                val src = iframe.attr("abs:src")
+                                if (src.isNotBlank()) {
+                                    // ✅ QUAN TRỌNG: Truyền embedUrl làm referer cho loadExtractor
+                                    if (loadExtractor(src, embedUrl, subtitleCallback, callback)) {
+                                        emittedUrls.add("Nested iframe from ${embedUrl}: $src")
+                                        serverEmitted = true
+                                        emitted = true
+                                    }
+                                }
+                            }
+                        }
+                        
+                        // Nếu server này thành công, không cần thử server khác
+                        if (serverEmitted) break
+                        
+                    } catch (e: Exception) {
+                        logBuilder.append("   - Failed to parse $embedUrl: ${e.message}\n")
                     }
                 }
             } else {
                 logBuilder.append("⚠️ IMDb ID not found in #video-player-module\n")
             }
 
-            // 2. FALLBACK: Quét iframe và data-attributes nếu không có IMDb ID
+            // Fallback: Quét trang chính nếu không có IMDb ID
             if (!emitted) {
                 doc.select("iframe, source, video").forEach { el ->
                     val src = el.attr("abs:src").ifBlank { el.attr("abs:data-src") }.ifBlank { el.attr("abs:data-lazy-src") }
@@ -246,25 +297,11 @@ class VegaProvider : MainAPI() {
                         }
                     }
                 }
-                
-                doc.select(".entry-content a, .server a, .btn-play, [data-iframe], [data-link]").forEach { a ->
-                    val href = a.attr("abs:href").ifBlank { a.attr("data-iframe").ifBlank { a.attr("data-link") } }
-                    val text = a.text().trim()
-                    if (href.isNotBlank() && href.startsWith("http") && href != mainUrl) {
-                        if (!text.contains("download", true) && !href.contains(Regex("""neodrive|shrinkme|links/""", RegexOption.IGNORE_CASE))) {
-                            if (loadExtractor(href, mainUrl, subtitleCallback, callback)) {
-                                emittedUrls.add("Fallback Link: $href")
-                                emitted = true
-                            }
-                        }
-                    }
-                }
             }
 
-            // 3. Báo cáo kết quả chi tiết vào Clipboard
             if (emitted) {
                 logBuilder.append("✅ Successfully emitted URLs:\n${emittedUrls.distinct().joinToString("\n") { "   - $it" }}\n")
-                VegaLog.e("loadLinks", "✅ Successfully emitted links for: $data\n\n$logBuilder")
+                VegaLog.e("loadLinks", "✅ Success for: $data\n\n$logBuilder")
             } else {
                 logBuilder.append("⚠️ HTML Snippet (First 500 chars): ${html.take(500).replace("\n", " ")}...\n")
                 VegaLog.e("loadLinks", "❌ No links emitted for: $data\n\n$logBuilder")
