@@ -47,7 +47,7 @@ class MephimChillProvider(
             "Origin" to mainUrl
         )
 
-    // ===== Copy clipboard debug =====
+    // ===== Copy clipboard để debug =====
     private fun copyToClipboard(label: String, text: String) {
         try {
             val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -168,10 +168,9 @@ class MephimChillProvider(
     }
 
     // =====================================================================
-    // ===== RSC PAYLOAD PARSING (trích xuất episodes từ Next.js) =====
+    // ===== RSC PAYLOAD PARSING =====
     // =====================================================================
 
-    // Unescape JS string literal: \" -> ", \\ -> \, \n -> newline, ...
     private fun unescapeJsString(s: String): String {
         val sb = StringBuilder(s.length)
         var i = 0
@@ -205,7 +204,6 @@ class MephimChillProvider(
         return sb.toString()
     }
 
-    // Tìm `"episodes":` rồi trả về chuỗi `[...]` cân bằng
     private fun extractEpisodesArrayText(text: String): String? {
         val marker = "\"episodes\":"
         val startIdx = text.indexOf(marker)
@@ -237,7 +235,6 @@ class MephimChillProvider(
         return null
     }
 
-    // Parse JSONArray, thử cả trường hợp bị bọc trong JSON string
     private fun tryParseEpisodes(jsonText: String): JSONArray? {
         try { return JSONArray(jsonText) } catch (_: Exception) { }
         try {
@@ -247,14 +244,12 @@ class MephimChillProvider(
         return null
     }
 
-    // Tìm tất cả RSC chunks, thử 1 lớp và 2 lớp unescape
     private fun extractEpisodesFromHtml(html: String): JSONArray? {
         val pushRegex = Regex("""self\.__next_f\.push\(\[1\s*,\s*"((?:[^"\\]|\\.)*)"\]\)""")
         val chunks = pushRegex.findAll(html).map { it.groupValues[1] }.toList()
         println("MephimChill: tìm thấy ${chunks.size} RSC chunks")
 
         for (chunk in chunks) {
-            // Lớp 1
             val s1 = unescapeJsString(chunk)
             extractEpisodesArrayText(s1)?.let { arrText ->
                 tryParseEpisodes(arrText)?.let { arr ->
@@ -262,7 +257,6 @@ class MephimChillProvider(
                     return arr
                 }
             }
-            // Lớp 2
             val s2 = unescapeJsString(s1)
             if (s2 != s1) {
                 extractEpisodesArrayText(s2)?.let { arrText ->
@@ -291,7 +285,6 @@ class MephimChillProvider(
                 ?: doc.selectFirst("div.description, div.content, div.plot")?.text()?.trim()
             val year = doc.selectFirst("span.year, a.year")?.text()?.toIntOrNull()
 
-            // Bóc episodes từ RSC
             val episodesArr = extractEpisodesFromHtml(html)
             val episodes = mutableListOf<Episode>()
 
@@ -324,7 +317,6 @@ class MephimChillProvider(
 
             when {
                 episodes.isEmpty() -> {
-                    // Fallback: coi page URL là data
                     newMovieLoadResponse(title, url, TvType.Movie, url) {
                         this.posterUrl = poster?.let { fixUrl(it) }
                         this.plot = description
@@ -354,7 +346,7 @@ class MephimChillProvider(
         }
     }
 
-    // ===== loadLinks(): WebViewResolver sniff từ embed URL =====
+    // ===== loadLinks(): WebViewResolver sniff link =====
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -373,7 +365,7 @@ class MephimChillProvider(
 
             var embedUrl = data
 
-            // Nếu data không phải embed URL → trích xuất từ HTML
+            // Nếu data không phải embed URL → trích xuất từ HTML trang chi tiết
             val looksLikeEmbed = data.contains("embed.php") ||
                     data.contains("/embed/") ||
                     data.contains("streamc.") ||
@@ -401,40 +393,63 @@ class MephimChillProvider(
                 return false
             }
 
-            // ===== WebViewResolver sniff link .m3u8 / .mp4 =====
-            log("WebViewResolver sniff: $embedUrl")
+            // ===== WebViewResolver sniff link =====
+            // Regex mở rộng: bắt URL token (eyJ...) hoặc .m3u8 / .mp4
+            log("WebViewResolver sniff (regex token): $embedUrl")
             try {
-                val resolver = WebViewResolver(Regex("""\.m3u8|\.mp4"""))
-                val req = resolver.resolveUsingWebView(
+                val resolver = WebViewResolver(
+                    Regex("""eyJ[A-Za-z0-9_\-]+|\.m3u8|\.mp4""")
+                )
+                val result = resolver.resolveUsingWebView(
                     requestCreator(
                         "GET", embedUrl,
                         headers = mapOf("User-Agent" to userAgent),
                         referer = mainUrl
                     )
-                ).first
+                )
+                val sniffedRequest = result.first
+                val allRequests = result.second
 
-                val videoUrl = req?.url?.toString()
-                log("sniff được: $videoUrl")
+                log("sniff được (first): ${sniffedRequest?.url}")
+                log("tổng số request bắt được: ${allRequests.size}")
+                allRequests.forEachIndexed { i, r ->
+                    log("  req[$i] = ${r.url}")
+                }
 
+                val videoUrl = sniffedRequest?.url?.toString()
                 if (!videoUrl.isNullOrBlank()) {
-                    val isM3u8 = videoUrl.contains(".m3u8")
-                    callback(
-                        newExtractorLink(
-                            source = name,
-                            name = name,
-                            url = videoUrl,
-                            type = if (isM3u8) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
-                        ) {
-                            this.referer = embedUrl
-                            this.headers = mapOf(
-                                "Referer" to embedUrl,
-                                "User-Agent" to userAgent
-                            )
-                        }
-                    )
-                    log("✅ TRẢ LINK THÀNH CÔNG")
-                    copyToClipboard("MephimChill Debug", debugLog.toString())
-                    return true
+                    log("✅ BẮT ĐƯỢC URL: $videoUrl")
+
+                    // Chỉ tạo ExtractorLink nếu URL trông như link video thật
+                    // (có .m3u8 hoặc .mp4). URL token eyJ... là playlist đã mã hoá
+                    // AES-GCM, chưa thể phát trực tiếp — cần giải mã trước.
+                    val isRealVideo = videoUrl.contains(".m3u8") || videoUrl.contains(".mp4")
+                    if (isRealVideo) {
+                        callback(
+                            newExtractorLink(
+                                source = name,
+                                name = name,
+                                url = videoUrl,
+                                type = if (videoUrl.contains(".m3u8"))
+                                    ExtractorLinkType.M3U8
+                                else ExtractorLinkType.VIDEO
+                            ) {
+                                this.referer = embedUrl
+                                this.headers = mapOf(
+                                    "Referer" to embedUrl,
+                                    "User-Agent" to userAgent
+                                )
+                            }
+                        )
+                        log("✅ TRẢ LINK THÀNH CÔNG (.m3u8/.mp4)")
+                        copyToClipboard("MephimChill Debug", debugLog.toString())
+                        return true
+                    } else {
+                        log("⚠️ URL bắt được là playlist token (eyJ...), chưa phải link phát được")
+                        log("⚠️ Cần phân tích AES-GCM để giải mã (chưa triển khai)")
+                    }
+                } else {
+                    log("❌ Không bắt được URL nào khớp regex")
                 }
             } catch (e: Exception) {
                 log("WebViewResolver lỗi: ${e.message}")
