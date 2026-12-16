@@ -46,7 +46,6 @@ class VegaProvider : MainAPI() {
             "Referer" to mainUrl
         )
 
-        // 1. Thử request chuẩn
         val response = runCatching { app.get(url, headers = headers, timeout = 20) }.getOrNull()
         if (response != null) {
             val html = response.text
@@ -55,11 +54,9 @@ class VegaProvider : MainAPI() {
             }
         }
 
-        // 2. Fallback sang WebView (chỉ dùng cho trang chính, không dùng cho embed)
         val doc = CloudflareHelper.webViewFetch(url, mainUrl)
         if (doc != null) return doc
 
-        // 3. Last resort: Mobile User-Agent (thường vượt được CF khi Desktop bị chặn)
         val mobileHeaders = mapOf(
             "User-Agent" to "Mozilla/5.0 (Linux; Android 13; SM-S908B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
             "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
@@ -102,13 +99,10 @@ class VegaProvider : MainAPI() {
         doc.select("a").forEach { a ->
             val href = a.attr("abs:href")
             if (href.isBlank() || href == mainUrl || seenUrls.contains(href)) return@forEach
-            
-            // Loại bỏ các trang hệ thống
             if (href.contains(Regex("""/page/|/category/|/tag/|/author/|join-telegram""", RegexOption.IGNORE_CASE))) return@forEach
 
-            // ✅ Nới lỏng điều kiện cho tìm kiếm: Chấp nhận URL không có .html hoặc số
             val isValidPost = if (isSearch) {
-                href.startsWith(mainUrl) && href.count { it == '/' } >= 3 // Ít nhất là domain.com/something/
+                href.startsWith(mainUrl) && href.count { it == '/' } >= 3
             } else {
                 href.contains(Regex("""/\d+-""")) || href.endsWith(".html")
             }
@@ -134,7 +128,6 @@ class VegaProvider : MainAPI() {
                 a.selectFirst("h2, h3, h4, .title, .movie-title, .entry-title")?.text()?.trim() ?: a.text().trim() 
             }
             
-            // ✅ Giảm độ dài tối thiểu cho tìm kiếm
             val minTitleLength = if (isSearch) 3 else 8
             if (title.isBlank() || title.length < minTitleLength) return@forEach
 
@@ -160,8 +153,10 @@ class VegaProvider : MainAPI() {
     override suspend fun search(query: String): List<SearchResponse> {
         return try {
             val encoded = URLEncoder.encode(query, "UTF-8")
-            val doc = fetchWithCFBypass("$mainUrl/?s=$encoded") ?: return emptyList()
-            parseList(doc, isSearch = true) // ✅ Truyền isSearch = true
+            // ✅ SỬA LỖI TÌM KIẾM: Thêm dấu '/' cuối URL để tránh bị WAF chặn
+            val searchUrl = "$mainUrl/?s=$encoded/"
+            val doc = fetchWithCFBypass(searchUrl) ?: return emptyList()
+            parseList(doc, isSearch = true)
         } catch (e: Exception) {
             VegaLog.e("search", "Search failed for query: $query", e)
             emptyList()
@@ -217,7 +212,7 @@ class VegaProvider : MainAPI() {
         }
     }
 
-    // ✅ ĐÃ SỬA: Truyền TRỰC TIẾP URL embed vào loadExtractor, KHÔNG tự fetch HTML của embed nữa
+    // ✅ ĐÃ TỐI ƯU: Ép referer chính xác + Fallback tự cào m3u8 nếu extractor thất bại
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -235,32 +230,63 @@ class VegaProvider : MainAPI() {
             if (!imdbId.isNullOrBlank()) {
                 logBuilder.append("🎯 Found IMDb ID: $imdbId\n")
                 
+                // Ưu tiên các domain ổn định hơn
                 val embedServers = listOf(
-                    "https://geffe448mik.com/play/$imdbId",
+                    "https://vidsrc.to/embed/movie/$imdbId",
+                    "https://vidsrc.net/embed/movie/$imdbId",
+                    "https://2embed.cc/embed/$imdbId",
                     "https://vidsrc.sh/embed/movie/$imdbId",
-                    "https://2embed.cc/embed/$imdbId"
+                    "https://geffe448mik.com/play/$imdbId"
                 )
                 
                 for (server in embedServers) {
                     logBuilder.append("   - Trying extractor for: $server\n")
-                    // ✅ QUAN TRỌNG: Truyền 'server' làm referer để trang embed chấp nhận request
+                    // ✅ QUAN TRỌNG: Truyền 'server' làm referer, không phải mainUrl
                     if (loadExtractor(server, server, subtitleCallback, callback)) {
-                        emittedUrls.add("Success: $server")
+                        emittedUrls.add("Extractor Success: $server")
                         emitted = true
-                        break // Dừng lại ngay khi tìm thấy link hoạt động
+                        break
                     }
                 }
-            } else {
-                logBuilder.append("⚠️ IMDb ID not found\n")
             }
 
-            // Fallback: Quét iframe trực tiếp trên trang chính nếu không có IMDb ID
+            // ✅ FALLBACK: Nếu extractor thất bại, tự mở trang embed bằng WebView và cào trực tiếp link video
+            if (!emitted && !imdbId.isNullOrBlank()) {
+                logBuilder.append("   - Extractor failed, trying direct scrape fallback...\n")
+                
+                val fallbackServers = listOf(
+                    "https://vidsrc.sh/embed/movie/$imdbId",
+                    "https://geffe448mik.com/play/$imdbId"
+                )
+                
+                for (server in fallbackServers) {
+                    val embedDoc = fetchWithCFBypass(server)
+                    if (embedDoc != null) {
+                        val embedHtml = embedDoc.html()
+                        val videoRegex = Regex("""(https?://[^"'\s]+?\.(?:m3u8|mp4|mkv)[^"'\s]*)""")
+                        val matches = videoRegex.findAll(embedHtml).map { it.groupValues[1].replace("\\", "") }.distinct()
+                        
+                        for (videoUrl in matches) {
+                            callback(newExtractorLink(name, "Direct Fallback", videoUrl, ExtractorLinkType.VIDEO) {
+                                referer = server // ✅ Ép referer là link embed
+                                headers = mapOf("User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                                quality = 1080
+                            })
+                            emittedUrls.add("Direct Scrape Success: $videoUrl")
+                            emitted = true
+                        }
+                        if (emitted) break
+                    }
+                }
+            }
+
+            // Fallback cuối cùng: Quét iframe trên trang chính
             if (!emitted) {
                 doc.select("iframe").forEach { iframe ->
                     val src = iframe.attr("abs:src").ifBlank { iframe.attr("abs:data-src") }
                     if (src.isNotBlank() && src.startsWith("http") && !src.contains("neodrive", true)) {
                         if (loadExtractor(src, src, subtitleCallback, callback)) {
-                            emittedUrls.add("Fallback Iframe: $src")
+                            emittedUrls.add("Page Iframe Success: $src")
                             emitted = true
                         }
                     }
