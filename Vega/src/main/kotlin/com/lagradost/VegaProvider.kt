@@ -39,14 +39,15 @@ class VegaProvider : MainAPI() {
     )
 
     private suspend fun fetchWithCFBypass(url: String): Document? {
+        // ✅ ĐÃ SỬA: Loại bỏ "Origin" vì nó kích hoạt Cloudflare chặn request GET
         val headers = mapOf(
             "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
             "Accept-Language" to "en-US,en;q=0.9,vi;q=0.8",
-            "Referer" to mainUrl,
-            "Origin" to mainUrl
+            "Referer" to mainUrl
         )
 
+        // 1. Thử request chuẩn
         val response = runCatching { app.get(url, headers = headers, timeout = 20) }.getOrNull()
         if (response != null) {
             val html = response.text
@@ -59,12 +60,22 @@ class VegaProvider : MainAPI() {
             VegaLog.e("Fetch", "Standard request failed for: $url")
         }
 
+        // 2. Fallback sang WebView
         VegaLog.e("Fetch", "Switching to WebView bypass for: $url")
         val doc = CloudflareHelper.webViewFetch(url, mainUrl)
-        if (doc == null) {
-            VegaLog.e("Fetch", "❌ WebView bypass ALSO FAILED or returned null for: $url")
+        if (doc != null) return doc
+        
+        VegaLog.e("Fetch", "❌ WebView bypass FAILED. Trying Mobile UA last resort...")
+        
+        // 3. Last resort: Mobile User-Agent (đôi khi bypass được CF khi Desktop bị chặn)
+        val mobileHeaders = headers + ("User-Agent" to "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Mobile Safari/537.36")
+        val lastResort = runCatching { app.get(url, headers = mobileHeaders, timeout = 20) }.getOrNull()
+        
+        return if (lastResort != null && lastResort.text.length > 1000 && !CloudflareHelper.isBlockPage(lastResort.text)) {
+            org.jsoup.Jsoup.parse(lastResort.text, url)
+        } else {
+            null
         }
-        return doc
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
@@ -78,7 +89,7 @@ class VegaProvider : MainAPI() {
             
             val doc = fetchWithCFBypass(url) ?: throw Exception("Failed to fetch document for: $url")
             if (doc.text().contains("cloudflare", true) && doc.text().contains("attention", true)) {
-                VegaLog.e("getMainPage", "Still blocked by Cloudflare after WebView attempt")
+                VegaLog.e("getMainPage", "Still blocked by Cloudflare after all attempts")
             }
             
             val items = parseList(doc, isSearch = false)
@@ -89,7 +100,6 @@ class VegaProvider : MainAPI() {
         }
     }
 
-    // ✅ ĐÃ TỐI ƯU: Tách riêng logic parse để xử lý tìm kiếm linh hoạt hơn
     private fun parseList(doc: Document, isSearch: Boolean = false): List<SearchResponse> {
         val items = mutableListOf<SearchResponse>()
         val seenUrls = HashSet<String>()
@@ -150,7 +160,6 @@ class VegaProvider : MainAPI() {
         return items.distinctBy { it.url }
     }
 
-    // ✅ SỬA LỖI TÌM KIẾM: Sử dụng parseList với isSearch = true
     override suspend fun search(query: String): List<SearchResponse> {
         return try {
             val encoded = URLEncoder.encode(query, "UTF-8")
@@ -211,7 +220,7 @@ class VegaProvider : MainAPI() {
         }
     }
 
-    // ✅ SỬA LỖI PHÁT VIDEO: Trích xuất trực tiếp và gán Header/Referer chính xác
+    // ✅ ĐÃ SỬA: Sử dụng WebView để vượt Cloudflare cho chính các trang embed
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -231,7 +240,6 @@ class VegaProvider : MainAPI() {
             if (!imdbId.isNullOrBlank()) {
                 logBuilder.append("🎯 Found IMDb ID: $imdbId\n")
                 
-                // Ưu tiên trích xuất thủ công để kiểm soát Header/Referer
                 val embedServers = listOf(
                     "https://geffe448mik.com/play/$imdbId",
                     "https://vidsrc.sh/embed/movie/$imdbId",
@@ -240,44 +248,47 @@ class VegaProvider : MainAPI() {
                 
                 for (embedUrl in embedServers) {
                     try {
-                        logBuilder.append("   - Fetching embed: $embedUrl\n")
-                        // Fetch trang embed với header đầy đủ
-                        val embedDoc = app.get(embedUrl, headers = videoHeaders, timeout = 15).document
-                        val embedHtml = embedDoc.html()
-                        var serverEmitted = false
+                        logBuilder.append("   - Fetching embed via WebView: $embedUrl\n")
+                        // ✅ SỬA LỖI: Dùng WebView để lấy HTML của trang embed, vượt qua Cloudflare của họ
+                        val embedDoc = CloudflareHelper.webViewFetch(embedUrl, mainUrl)
+                        
+                        if (embedDoc != null) {
+                            val embedHtml = embedDoc.html()
+                            var serverEmitted = false
 
-                        // 1. Tìm trực tiếp link .m3u8 hoặc .mp4 trong HTML/JS của embed
-                        val videoRegex = Regex("""(https?://[^"'\s]+?\.(?:m3u8|mp4|mkv)[^"'\s]*)""")
-                        videoRegex.findAll(embedHtml).forEach { match ->
-                            val videoUrl = match.groupValues[1].replace("\\", "")
-                            callback(newExtractorLink(name, "Direct Stream", videoUrl, ExtractorLinkType.VIDEO) {
-                                referer = embedUrl // ✅ QUAN TRỌNG: Referer phải là link embed
-                                headers = videoHeaders // ✅ QUAN TRỌNG: Gửi đầy đủ header
-                                quality = 1080
-                            })
-                            emittedUrls.add("Direct from ${embedUrl}: $videoUrl")
-                            serverEmitted = true
-                            emitted = true
-                        }
+                            // 1. Tìm trực tiếp link .m3u8 hoặc .mp4 trong HTML của embed
+                            val videoRegex = Regex("""(https?://[^"'\s]+?\.(?:m3u8|mp4|mkv)[^"'\s]*)""")
+                            videoRegex.findAll(embedHtml).forEach { match ->
+                                val videoUrl = match.groupValues[1].replace("\\", "")
+                                callback(newExtractorLink(name, "Direct Stream", videoUrl, ExtractorLinkType.VIDEO) {
+                                    referer = embedUrl // Referer phải là link embed
+                                    headers = mapOf("User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                                    quality = 1080
+                                })
+                                emittedUrls.add("Direct from ${embedUrl}: $videoUrl")
+                                serverEmitted = true
+                                emitted = true
+                            }
 
-                        // 2. Nếu không tìm thấy link trực tiếp, thử tìm iframe lồng bên trong và dùng loadExtractor
-                        if (!serverEmitted) {
-                            embedDoc.select("iframe").forEach { iframe ->
-                                val src = iframe.attr("abs:src")
-                                if (src.isNotBlank()) {
-                                    // ✅ QUAN TRỌNG: Truyền embedUrl làm referer cho loadExtractor
-                                    if (loadExtractor(src, embedUrl, subtitleCallback, callback)) {
-                                        emittedUrls.add("Nested iframe from ${embedUrl}: $src")
-                                        serverEmitted = true
-                                        emitted = true
+                            // 2. Nếu không tìm thấy link trực tiếp, thử tìm iframe lồng bên trong
+                            if (!serverEmitted) {
+                                embedDoc.select("iframe").forEach { iframe ->
+                                    val src = iframe.attr("abs:src")
+                                    if (src.isNotBlank()) {
+                                        if (loadExtractor(src, embedUrl, subtitleCallback, callback)) {
+                                            emittedUrls.add("Nested iframe from ${embedUrl}: $src")
+                                            serverEmitted = true
+                                            emitted = true
+                                        }
                                     }
                                 }
                             }
+                            
+                            // Nếu server này thành công, không cần thử server khác
+                            if (serverEmitted) break
+                        } else {
+                            logBuilder.append("   - WebView fetch failed for $embedUrl\n")
                         }
-                        
-                        // Nếu server này thành công, không cần thử server khác
-                        if (serverEmitted) break
-                        
                     } catch (e: Exception) {
                         logBuilder.append("   - Failed to parse $embedUrl: ${e.message}\n")
                     }
