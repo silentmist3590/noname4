@@ -10,7 +10,7 @@ cloudstream {
     language = "vi"
     description = "Mê Phim Chill - Xem phim online Việt Nam"
     authors = listOf("silentmist3590")
-    version = 1
+    version = 12
     status = 1
     tvTypes = listOf("Movie", "TvSeries", "Anime", "AsianDrama")
 
