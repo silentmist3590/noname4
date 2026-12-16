@@ -34,6 +34,24 @@ class MephimChillProvider(
         TvType.Movie, TvType.TvSeries, TvType.Anime, TvType.AsianDrama
     )
 
+    // ✅ SỬA LỖI: Cung cấp context cho WebViewResolver của thư viện CloudStream.
+    // com.lagradost.api giữ một context holder riêng, khác với CloudStreamApp.
+    // Nếu không được set, WebViewResolver sẽ ném "No base context" và silently fail.
+    init {
+        try {
+            val apiClass = Class.forName("com.lagradost.api.ContextHolder")
+            val instanceField = apiClass.getDeclaredField("INSTANCE")
+            instanceField.isAccessible = true
+            val instance = instanceField.get(null)
+            val contextField = apiClass.getDeclaredField("context")
+            contextField.isAccessible = true
+            contextField.set(instance, appContext)
+            println("MephimChill: ✅ Đã set context cho com.lagradost.api")
+        } catch (e: Exception) {
+            println("MephimChill: ⚠️ Không thể set context cho com.lagradost.api: ${e.message}")
+        }
+    }
+
     // ===== Header giả lập trình duyệt =====
     private val userAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
@@ -346,7 +364,7 @@ class MephimChillProvider(
         }
     }
 
-    // ===== loadLinks(): WebViewResolver sniff link (có debug sâu) =====
+    // ===== loadLinks(): WebViewResolver sniff link =====
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -365,7 +383,6 @@ class MephimChillProvider(
 
             var embedUrl = data
 
-            // Nếu data không phải embed URL → trích xuất từ HTML trang chi tiết
             val looksLikeEmbed = data.contains("embed.php") ||
                     data.contains("/embed/") ||
                     data.contains("streamc.") ||
@@ -394,21 +411,17 @@ class MephimChillProvider(
             }
 
             // ===== WebViewResolver sniff link =====
-            // 1. Đảm bảo WebViewResolver có context (nếu thiếu sẽ throw silent)
-            //    CloudStream library giữ context riêng trong com.lagradost.api
-            //    và plugin không thể set trực tiếp; nhưng ta vẫn log để debug.
             log("WebViewResolver sniff: $embedUrl")
 
             try {
                 val resolver = WebViewResolver(
                     Regex("""eyJ[A-Za-z0-9_\-]+|\.m3u8|\.mp4""")
                 )
-                // Quan trọng: truyền referer rõ ràng (embedUrl có thể cần Referer là trang phim)
                 val result = resolver.resolveUsingWebView(
                     requestCreator(
                         "GET", embedUrl,
                         headers = mapOf("User-Agent" to userAgent),
-                        referer = mainUrl   // Referer = trang chính, có thể cần đổi thành trang phim
+                        referer = mainUrl
                     )
                 )
                 val sniffedRequest = result.first
@@ -424,7 +437,6 @@ class MephimChillProvider(
                 if (!videoUrl.isNullOrBlank()) {
                     log("✅ BẮT ĐƯỢC URL: $videoUrl")
 
-                    // Chỉ tạo ExtractorLink nếu URL trông như link video thật
                     val isRealVideo = videoUrl.contains(".m3u8") || videoUrl.contains(".mp4")
                     if (isRealVideo) {
                         callback(
@@ -452,10 +464,9 @@ class MephimChillProvider(
                     }
                 } else {
                     log("❌ Không bắt được URL nào khớp regex")
-                    // Nếu allRequests rỗng, khả năng cao WebViewResolver không chạy được
-                    // do thiếu context (silent fail). Log thêm để chẩn đoán.
                     if (allRequests.isEmpty()) {
                         log("⚠️ allRequests rỗng: WebViewResolver có thể đã silent fail vì thiếu context")
+                        log("⚠️ Kiểm tra xem context đã được set thành công ở init chưa")
                     }
                 }
             } catch (e: Exception) {
