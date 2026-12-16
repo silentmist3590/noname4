@@ -346,7 +346,7 @@ class MephimChillProvider(
         }
     }
 
-    // ===== loadLinks(): WebViewResolver sniff link =====
+    // ===== loadLinks(): WebViewResolver sniff link (có debug sâu) =====
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -394,17 +394,21 @@ class MephimChillProvider(
             }
 
             // ===== WebViewResolver sniff link =====
-            // Regex mở rộng: bắt URL token (eyJ...) hoặc .m3u8 / .mp4
-            log("WebViewResolver sniff (regex token): $embedUrl")
+            // 1. Đảm bảo WebViewResolver có context (nếu thiếu sẽ throw silent)
+            //    CloudStream library giữ context riêng trong com.lagradost.api
+            //    và plugin không thể set trực tiếp; nhưng ta vẫn log để debug.
+            log("WebViewResolver sniff: $embedUrl")
+
             try {
                 val resolver = WebViewResolver(
                     Regex("""eyJ[A-Za-z0-9_\-]+|\.m3u8|\.mp4""")
                 )
+                // Quan trọng: truyền referer rõ ràng (embedUrl có thể cần Referer là trang phim)
                 val result = resolver.resolveUsingWebView(
                     requestCreator(
                         "GET", embedUrl,
                         headers = mapOf("User-Agent" to userAgent),
-                        referer = mainUrl
+                        referer = mainUrl   // Referer = trang chính, có thể cần đổi thành trang phim
                     )
                 )
                 val sniffedRequest = result.first
@@ -421,8 +425,6 @@ class MephimChillProvider(
                     log("✅ BẮT ĐƯỢC URL: $videoUrl")
 
                     // Chỉ tạo ExtractorLink nếu URL trông như link video thật
-                    // (có .m3u8 hoặc .mp4). URL token eyJ... là playlist đã mã hoá
-                    // AES-GCM, chưa thể phát trực tiếp — cần giải mã trước.
                     val isRealVideo = videoUrl.contains(".m3u8") || videoUrl.contains(".mp4")
                     if (isRealVideo) {
                         callback(
@@ -450,6 +452,11 @@ class MephimChillProvider(
                     }
                 } else {
                     log("❌ Không bắt được URL nào khớp regex")
+                    // Nếu allRequests rỗng, khả năng cao WebViewResolver không chạy được
+                    // do thiếu context (silent fail). Log thêm để chẩn đoán.
+                    if (allRequests.isEmpty()) {
+                        log("⚠️ allRequests rỗng: WebViewResolver có thể đã silent fail vì thiếu context")
+                    }
                 }
             } catch (e: Exception) {
                 log("WebViewResolver lỗi: ${e.message}")
