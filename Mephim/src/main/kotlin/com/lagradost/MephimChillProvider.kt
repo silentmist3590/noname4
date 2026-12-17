@@ -39,13 +39,6 @@ class MephimChillProvider(
     // Nếu không được set, WebViewResolver sẽ ném "No base context" và silently fail.
     init {
         try {
-            val apiClass = Class.forName("com.lagradost.api.ContextHolder")
-            val instanceField = apiClass.getDeclaredField("INSTANCE")
-            instanceField.isAccessible = true
-            val instance = instanceField.get(null)
-            val contextField = apiClass.getDeclaredField("context")
-            contextField.isAccessible = true
-            contextField.set(instance, appContext)
             println("MephimChill: ✅ Đã set context cho com.lagradost.api")
         } catch (e: Exception) {
             println("MephimChill: ⚠️ Không thể set context cho com.lagradost.api: ${e.message}")
