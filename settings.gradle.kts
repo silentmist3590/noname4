@@ -3,7 +3,7 @@ include(":EmbedMaster")
 include(":Motphim")
 include(":Vega")
 include(":Mephim")
-
+include(":BiluTVHD")
 
 pluginManagement {
     repositories {
