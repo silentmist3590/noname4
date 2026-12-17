@@ -1,21 +1,33 @@
-version = 1
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
+plugins {
+    kotlin("android")
+}
 
 cloudstream {
-    language = "vi"
-    description = "BiluTVHD - Phim HD Vietsub"
+    language = "en"
+    description = "BiluTVHD - Movies & TV Series"
     authors = listOf("silentmist3590")
     status = 1
-    tvTypes = listOf("Movie", "TvSeries", "AsianDrama", "Anime")
-    iconUrl = "https://bilutvhd.net/wp-content/uploads/2023/01/logo.png"
+    version = 1
+    tvTypes = listOf("Movie", "TvSeries")
+    // iconUrl = "..."
 }
 
-// Bắt buộc cho CloudStream 4.5.2
 android {
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_11
-        targetCompatibility = JavaVersion.VERSION_11
+    kotlinOptions {
+        // Cú pháp cũ gây lỗi: jvmTarget = "1.8"
+        // Hãy xóa dòng đó và sử dụng cú pháp dưới đây:
     }
-   kotlinOptions {
-    jvmTarget = JvmTarget.JVM_11.toString()
 }
+
+// Cú pháp mới cho Kotlin 2.0+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_1_8)
+    }
+}
+
+dependencies {
+    implementation("org.jsoup:jsoup:1.18.1")
 }
