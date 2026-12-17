@@ -210,7 +210,7 @@ class VegaProvider : MainAPI() {
         }
     }
 
-    // ✅ TẬP TRUNG XỬ LÝ geffe448mik.com
+    // ✅ ĐÃ LOẠI BỎ HOÀN TOÀN vidsrc, 2embed. CHỈ TẬP TRUNG VÀO geffe448mik.com
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -221,42 +221,32 @@ class VegaProvider : MainAPI() {
             var emitted = false
             val doc = fetchWithCFBypass(data) ?: return false
             val logBuilder = StringBuilder()
-            val emittedUrls = mutableListOf<String>()
 
             val imdbId = doc.selectFirst("#video-player-module")?.attr("data-videoid")
             
             if (!imdbId.isNullOrBlank()) {
                 logBuilder.append("🎯 Found IMDb ID: $imdbId\n")
                 
-                // 1. Thử các server embed thông thường trước
-                val commonServers = listOf(
-                    "https://vidsrc.to/embed/movie/$imdbId",
-                    "https://vidsrc.net/embed/movie/$imdbId",
-                    "https://2embed.cc/embed/$imdbId"
-                )
+                // ✅ CHỈ SỬ DỤNG DUY NHẤT SERVER geffe448mik.com
+                val targetServer = "https://geffe448mik.com/play/$imdbId"
+                logBuilder.append("   - Focusing exclusively on: $targetServer\n")
                 
-                for (server in commonServers) {
-                    logBuilder.append("   - Trying common server: $server\n")
-                    if (loadExtractor(server, server, subtitleCallback, callback)) {
-                        emittedUrls.add("Common Server Success: $server")
-                        emitted = true
-                        break
-                    }
+                // Bước 1: Thử dùng loadExtractor mặc định của CloudStream
+                if (loadExtractor(targetServer, targetServer, subtitleCallback, callback)) {
+                    logBuilder.append("   ✅ Extractor succeeded for $targetServer\n")
+                    emitted = true
                 }
                 
-                // 2. NẾU THẤT BẠI, TẬP TRUNG VÀO geffe448mik.com
+                // Bước 2: Nếu loadExtractor thất bại, tự cào HTML của trang embed bằng WebView
                 if (!emitted) {
-                    val targetServer = "https://geffe448mik.com/play/$imdbId"
-                    logBuilder.append("   - Common servers failed. Focusing on: $targetServer\n")
-                    
-                    // Dùng WebView để mở trang này (vượt CF và đợi JS load)
+                    logBuilder.append("   - Extractor failed. Switching to WebView to scrape $targetServer...\n")
                     val embedDoc = CloudflareHelper.webViewFetch(targetServer, mainUrl)
                     
                     if (embedDoc != null) {
                         val embedHtml = embedDoc.html()
                         logBuilder.append("   - Successfully fetched HTML from $targetServer (Length: ${embedHtml.length})\n")
                         
-                        // A. Tìm link video trực tiếp (.m3u8, .mp4) trong toàn bộ HTML
+                        // A. Tìm link video trực tiếp (.m3u8, .mp4)
                         val videoRegex = Regex("""(https?://[^"'\s]+?\.(?:m3u8|mp4|mkv)[^"'\s]*)""")
                         val directLinks = videoRegex.findAll(embedHtml).map { it.groupValues[1].replace("\\", "") }.distinct()
                         
@@ -267,11 +257,23 @@ class VegaProvider : MainAPI() {
                                 headers = mapOf("User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
                                 quality = 1080
                             })
-                            emittedUrls.add("Geffe Direct: $videoUrl")
                             emitted = true
                         }
                         
-                        // B. Tìm trong các thẻ <video>, <source>
+                        // B. Tìm iframe lồng bên trong
+                        if (!emitted) {
+                            embedDoc.select("iframe").forEach { iframe ->
+                                val src = iframe.attr("abs:src").ifBlank { iframe.attr("abs:data-src") }
+                                if (src.isNotBlank() && src.startsWith("http")) {
+                                    logBuilder.append("   - Found nested iframe: $src\n")
+                                    if (loadExtractor(src, targetServer, subtitleCallback, callback)) {
+                                        emitted = true
+                                    }
+                                }
+                            }
+                        }
+                        
+                        // C. Tìm trong các thẻ <video>, <source>
                         if (!emitted) {
                             embedDoc.select("video, source").forEach { el ->
                                 val src = el.attr("abs:src").ifBlank { el.attr("abs:data-src") }
@@ -282,45 +284,24 @@ class VegaProvider : MainAPI() {
                                         headers = mapOf("User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
                                         quality = 1080
                                     })
-                                    emittedUrls.add("Geffe Tag: $src")
                                     emitted = true
                                 }
                             }
                         }
-                        
-                        // C. Tìm iframe lồng bên trong (có thể nó redirect sang host khác)
-                        if (!emitted) {
-                            embedDoc.select("iframe").forEach { iframe ->
-                                val src = iframe.attr("abs:src").ifBlank { iframe.attr("abs:data-src") }
-                                if (src.isNotBlank() && src.startsWith("http")) {
-                                    logBuilder.append("   - Found nested iframe: $src\n")
-                                    if (loadExtractor(src, targetServer, subtitleCallback, callback)) {
-                                        emittedUrls.add("Geffe Nested Iframe: $src")
-                                        emitted = true
-                                    }
-                                }
-                            }
-                        }
-                        
-                        // D. Log một đoạn HTML nếu vẫn không tìm thấy gì
-                        if (!emitted) {
-                            logBuilder.append("   ⚠️ No video links found in Geffe HTML. Snippet: ${embedHtml.take(300).replace("\n", " ")}...\n")
-                        }
                     } else {
-                        logBuilder.append("   ❌ Failed to fetch HTML from $targetServer via WebView\n")
+                        logBuilder.append("   ❌ WebView fetch failed for $targetServer\n")
                     }
                 }
             } else {
                 logBuilder.append("⚠️ IMDb ID not found in #video-player-module\n")
             }
 
-            // Fallback cuối cùng: Quét iframe trên trang chính
+            // Fallback: Quét iframe trên trang chính nếu không có IMDb ID
             if (!emitted) {
                 doc.select("iframe").forEach { iframe ->
                     val src = iframe.attr("abs:src").ifBlank { iframe.attr("abs:data-src") }
                     if (src.isNotBlank() && src.startsWith("http") && !src.contains("neodrive", true)) {
                         if (loadExtractor(src, src, subtitleCallback, callback)) {
-                            emittedUrls.add("Page Iframe Success: $src")
                             emitted = true
                         }
                     }
@@ -328,7 +309,6 @@ class VegaProvider : MainAPI() {
             }
 
             if (emitted) {
-                logBuilder.append("✅ Successfully emitted URLs:\n${emittedUrls.distinct().joinToString("\n") { "   - $it" }}\n")
                 VegaLog.e("loadLinks", "✅ Success for: $data\n\n$logBuilder")
             } else {
                 VegaLog.e("loadLinks", "❌ No links emitted for: $data\n\n$logBuilder")
