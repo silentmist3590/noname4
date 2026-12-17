@@ -409,7 +409,7 @@ class MephimChillProvider(
 
             try {
                 val resolver = WebViewResolver(
-                    Regex("""eyJ[A-Za-z0-9_\-]+|\.m3u8|\.mp4""")
+                    Regex("""jwpcdn\.com""")  // test tạm: domain luôn được tải nếu JS chạy bình thường
                 )
 
                 val response = app.get(
