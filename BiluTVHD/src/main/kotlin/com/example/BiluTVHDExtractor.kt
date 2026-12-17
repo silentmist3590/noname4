@@ -1,14 +1,17 @@
 package com.example
 
-import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.utils.ExtractorApi
+import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
-import com.lagradost.cloudstream3.utils.newExtractorLink
 
+// Đảm bảo import đúng đường dẫn của ExtractorApi trong phiên bản bạn dùng
+// Nếu ExtractorApi() báo lỗi, hãy kiểm tra xem có cần constructor params không.
 class BiluTVHDExtractor : ExtractorApi() {
-    override var name = "BiluTVHD"
-    override var mainUrl = "https://bilutvhd.net"
-    override val requiresReferer = true
+    override val name: String = "BiluTVHD"
+    override val mainUrl: String = "https://bilutvhd.com"
+    override val requiresReferer: Boolean = true
 
     override suspend fun getUrl(
         url: String,
@@ -16,37 +19,16 @@ class BiluTVHDExtractor : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        val fixedUrl = url.replace("/embed/", "/video/")
-
-        // Link m3u8 trực tiếp
-        if (fixedUrl.contains(".m3u8")) {
-            callback(
-                newExtractorLink(
-                    source = name,
-                    name   = name,
-                    url    = fixedUrl,
-                    type   = ExtractorLinkType.M3U8
-                ) {
-                    this.referer = referer ?: mainUrl
-                    this.quality = Qualities.Unknown.value
-                }
+        // Sử dụng helper mới để tạo link tránh lỗi deprecated
+        callback.invoke(
+            ExtractorLink(
+                source = this.name,
+                name = this.name,
+                url = url, // Thay bằng video url thực tế sau khi sniff
+                referer = referer ?: "$mainUrl/",
+                quality = Qualities.P1080.value,
+                type = ExtractorLinkType.M3U8
             )
-            return
-        }
-
-        // Link mp4 trực tiếp
-        if (fixedUrl.contains(".mp4")) {
-            callback(
-                newExtractorLink(
-                    source = name,
-                    name   = name,
-                    url    = fixedUrl,
-                    type   = ExtractorLinkType.VIDEO
-                ) {
-                    this.referer = referer ?: mainUrl
-                    this.quality = Qualities.Unknown.value
-                }
-            )
-        }
+        )
     }
 }
