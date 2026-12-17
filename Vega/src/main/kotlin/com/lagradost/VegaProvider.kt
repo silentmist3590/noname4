@@ -210,7 +210,7 @@ class VegaProvider : MainAPI() {
         }
     }
 
-    // ✅ ĐÃ TỐI ƯU: CHỈ TẬP TRUNG VÀO geffe448mik.com
+    // ✅ TẬP TRUNG XỬ LÝ geffe448mik.com
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -228,43 +228,93 @@ class VegaProvider : MainAPI() {
             if (!imdbId.isNullOrBlank()) {
                 logBuilder.append("🎯 Found IMDb ID: $imdbId\n")
                 
-                // ✅ CHỈ SỬ DỤNG DUY NHẤT SERVER geffe448mik.com
-                val targetServer = "https://geffe448mik.com/play/$imdbId"
-                logBuilder.append("   - Trying extractor for: $targetServer\n")
+                // 1. Thử các server embed thông thường trước
+                val commonServers = listOf(
+                    "https://vidsrc.to/embed/movie/$imdbId",
+                    "https://vidsrc.net/embed/movie/$imdbId",
+                    "https://2embed.cc/embed/$imdbId"
+                )
                 
-                // 1. Thử dùng loadExtractor trước
-                if (loadExtractor(targetServer, targetServer, subtitleCallback, callback)) {
-                    emittedUrls.add("Extractor Success: $targetServer")
-                    emitted = true
+                for (server in commonServers) {
+                    logBuilder.append("   - Trying common server: $server\n")
+                    if (loadExtractor(server, server, subtitleCallback, callback)) {
+                        emittedUrls.add("Common Server Success: $server")
+                        emitted = true
+                        break
+                    }
                 }
                 
-                // 2. Fallback: Nếu loadExtractor thất bại, tự cào trực tiếp link video từ HTML của server
+                // 2. NẾU THẤT BẠI, TẬP TRUNG VÀO geffe448mik.com
                 if (!emitted) {
-                    logBuilder.append("   - Extractor failed, trying direct scrape fallback for $targetServer...\n")
-                    val embedDoc = fetchWithCFBypass(targetServer)
+                    val targetServer = "https://geffe448mik.com/play/$imdbId"
+                    logBuilder.append("   - Common servers failed. Focusing on: $targetServer\n")
+                    
+                    // Dùng WebView để mở trang này (vượt CF và đợi JS load)
+                    val embedDoc = CloudflareHelper.webViewFetch(targetServer, mainUrl)
+                    
                     if (embedDoc != null) {
                         val embedHtml = embedDoc.html()
-                        val videoRegex = Regex("""(https?://[^"'\s]+?\.(?:m3u8|mp4|mkv)[^"'\s]*)""")
-                        val matches = videoRegex.findAll(embedHtml).map { it.groupValues[1].replace("\\", "") }.distinct()
+                        logBuilder.append("   - Successfully fetched HTML from $targetServer (Length: ${embedHtml.length})\n")
                         
-                        for (videoUrl in matches) {
-                            callback(newExtractorLink(name, "Direct Fallback", videoUrl, ExtractorLinkType.VIDEO) {
-                                referer = targetServer // ✅ Ép referer là link embed để tránh bị chặn
+                        // A. Tìm link video trực tiếp (.m3u8, .mp4) trong toàn bộ HTML
+                        val videoRegex = Regex("""(https?://[^"'\s]+?\.(?:m3u8|mp4|mkv)[^"'\s]*)""")
+                        val directLinks = videoRegex.findAll(embedHtml).map { it.groupValues[1].replace("\\", "") }.distinct()
+                        
+                        for (videoUrl in directLinks) {
+                            logBuilder.append("   - Found direct video link: $videoUrl\n")
+                            callback(newExtractorLink(name, "Geffe Direct", videoUrl, ExtractorLinkType.VIDEO) {
+                                referer = targetServer // Quan trọng: Referer phải là trang embed
                                 headers = mapOf("User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
                                 quality = 1080
                             })
-                            emittedUrls.add("Direct Scrape Success: $videoUrl")
+                            emittedUrls.add("Geffe Direct: $videoUrl")
                             emitted = true
                         }
+                        
+                        // B. Tìm trong các thẻ <video>, <source>
+                        if (!emitted) {
+                            embedDoc.select("video, source").forEach { el ->
+                                val src = el.attr("abs:src").ifBlank { el.attr("abs:data-src") }
+                                if (src.isNotBlank() && src.startsWith("http")) {
+                                    logBuilder.append("   - Found video/source tag: $src\n")
+                                    callback(newExtractorLink(name, "Geffe Tag", src, ExtractorLinkType.VIDEO) {
+                                        referer = targetServer
+                                        headers = mapOf("User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                                        quality = 1080
+                                    })
+                                    emittedUrls.add("Geffe Tag: $src")
+                                    emitted = true
+                                }
+                            }
+                        }
+                        
+                        // C. Tìm iframe lồng bên trong (có thể nó redirect sang host khác)
+                        if (!emitted) {
+                            embedDoc.select("iframe").forEach { iframe ->
+                                val src = iframe.attr("abs:src").ifBlank { iframe.attr("abs:data-src") }
+                                if (src.isNotBlank() && src.startsWith("http")) {
+                                    logBuilder.append("   - Found nested iframe: $src\n")
+                                    if (loadExtractor(src, targetServer, subtitleCallback, callback)) {
+                                        emittedUrls.add("Geffe Nested Iframe: $src")
+                                        emitted = true
+                                    }
+                                }
+                            }
+                        }
+                        
+                        // D. Log một đoạn HTML nếu vẫn không tìm thấy gì
+                        if (!emitted) {
+                            logBuilder.append("   ⚠️ No video links found in Geffe HTML. Snippet: ${embedHtml.take(300).replace("\n", " ")}...\n")
+                        }
                     } else {
-                        logBuilder.append("   - Failed to fetch $targetServer for direct scrape\n")
+                        logBuilder.append("   ❌ Failed to fetch HTML from $targetServer via WebView\n")
                     }
                 }
             } else {
                 logBuilder.append("⚠️ IMDb ID not found in #video-player-module\n")
             }
 
-            // Fallback cuối cùng: Quét iframe trên trang chính nếu không có IMDb ID
+            // Fallback cuối cùng: Quét iframe trên trang chính
             if (!emitted) {
                 doc.select("iframe").forEach { iframe ->
                     val src = iframe.attr("abs:src").ifBlank { iframe.attr("abs:data-src") }
