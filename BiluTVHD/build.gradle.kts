@@ -9,7 +9,7 @@ cloudstream {
     description = "BiluTVHD - Movies & TV Series"
     authors = listOf("silentmist3590")
     status = 1
-    version = 1
+    version = 2
     tvTypes = listOf("Movie", "TvSeries")
 }
 
