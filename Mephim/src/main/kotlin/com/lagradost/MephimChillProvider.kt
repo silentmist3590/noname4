@@ -409,45 +409,48 @@ class MephimChillProvider(
             try {
                 val resolver = WebViewResolver(
                     Regex("""eyJ[A-Za-z0-9_\-]+|\.m3u8|\.mp4""")
-                )
-                val result = resolver.resolveUsingWebView(
-                    requestCreator(
-                        "GET", embedUrl,
-                        headers = mapOf("User-Agent" to userAgent),
-                        referer = mainUrl
                     )
-                )
-                val sniffedRequest = result.first
-                val allRequests = result.second
 
-                log("sniff được (first): ${sniffedRequest?.url}")
-                log("tổng số request bắt được: ${allRequests.size}")
-                allRequests.forEachIndexed { i, r ->
-                    log("  req[$i] = ${r.url}")
-                }
+                val response = app.get(
+                    embedUrl,
+                    referer = mainUrl,
+                    headers = mapOf("User-Agent" to userAgent),
+                    interceptor = resolver,
+                    timeout = 25_000
+                    )
 
-                val videoUrl = sniffedRequest?.url?.toString()
-                if (!videoUrl.isNullOrBlank()) {
-                    log("✅ BẮT ĐƯỢC URL: $videoUrl")
+                val videoUrl = response.url
+                    log("✅ BẮT ĐƯỢC URL (qua interceptor): $videoUrl")
 
+                if (videoUrl.isNotBlank() && videoUrl != embedUrl) {
                     val isRealVideo = videoUrl.contains(".m3u8") || videoUrl.contains(".mp4")
                     if (isRealVideo) {
                         callback(
-                            newExtractorLink(
-                                source = name,
-                                name = name,
-                                url = videoUrl,
-                                type = if (videoUrl.contains(".m3u8"))
-                                    ExtractorLinkType.M3U8
+                                newExtractorLink(
+                                     source = name,
+                                     name = name,
+                                     url = videoUrl,
+                                     type = if (videoUrl.contains(".m3u8"))
+                                         ExtractorLinkType.M3U8
                                 else ExtractorLinkType.VIDEO
-                            ) {
+                                ) {
                                 this.referer = embedUrl
                                 this.headers = mapOf(
-                                    "Referer" to embedUrl,
-                                    "User-Agent" to userAgent
+                                             "Referer" to embedUrl,
+                                             "User-Agent" to userAgent
+                                       )
+                                   }
                                 )
-                            }
-                        )
+                                log("✅ TRẢ LINK THÀNH CÔNG")
+                                copyToClipboard("MephimChill Debug", debugLog.toString())
+                                return true
+                                } else {
+                                  log("⚠️ URL bắt được là playlist token (eyJ...), chưa phải link phát được")
+                                  log("⚠️ Cần phân tích AES-GCM để giải mã (chưa triển khai)")
+                                }
+                    } else {
+                        log("❌ interceptor không bắt được URL nào khớp regex (videoUrl rỗng hoặc trùng embedUrl)")
+                        }
                         log("✅ TRẢ LINK THÀNH CÔNG (.m3u8/.mp4)")
                         copyToClipboard("MephimChill Debug", debugLog.toString())
                         return true
