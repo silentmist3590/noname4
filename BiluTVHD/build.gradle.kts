@@ -21,6 +21,5 @@ kotlin {
 }
 
 dependencies {
-    compileOnly("com.lagradost:cloudstream3:4.5.2") 
     implementation("org.jsoup:jsoup:1.18.1")
 }
