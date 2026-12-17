@@ -91,7 +91,6 @@ class VegaProvider : MainAPI() {
         }
     }
 
-    // ✅ ĐÃ SỬA: Thêm tham số isSearch để nới lỏng điều kiện lọc
     private fun parseList(doc: Document, isSearch: Boolean = false): List<SearchResponse> {
         val items = mutableListOf<SearchResponse>()
         val seenUrls = HashSet<String>()
@@ -153,7 +152,6 @@ class VegaProvider : MainAPI() {
     override suspend fun search(query: String): List<SearchResponse> {
         return try {
             val encoded = URLEncoder.encode(query, "UTF-8")
-            // ✅ SỬA LỖI TÌM KIẾM: Thêm dấu '/' cuối URL để tránh bị WAF chặn
             val searchUrl = "$mainUrl/?s=$encoded/"
             val doc = fetchWithCFBypass(searchUrl) ?: return emptyList()
             parseList(doc, isSearch = true)
@@ -212,7 +210,7 @@ class VegaProvider : MainAPI() {
         }
     }
 
-    // ✅ ĐÃ TỐI ƯU: Ép referer chính xác + Fallback tự cào m3u8 nếu extractor thất bại
+    // ✅ ĐÃ TỐI ƯU: CHỈ TẬP TRUNG VÀO geffe448mik.com
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -230,37 +228,20 @@ class VegaProvider : MainAPI() {
             if (!imdbId.isNullOrBlank()) {
                 logBuilder.append("🎯 Found IMDb ID: $imdbId\n")
                 
-                // Ưu tiên các domain ổn định hơn
-                val embedServers = listOf(
-                    "https://vidsrc.to/embed/movie/$imdbId",
-                    "https://vidsrc.net/embed/movie/$imdbId",
-                    "https://2embed.cc/embed/$imdbId",
-                    "https://vidsrc.sh/embed/movie/$imdbId",
-                    "https://geffe448mik.com/play/$imdbId"
-                )
+                // ✅ CHỈ SỬ DỤNG DUY NHẤT SERVER geffe448mik.com
+                val targetServer = "https://geffe448mik.com/play/$imdbId"
+                logBuilder.append("   - Trying extractor for: $targetServer\n")
                 
-                for (server in embedServers) {
-                    logBuilder.append("   - Trying extractor for: $server\n")
-                    // ✅ QUAN TRỌNG: Truyền 'server' làm referer, không phải mainUrl
-                    if (loadExtractor(server, server, subtitleCallback, callback)) {
-                        emittedUrls.add("Extractor Success: $server")
-                        emitted = true
-                        break
-                    }
+                // 1. Thử dùng loadExtractor trước
+                if (loadExtractor(targetServer, targetServer, subtitleCallback, callback)) {
+                    emittedUrls.add("Extractor Success: $targetServer")
+                    emitted = true
                 }
-            }
-
-            // ✅ FALLBACK: Nếu extractor thất bại, tự mở trang embed bằng WebView và cào trực tiếp link video
-            if (!emitted && !imdbId.isNullOrBlank()) {
-                logBuilder.append("   - Extractor failed, trying direct scrape fallback...\n")
                 
-                val fallbackServers = listOf(
-                    "https://vidsrc.sh/embed/movie/$imdbId",
-                    "https://geffe448mik.com/play/$imdbId"
-                )
-                
-                for (server in fallbackServers) {
-                    val embedDoc = fetchWithCFBypass(server)
+                // 2. Fallback: Nếu loadExtractor thất bại, tự cào trực tiếp link video từ HTML của server
+                if (!emitted) {
+                    logBuilder.append("   - Extractor failed, trying direct scrape fallback for $targetServer...\n")
+                    val embedDoc = fetchWithCFBypass(targetServer)
                     if (embedDoc != null) {
                         val embedHtml = embedDoc.html()
                         val videoRegex = Regex("""(https?://[^"'\s]+?\.(?:m3u8|mp4|mkv)[^"'\s]*)""")
@@ -268,19 +249,22 @@ class VegaProvider : MainAPI() {
                         
                         for (videoUrl in matches) {
                             callback(newExtractorLink(name, "Direct Fallback", videoUrl, ExtractorLinkType.VIDEO) {
-                                referer = server // ✅ Ép referer là link embed
+                                referer = targetServer // ✅ Ép referer là link embed để tránh bị chặn
                                 headers = mapOf("User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
                                 quality = 1080
                             })
                             emittedUrls.add("Direct Scrape Success: $videoUrl")
                             emitted = true
                         }
-                        if (emitted) break
+                    } else {
+                        logBuilder.append("   - Failed to fetch $targetServer for direct scrape\n")
                     }
                 }
+            } else {
+                logBuilder.append("⚠️ IMDb ID not found in #video-player-module\n")
             }
 
-            // Fallback cuối cùng: Quét iframe trên trang chính
+            // Fallback cuối cùng: Quét iframe trên trang chính nếu không có IMDb ID
             if (!emitted) {
                 doc.select("iframe").forEach { iframe ->
                     val src = iframe.attr("abs:src").ifBlank { iframe.attr("abs:data-src") }
