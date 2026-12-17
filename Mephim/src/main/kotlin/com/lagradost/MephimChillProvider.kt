@@ -358,6 +358,7 @@ class MephimChillProvider(
     }
 
     // ===== loadLinks(): WebViewResolver sniff link =====
+        // ===== loadLinks(): WebViewResolver sniff link (qua interceptor) =====
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -403,13 +404,13 @@ class MephimChillProvider(
                 return false
             }
 
-            // ===== WebViewResolver sniff link =====
+            // ===== WebViewResolver sniff qua interceptor (cách chuẩn) =====
             log("WebViewResolver sniff: $embedUrl")
 
             try {
                 val resolver = WebViewResolver(
                     Regex("""eyJ[A-Za-z0-9_\-]+|\.m3u8|\.mp4""")
-                    )
+                )
 
                 val response = app.get(
                     embedUrl,
@@ -417,40 +418,30 @@ class MephimChillProvider(
                     headers = mapOf("User-Agent" to userAgent),
                     interceptor = resolver,
                     timeout = 25_000
-                    )
+                )
 
                 val videoUrl = response.url
-                    log("✅ BẮT ĐƯỢC URL (qua interceptor): $videoUrl")
+                log("sniff được qua interceptor: $videoUrl")
 
                 if (videoUrl.isNotBlank() && videoUrl != embedUrl) {
                     val isRealVideo = videoUrl.contains(".m3u8") || videoUrl.contains(".mp4")
                     if (isRealVideo) {
                         callback(
-                                newExtractorLink(
-                                     source = name,
-                                     name = name,
-                                     url = videoUrl,
-                                     type = if (videoUrl.contains(".m3u8"))
-                                         ExtractorLinkType.M3U8
+                            newExtractorLink(
+                                source = name,
+                                name = name,
+                                url = videoUrl,
+                                type = if (videoUrl.contains(".m3u8"))
+                                    ExtractorLinkType.M3U8
                                 else ExtractorLinkType.VIDEO
-                                ) {
+                            ) {
                                 this.referer = embedUrl
                                 this.headers = mapOf(
-                                             "Referer" to embedUrl,
-                                             "User-Agent" to userAgent
-                                       )
-                                   }
+                                    "Referer" to embedUrl,
+                                    "User-Agent" to userAgent
                                 )
-                                log("✅ TRẢ LINK THÀNH CÔNG")
-                                copyToClipboard("MephimChill Debug", debugLog.toString())
-                                return true
-                                } else {
-                                  log("⚠️ URL bắt được là playlist token (eyJ...), chưa phải link phát được")
-                                  log("⚠️ Cần phân tích AES-GCM để giải mã (chưa triển khai)")
-                                }
-                    } else {
-                        log("❌ interceptor không bắt được URL nào khớp regex (videoUrl rỗng hoặc trùng embedUrl)")
-                        }
+                            }
+                        )
                         log("✅ TRẢ LINK THÀNH CÔNG (.m3u8/.mp4)")
                         copyToClipboard("MephimChill Debug", debugLog.toString())
                         return true
@@ -459,11 +450,7 @@ class MephimChillProvider(
                         log("⚠️ Cần phân tích AES-GCM để giải mã (chưa triển khai)")
                     }
                 } else {
-                    log("❌ Không bắt được URL nào khớp regex")
-                    if (allRequests.isEmpty()) {
-                        log("⚠️ allRequests rỗng: WebViewResolver có thể đã silent fail vì thiếu context")
-                        log("⚠️ Kiểm tra xem context đã được set thành công ở init chưa")
-                    }
+                    log("❌ interceptor không bắt được URL nào khớp regex (videoUrl rỗng hoặc trùng embedUrl)")
                 }
             } catch (e: Exception) {
                 log("WebViewResolver lỗi: ${e.message}")
