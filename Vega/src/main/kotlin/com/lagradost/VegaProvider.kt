@@ -1,16 +1,28 @@
 package com.lagradost
 
+import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.view.ViewGroup
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import kotlinx.coroutines.suspendCancellableCoroutine
 import org.jsoup.nodes.Document
 import java.net.URLEncoder
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
 
 private object VegaLog {
     fun e(tag: String, msg: String, throwable: Throwable? = null) {
@@ -210,7 +222,78 @@ class VegaProvider : MainAPI() {
         }
     }
 
-    // ✅ ĐÃ LOẠI BỎ HOÀN TOÀN vidsrc, 2embed. CHỈ TẬP TRUNG VÀO geffe448mik.com
+    // ✅ CÔNG NGHỆ MỚI: NGHE LÉN MẠNG (NETWORK INTERCEPTOR)
+    // Mở WebView ngầm, theo dõi mọi request mạng để bắt link .m3u8/.mp4 khi trang web gọi API ngầm
+    @SuppressLint("SetJavaScriptEnabled")
+    private suspend fun interceptVideoUrl(url: String, referer: String): String? {
+        val ctx = CommonActivity.activity ?: return null
+        return suspendCancellableCoroutine { cont ->
+            val handler = Handler(Looper.getMainLooper())
+            handler.post {
+                var wv: WebView? = null
+                val finished = AtomicBoolean(false)
+
+                fun finish(result: String?) {
+                    if (!finished.compareAndSet(false, true)) return
+                    handler.post {
+                        runCatching {
+                            wv?.let {
+                                it.stopLoading()
+                                (it.parent as? ViewGroup)?.removeView(it)
+                                it.destroy()
+                            }
+                        }
+                    }
+                    if (!cont.isCompleted) cont.resume(result)
+                }
+
+                val watchdog = Runnable { finish(null) }
+                handler.postDelayed(watchdog, 20_000) // Chờ tối đa 20 giây để video load
+
+                try {
+                    wv = WebView(ctx).apply {
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.mediaPlaybackRequiresUserGesture = false
+                        settings.userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                    }
+                    runCatching {
+                        (CommonActivity.activity)?.addContentView(wv, ViewGroup.LayoutParams(1, 1))
+                    }
+
+                    wv.webViewClient = object : WebViewClient() {
+                        // Bắt giữ mọi request mạng đi qua WebView
+                        override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                            val reqUrl = request?.url?.toString() ?: return super.shouldInterceptRequest(view, request)
+                            if (reqUrl.contains(".m3u8") || reqUrl.contains(".mp4")) {
+                                finish(reqUrl) // Chụp được link video -> Trả về ngay lập tức
+                            }
+                            return super.shouldInterceptRequest(view, request)
+                        }
+                        
+                        override fun onPageFinished(view: WebView?, u: String?) {
+                            super.onPageFinished(view, u)
+                            // Tự động click nút Play nếu trang web yêu cầu tương tác để bắt đầu load video
+                            view?.evaluateJavascript("""
+                                (function() {
+                                    var playBtn = document.querySelector('.play-button, .vjs-big-play-button, .btn-play, [class*="play"], .plyr, .jw-icon-display');
+                                    if (playBtn) playBtn.click();
+                                    var video = document.querySelector('video');
+                                    if (video) video.play().catch(()=>{});
+                                })();
+                            """, null)
+                        }
+                    }
+                    
+                    wv.loadUrl(url, mapOf("Referer" to referer, "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"))
+                } catch (e: Throwable) {
+                    finish(null)
+                }
+            }
+        }
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -226,84 +309,42 @@ class VegaProvider : MainAPI() {
             
             if (!imdbId.isNullOrBlank()) {
                 logBuilder.append("🎯 Found IMDb ID: $imdbId\n")
-                
-                // ✅ CHỈ SỬ DỤNG DUY NHẤT SERVER geffe448mik.com
                 val targetServer = "https://geffe448mik.com/play/$imdbId"
-                logBuilder.append("   - Focusing exclusively on: $targetServer\n")
+                logBuilder.append("   - Target server: $targetServer\n")
                 
-                // Bước 1: Thử dùng loadExtractor mặc định của CloudStream
+                // 1. Thử dùng Extractor mặc định của CloudStream
                 if (loadExtractor(targetServer, targetServer, subtitleCallback, callback)) {
-                    logBuilder.append("   ✅ Extractor succeeded for $targetServer\n")
+                    logBuilder.append("   ✅ Extractor succeeded\n")
                     emitted = true
                 }
                 
-                // Bước 2: Nếu loadExtractor thất bại, tự cào HTML của trang embed bằng WebView
+                // 2. Nếu Extractor thất bại -> Kích hoạt Network Interceptor
                 if (!emitted) {
-                    logBuilder.append("   - Extractor failed. Switching to WebView to scrape $targetServer...\n")
-                    val embedDoc = CloudflareHelper.webViewFetch(targetServer, mainUrl)
+                    logBuilder.append("   - Extractor failed. Launching WebView network interceptor...\n")
+                    val interceptedUrl = interceptVideoUrl(targetServer, mainUrl)
                     
-                    if (embedDoc != null) {
-                        val embedHtml = embedDoc.html()
-                        logBuilder.append("   - Successfully fetched HTML from $targetServer (Length: ${embedHtml.length})\n")
-                        
-                        // A. Tìm link video trực tiếp (.m3u8, .mp4)
-                        val videoRegex = Regex("""(https?://[^"'\s]+?\.(?:m3u8|mp4|mkv)[^"'\s]*)""")
-                        val directLinks = videoRegex.findAll(embedHtml).map { it.groupValues[1].replace("\\", "") }.distinct()
-                        
-                        for (videoUrl in directLinks) {
-                            logBuilder.append("   - Found direct video link: $videoUrl\n")
-                            callback(newExtractorLink(name, "Geffe Direct", videoUrl, ExtractorLinkType.VIDEO) {
-                                referer = targetServer // Quan trọng: Referer phải là trang embed
-                                headers = mapOf("User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-                                quality = 1080
-                            })
-                            emitted = true
-                        }
-                        
-                        // B. Tìm iframe lồng bên trong
-                        if (!emitted) {
-                            embedDoc.select("iframe").forEach { iframe ->
-                                val src = iframe.attr("abs:src").ifBlank { iframe.attr("abs:data-src") }
-                                if (src.isNotBlank() && src.startsWith("http")) {
-                                    logBuilder.append("   - Found nested iframe: $src\n")
-                                    if (loadExtractor(src, targetServer, subtitleCallback, callback)) {
-                                        emitted = true
-                                    }
-                                }
-                            }
-                        }
-                        
-                        // C. Tìm trong các thẻ <video>, <source>
-                        if (!emitted) {
-                            embedDoc.select("video, source").forEach { el ->
-                                val src = el.attr("abs:src").ifBlank { el.attr("abs:data-src") }
-                                if (src.isNotBlank() && src.startsWith("http")) {
-                                    logBuilder.append("   - Found video/source tag: $src\n")
-                                    callback(newExtractorLink(name, "Geffe Tag", src, ExtractorLinkType.VIDEO) {
-                                        referer = targetServer
-                                        headers = mapOf("User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-                                        quality = 1080
-                                    })
-                                    emitted = true
-                                }
-                            }
-                        }
+                    if (!interceptedUrl.isNullOrBlank()) {
+                        logBuilder.append("   🎉 Intercepted video URL: $interceptedUrl\n")
+                        callback(newExtractorLink(name, "Geffe Intercepted", interceptedUrl, ExtractorLinkType.M3U8) {
+                            referer = targetServer
+                            headers = mapOf("User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                            quality = 1080
+                        })
+                        emitted = true
                     } else {
-                        logBuilder.append("   ❌ WebView fetch failed for $targetServer\n")
+                        logBuilder.append("   ❌ WebView interceptor timed out or found no video URL.\n")
                     }
                 }
             } else {
-                logBuilder.append("⚠️ IMDb ID not found in #video-player-module\n")
+                logBuilder.append("⚠️ IMDb ID not found\n")
             }
 
-            // Fallback: Quét iframe trên trang chính nếu không có IMDb ID
+            // Fallback: Quét iframe khác trên trang
             if (!emitted) {
                 doc.select("iframe").forEach { iframe ->
                     val src = iframe.attr("abs:src").ifBlank { iframe.attr("abs:data-src") }
                     if (src.isNotBlank() && src.startsWith("http") && !src.contains("neodrive", true)) {
-                        if (loadExtractor(src, src, subtitleCallback, callback)) {
-                            emitted = true
-                        }
+                        if (loadExtractor(src, src, subtitleCallback, callback)) emitted = true
                     }
                 }
             }
@@ -316,7 +357,7 @@ class VegaProvider : MainAPI() {
             
             emitted
         } catch (e: Exception) {
-            VegaLog.e("loadLinks", "Critical failure extracting links for: $data", e)
+            VegaLog.e("loadLinks", "Critical failure for: $data", e)
             false
         }
     }
