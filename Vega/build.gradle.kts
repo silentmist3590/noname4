@@ -11,7 +11,7 @@ cloudstream {
     language = "en"
     description = "Vega - Latest Bollywood, Hollywood Movies, Web Series & Dual Audio"
     authors = listOf("silentmist3590")
-    version = 20
+    version = 21
     status = 1
     tvTypes = listOf("Movie", "TvSeries")
 }
