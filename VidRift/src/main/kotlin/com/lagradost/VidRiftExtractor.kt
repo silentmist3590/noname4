@@ -48,7 +48,7 @@ class VidRiftExtractor {
             val videoUrl = interceptVideoUrl(embedUrl)
             if (!videoUrl.isNullOrBlank()) {
                 try {
-                    // Đã sửa 'url' thành 'streamUrl' để fix lỗi build
+                    // Sử dụng streamUrl thay cho url để khớp với M3u8Helper SDK
                     M3u8Helper.generateM3u8(
                         source = "VidRift",
                         streamUrl = videoUrl, 
@@ -57,8 +57,17 @@ class VidRiftExtractor {
                         callback(link)
                     }
                 } catch (e: Exception) {
-                    // Nếu M3u8Helper lỗi, trả về link gốc làm fallback
-                    callback(newExtractorLink("VidRift", "VidRift Server", videoUrl, "https://embed.vidrift.net/"))
+                    // FIX: Sử dụng named arguments để tránh lỗi Argument type mismatch
+                    callback(
+                        newExtractorLink(
+                            source = "VidRift",
+                            name = "VidRift Server",
+                            url = videoUrl,
+                            referer = "https://embed.vidrift.net/",
+                            type = ExtractorLinkType.VIDEO,
+                            quality = Qualities.Unknown.value
+                        )
+                    )
                 }
                 return@withContext true
             }
