@@ -624,58 +624,84 @@ class VidRiftExtractor {
             "$EMBED_ORIGIN/embed/movie/${ref.id}"
         }
 
-        val pageResult = VidRiftLocalProxy.fetchText(
-            url = embedUrl,
-            referer = PARENT_REFERER,
-            accept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            isIframeNav = true
-        )
+        val safeCallback: (ExtractorLink) -> Unit = { link ->
+            synchronized(callback) {
+                callback.invoke(link)
+            }
+        }
 
-        var emittedStreams = 0
-        val seenSubUrls = Collections.synchronizedSet(HashSet<String>())
+        coroutineScope {
+            val extSubsJob = async(Dispatchers.IO) {
+                try {
+                    VidRiftSubtitles.collectExternalSubtitles(
+                        ctx = appContext ?: VidRiftSubtitleStore.getAppContext(),
+                        isTv = ref.type == "tv",
+                        tmdbId = ref.id,
+                        season = ref.season,
+                        episode = ref.episode
+                    )
+                } catch (ex: CancellationException) {
+                    throw ex
+                } catch (ex: Exception) {
+                    Log.d(TAG, "External subs error: ${ex.message}")
+                    emptyList()
+                }
+            }
 
-        if (pageResult != null && pageResult.second.isNotBlank()) {
-            val (finalEmbedUrl, html) = pageResult
-            val embedMeta = extractJsonObjectVar(html, "embedMeta")
-            val subTracksArr = extractJsonArrayVar(html, "subtitleTracks")
+            val pageResult = VidRiftLocalProxy.fetchText(
+                url = embedUrl,
+                referer = PARENT_REFERER,
+                accept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                isIframeNav = true
+            )
 
-            val subs = collectAllSubtitles(subTracksArr, embedMeta, finalEmbedUrl)
-            emitSubtitles(subs, finalEmbedUrl, seenSubUrls, subtitleCallback)
+            var emittedStreams = 0
+            val seenSubUrls = Collections.synchronizedSet(HashSet<String>())
 
-            val servers = collectServerCandidates(embedMeta, finalEmbedUrl)
-            emittedStreams += coroutineScope {
-                servers.map { srv ->
+            if (pageResult != null && pageResult.second.isNotBlank()) {
+                val (finalEmbedUrl, html) = pageResult
+                val embedMeta = extractJsonObjectVar(html, "embedMeta")
+                val subTracksArr = extractJsonArrayVar(html, "subtitleTracks")
+
+                val subs = collectAllSubtitles(subTracksArr, embedMeta, finalEmbedUrl)
+                emitSubtitles(subs, finalEmbedUrl, seenSubUrls, subtitleCallback)
+
+                val servers = collectServerCandidates(embedMeta, finalEmbedUrl)
+                emittedStreams += servers.map { srv ->
                     async(Dispatchers.IO) {
-                        extractServerStreams(srv, finalEmbedUrl, callback)
+                        extractServerStreams(srv, finalEmbedUrl, safeCallback)
                     }
                 }.awaitAll().sum()
             }
-        }
 
-        // Fallback WebView iframe nếu embedMeta rỗng hoặc cần giải Cloudflare jsd /api/source
-        if (emittedStreams == 0) {
-            Log.d(TAG, "Direct extraction yielded 0 streams for $embedUrl, launching iframe WebView fallback")
-            val sniffed = sniffViaIframeWebView(embedUrl)
-            if (sniffed != null) {
-                val extraSubs = sniffed.subUrls.map { u ->
-                    SubtitleCandidate(
-                        label = if (u.contains("/vi", ignoreCase = true)) "Vietnamese" else "Subtitle",
-                        lang = "",
-                        url = u
-                    )
-                }
-                emitSubtitles(extraSubs, embedUrl, seenSubUrls, subtitleCallback)
-                for (masterUrl in sniffed.streamUrls) {
-                    emittedStreams += extractServerStreams(
-                        ServerCandidate("VidRift WebView", masterUrl),
-                        embedUrl,
-                        callback
-                    )
+            // Fallback WebView iframe nếu embedMeta rỗng hoặc cần giải Cloudflare jsd /api/source
+            if (emittedStreams == 0) {
+                Log.d(TAG, "Direct extraction yielded 0 streams for $embedUrl, launching iframe WebView fallback")
+                val sniffed = sniffViaIframeWebView(embedUrl)
+                if (sniffed != null) {
+                    val extraSubs = sniffed.subUrls.map { u ->
+                        SubtitleCandidate(
+                            label = if (u.contains("/vi", ignoreCase = true)) "Vietnamese" else "Subtitle",
+                            lang = "",
+                            url = u
+                        )
+                    }
+                    emitSubtitles(extraSubs, embedUrl, seenSubUrls, subtitleCallback)
+                    for (masterUrl in sniffed.streamUrls) {
+                        emittedStreams += extractServerStreams(
+                            ServerCandidate("VidRift WebView", masterUrl),
+                            embedUrl,
+                            safeCallback
+                        )
+                    }
                 }
             }
-        }
 
-        emittedStreams > 0
+            extSubsJob.await().forEach { sub ->
+                subtitleCallback.invoke(sub)
+            }
+            emittedStreams > 0
+        }
     }
 
     private fun extractAssignedLiteral(html: String, varName: String, openChar: Char, closeChar: Char): String? {
