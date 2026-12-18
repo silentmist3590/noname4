@@ -40,7 +40,8 @@ class VidRiftProvider : MainAPI() {
     private fun TmdbItem.toSearchResponse(): SearchResponse? {
         val tmdbId = id ?: return null
         if (mediaType == "person") return null
-        val isTv = mediaType == "tv" || (name != null && title == null)
+        // Xác định chính xác Phim bộ dựa trên media_type của TMDB
+        val isTv = mediaType == "tv"
         val displayTitle: String = (if (isTv) name ?: title else title ?: name) ?: return null
         val poster = posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
         
@@ -66,7 +67,6 @@ class VidRiftProvider : MainAPI() {
         val year = (details.releaseDate ?: details.firstAirDate)?.take(4)?.toIntOrNull()
 
         return if (!isTv) {
-            // Đảm bảo truyền định dạng movie:ID
             newMovieLoadResponse(title, url, TvType.Movie, "movie:$id") {
                 this.posterUrl = poster
                 this.plot = plot
@@ -77,7 +77,6 @@ class VidRiftProvider : MainAPI() {
             details.seasons?.filter { (it.seasonNumber ?: 0) > 0 }?.forEach { season ->
                 val sNum = season.seasonNumber!!
                 for (eNum in 1..(season.episodeCount ?: 0)) {
-                    // Truyền định dạng chuẩn tv:ID:S:E để Extractor không bị nhầm
                     episodes.add(newEpisode("tv:$id:$sNum:$eNum") {
                         this.name = "Mùa $sNum - Tập $eNum"
                         this.season = sNum
