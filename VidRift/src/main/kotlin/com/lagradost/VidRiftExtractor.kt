@@ -1,9 +1,13 @@
 package com.lagradost
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.webkit.*
+import android.widget.Toast
 import java.io.ByteArrayInputStream
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.GZIPInputStream
@@ -20,9 +24,9 @@ class VidRiftExtractor {
         @Volatile var appContext: Context? = null
         const val EMBED_URL = "https://embed.vidrift.net/embed"
         
-        // ── TÁCH RIÊNG API KEY CHO TỪNG NGUỒN PHỤ ĐỀ ──
-        const val WYZIE_API_KEY         = ""                              // Wyzie Sub (thường miễn phí)
-        const val OPENSUBTITLES_API_KEY = "YOUR_OPENSUBTITLES_KEY_HERE"   // OpenSubtitles API v1 Key
+        // ── KHU VỰC ĐIỀN API KEY RIÊNG CHO TỪNG NGUỒN ──
+        const val WYZIE_API_KEY         = ""                              // Wyzie Sub (Để trống nếu miễn phí)
+        const val OPENSUBTITLES_API_KEY = "YOUR_OPENSUBTITLES_KEY_HERE"   // OpenSubtitles API Key
         const val SUBDL_API_KEY         = "YOUR_SUBDL_KEY_HERE"           // SubDL API Key
     }
 
@@ -44,13 +48,13 @@ class VidRiftExtractor {
                 "$EMBED_URL/movie/$id"
             }
 
-            // 1. Thu thập phụ đề từ tất cả các nguồn đã cấu hình
+            // 1. Thu thập phụ đề từ tất cả các nguồn
             val allSubtitles = mutableListOf<SubtitleFile>()
             fetchFromWyzie(id, allSubtitles)
             fetchFromOpenSubtitles(id, allSubtitles)
             fetchFromSubDL(id, allSubtitles)
 
-            // 2. Lọc thông minh: Ưu tiên tối đa 2 phụ đề Việt, nếu không có lấy tối đa 2 phụ đề Anh
+            // 2. Lọc thông minh: Chỉ lấy 2 bản Vietsub, nếu không có lấy 2 bản English
             val vietnameseSubs = allSubtitles.filter { it.lang.equals("Vietnamese", true) }.take(2)
             val subtitlesToLoad = if (vietnameseSubs.isNotEmpty()) {
                 vietnameseSubs
@@ -58,40 +62,26 @@ class VidRiftExtractor {
                 allSubtitles.filter { it.lang.equals("English", true) }.take(2)
             }
 
-            // 3. Đẩy phụ đề gọn nhẹ vào player
+            // 3. Callback phụ đề vào player
             subtitlesToLoad.forEach { subtitleCallback(it) }
 
-            // 4. Bắt link video (HLS / MP4) hỗ trợ đa chất lượng
+            // 4. Sniff link video (Bắt Master Playlist M3U8 để có đủ chất lượng)
             val videoUrl = interceptVideoUrl(embedUrl)
             if (!videoUrl.isNullOrBlank()) {
                 callback(
                     newExtractorLink(
                         source = "VidRift",
-                        name = "VidRift Server (FHD)",
+                        name = "VidRift Server",
                         url = videoUrl,
                         type = ExtractorLinkType.M3U8
                     ) {
                         this.referer = "https://embed.vidrift.net/"
-                        this.quality = Qualities.P1080.value
                     }
                 )
-
-                callback(
-                    newExtractorLink(
-                        source = "VidRift",
-                        name = "VidRift Server (HD)",
-                        url = videoUrl,
-                        type = ExtractorLinkType.M3U8
-                    ) {
-                        this.referer = "https://embed.vidrift.net/"
-                        this.quality = Qualities.P720.value
-                    }
-                )
-
                 return@withContext true
             }
 
-            // 5. Fallback sang WebView nếu không bắt được link trực tiếp
+            // 5. Fallback WebView nếu sniff thất bại
             callback(
                 newExtractorLink(
                     source = "VidRift",
@@ -100,7 +90,6 @@ class VidRiftExtractor {
                     type = ExtractorLinkType.VIDEO
                 ) {
                     this.referer = "https://embed.vidrift.net/"
-                    this.quality = Qualities.Unknown.value
                 }
             )
             return@withContext true
@@ -129,7 +118,7 @@ class VidRiftExtractor {
         }
     }
 
-    // ── Nguồn 2: OpenSubtitles (API v1) ──────────────────────────────────────
+    // ── Nguồn 2: OpenSubtitles (Dùng 'to' thay vì '=>') ──────────────────────
     private suspend fun fetchFromOpenSubtitles(id: String, list: MutableList<SubtitleFile>) {
         runCatching {
             if (OPENSUBTITLES_API_KEY == "YOUR_OPENSUBTITLES_KEY_HERE" || OPENSUBTITLES_API_KEY.isBlank()) return
@@ -138,7 +127,7 @@ class VidRiftExtractor {
             val headers = mapOf(
                 "Api-Key" to OPENSUBTITLES_API_KEY,
                 "Content-Type" to "application/json",
-                "User-Agent" => "CloudStream3"
+                "User-Agent" to "CloudStream3"
             )
             
             val response = app.get(url, headers = headers).text
@@ -152,14 +141,13 @@ class VidRiftExtractor {
                     val files = attributes.get("files") ?: continue
                     val subUrl = files.get(0)?.get("file_url")?.asText() ?: continue
                     
-                    val displayLang = formatLanguage(langCode)
-                    list.add(SubtitleFile(displayLang, subUrl))
+                    list.add(SubtitleFile(formatLanguage(langCode), subUrl))
                 }
             }
         }
     }
 
-    // ── Nguồn 3: SubDL API ───────────────────────────────────────────────────
+    // ── Nguồn 3: SubDL ──────────────────────────────────────────────────────
     private suspend fun fetchFromSubDL(id: String, list: MutableList<SubtitleFile>) {
         runCatching {
             if (SUBDL_API_KEY == "YOUR_SUBDL_KEY_HERE" || SUBDL_API_KEY.isBlank()) return
@@ -173,10 +161,7 @@ class VidRiftExtractor {
                 for (sub in subtitles) {
                     val langCode = sub.get("language")?.asText() ?: "en"
                     val path = sub.get("url")?.asText() ?: continue
-                    val subUrl = "https://subdl.com$path"
-                    
-                    val displayLang = formatLanguage(langCode)
-                    list.add(SubtitleFile(displayLang, subUrl))
+                    list.add(SubtitleFile(formatLanguage(langCode), "https://subdl.com$path"))
                 }
             }
         }
@@ -199,6 +184,7 @@ class VidRiftExtractor {
                 val finished = AtomicBoolean(false)
                 fun finish(res: String?) {
                     if (finished.compareAndSet(false, true)) {
+                        // Main Thread safety cho việc destroy WebView
                         Handler(Looper.getMainLooper()).post {
                             try {
                                 wv.destroy()
