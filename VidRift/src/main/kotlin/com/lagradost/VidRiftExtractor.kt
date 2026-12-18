@@ -18,10 +18,9 @@ class VidRiftExtractor {
         @Volatile var appContext: Context? = null
         const val EMBED_URL = "https://embed.vidrift.net/embed"
         
-        // ── API Keys ──
-        const val WYZIE_API_KEY = ""
-        const val OPENSUBTITLES_API_KEY = "YOUR_KEY"
-        const val SUBDL_API_KEY = "YOUR_KEY"
+        const val WYZIE_API_KEY         = ""                              
+        const val OPENSUBTITLES_API_KEY = "YOUR_KEY"   
+        const val SUBDL_API_KEY         = "YOUR_KEY"           
     }
 
     suspend fun invoke(
@@ -45,16 +44,21 @@ class VidRiftExtractor {
             // 1. Tự động nạp phụ đề (02 Việt hoặc 02 Anh)
             loadSubtitles(id, subtitleCallback)
 
-            // 2. Sniff link video và tự động bóc tách đa chất lượng
+            // 2. Sniff link video và bóc tách đa chất lượng
             val videoUrl = interceptVideoUrl(embedUrl)
             if (!videoUrl.isNullOrBlank()) {
-                // Tự động phân tích Master Playlist để lấy đủ 1080p, 720p, 480p...
-                M3u8Helper.generateM3u8(
-                    source = "VidRift",
-                    url = videoUrl,
-                    referer = "https://embed.vidrift.net/"
-                ).forEach { link ->
-                    callback(link)
+                try {
+                    // Đã sửa 'url' thành 'streamUrl' để fix lỗi build
+                    M3u8Helper.generateM3u8(
+                        source = "VidRift",
+                        streamUrl = videoUrl, 
+                        referer = "https://embed.vidrift.net/"
+                    ).forEach { link ->
+                        callback(link)
+                    }
+                } catch (e: Exception) {
+                    // Nếu M3u8Helper lỗi, trả về link gốc làm fallback
+                    callback(newExtractorLink("VidRift", "VidRift Server", videoUrl, "https://embed.vidrift.net/"))
                 }
                 return@withContext true
             }
