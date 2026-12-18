@@ -1,126 +1,94 @@
 package com.lagradost
 
-import android.annotation.SuppressLint
-import android.content.Context
-import android.os.Handler
-import android.os.Looper
-import android.webkit.*
-import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.coroutines.resume
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withContext
+import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.*
-import com.lagradost.cloudstream3.utils.*
+import com.lagradost.cloudstream3.utils.ExtractorLink
+import java.net.URLEncoder
 
-class VidRiftExtractor {
-    companion object {
-        @Volatile var appContext: Context? = null
-        const val EMBED_URL = "https://embed.vidrift.net/embed"
+class VidRiftProvider : MainAPI() {
+    override var mainUrl = "https://vidrift.net"
+    override var name = "VidRift"
+    override var lang = "vi"
+    override val hasMainPage = true
+    override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.Anime)
+
+    private val tmdbApi = "https://tmdb-proxy.silentmist3590.workers.dev/3"
+    private val tmdbKey = "c3d997893bf55c01f39f821b53781547"
+
+    override val mainPage = mainPageOf(
+        "$tmdbApi/trending/movie/week?api_key=$tmdbKey" to "Phim lẻ thịnh hành",
+        "$tmdbApi/trending/tv/week?api_key=$tmdbKey" to "Phim bộ thịnh hành"
+    )
+
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        val pageUrl = if (page > 1) "${request.data}${if (request.data.contains("?")) "&" else "?"}page=$page" else request.data
+        val response = runCatching { app.get(pageUrl).parsedSafe<TmdbPage>() }.getOrNull()
+        val items = response?.results.orEmpty().mapNotNull { it.toSearchResponse() }
+        return newHomePageResponse(request.name, items, hasNext = (response?.totalPages ?: 1) > page)
+    }
+
+    override suspend fun search(query: String): List<SearchResponse> {
+        val encoded = URLEncoder.encode(query.trim(), "UTF-8")
+        val searchUrl = "$tmdbApi/search/multi?api_key=$tmdbKey&query=$encoded"
+        val response = runCatching { app.get(searchUrl).parsedSafe<TmdbPage>() }.getOrNull()
+        return response?.results.orEmpty().mapNotNull { it.toSearchResponse() }
+    }
+
+    private fun TmdbItem.toSearchResponse(): SearchResponse? {
+        val tmdbId = id ?: return null
+        if (mediaType == "person") return null
+        val isTv = mediaType == "tv"
+        val displayTitle = (if (isTv) name ?: title else title ?: name) ?: return null
+        val poster = posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
         
-        const val WYZIE_API_KEY         = ""                              
-        const val OPENSUBTITLES_API_KEY = "YOUR_KEY"   
-        const val SUBDL_API_KEY         = "YOUR_KEY"           
-    }
-
-    suspend fun invoke(
-        data: String,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
-    ): Boolean = withContext(Dispatchers.IO) {
-        try {
-            val parts = data.split(":")
-            val type = parts.getOrNull(0) ?: "movie"
-            val id = parts.getOrNull(1) ?: return@withContext false
-
-            val embedUrl = if (type == "tv") {
-                val s = parts.getOrNull(2) ?: "1"
-                val e = parts.getOrNull(3) ?: "1"
-                "$EMBED_URL/tv/$id/$s/$e"
-            } else {
-                "$EMBED_URL/movie/$id"
-            }
-
-            loadSubtitles(id, subtitleCallback)
-
-            val videoUrl = interceptVideoUrl(embedUrl)
-            if (!videoUrl.isNullOrBlank()) {
-                try {
-                    M3u8Helper.generateM3u8(
-                        source = "VidRift",
-                        streamUrl = videoUrl, 
-                        referer = "https://embed.vidrift.net/"
-                    ).forEach { link -> callback(link) }
-                } catch (e: Exception) {
-                    // Cấu trúc DSL chuẩn: cấu hình referer/quality trong khối {}
-                    callback(
-                        newExtractorLink("VidRift", "VidRift Server", videoUrl, ExtractorLinkType.VIDEO) {
-                            this.referer = "https://embed.vidrift.net/"
-                            this.quality = Qualities.Unknown.value
-                        }
-                    )
-                }
-                return@withContext true
-            }
-            return@withContext false
-        } catch (e: Exception) {
-            return@withContext false
+        return if (isTv) {
+            newTvSeriesSearchResponse(displayTitle, "tv:$tmdbId", TvType.TvSeries) { this.posterUrl = poster }
+        } else {
+            newMovieSearchResponse(displayTitle, "movie:$tmdbId", TvType.Movie) { this.posterUrl = poster }
         }
     }
 
-    private suspend fun loadSubtitles(id: String, callback: (SubtitleFile) -> Unit) {
-        runCatching {
-            val response = app.get("https://sub.wyzie.ru/search?id=$id").text
-            val jsonArray = com.fasterxml.jackson.databind.ObjectMapper().readTree(response)
-            val tempSubs = mutableListOf<SubtitleFile>()
-            
-            if (jsonArray.isArray) {
-                for (node in jsonArray) {
-                    val langCode = node.get("language")?.asText() ?: "en"
-                    val subUrl = node.get("url")?.asText() ?: continue
-                    val displayLang = if (langCode.contains("vi", true)) "Vietnamese" else "English"
-                    tempSubs.add(SubtitleFile(displayLang, subUrl))
+    override suspend fun load(url: String): LoadResponse? {
+        val id = url.substringAfterLast(":")
+        val isTv = url.startsWith("tv:")
+        val type = if (isTv) "tv" else "movie"
+        
+        val details = runCatching { 
+            app.get("$tmdbApi/$type/$id?api_key=$tmdbKey&append_to_response=seasons").parsedSafe<TmdbDetails>() 
+        }.getOrNull() ?: return null
+        
+        val title = details.title ?: details.name ?: "VidRift"
+        val poster = details.posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
+
+        return if (!isTv) {
+            newMovieLoadResponse(title, url, TvType.Movie, "movie:$id") {
+                this.posterUrl = poster
+            }
+        } else {
+            val episodes = mutableListOf<Episode>()
+            details.seasons?.filter { (it.seasonNumber ?: 0) > 0 }?.forEach { season ->
+                val sNum = season.seasonNumber!!
+                for (eNum in 1..(season.episodeCount ?: 0)) {
+                    // Dữ liệu truyền xuống Extractor phải chuẩn: tv:ID:Season:Episode
+                    episodes.add(newEpisode("tv:$id:$sNum:$eNum") {
+                        this.name = "Tập $eNum"
+                        this.season = sNum
+                        this.episode = eNum
+                    })
                 }
             }
-
-            tempSubs.filter { it.lang == "Vietnamese" }.take(2).ifEmpty {
-                tempSubs.filter { it.lang == "English" }.take(2)
-            }.forEach { callback(it) }
-        }
-    }
-
-    @SuppressLint("SetJavaScriptEnabled")
-    private suspend fun interceptVideoUrl(url: String): String? {
-        val ctx = appContext ?: return null
-        return suspendCancellableCoroutine { cont ->
-            Handler(Looper.getMainLooper()).post {
-                val wv = WebView(ctx)
-                val finished = AtomicBoolean(false)
-                fun finish(res: String?) {
-                    if (finished.compareAndSet(false, true)) {
-                        Handler(Looper.getMainLooper()).post {
-                            try { wv.stopLoading(); wv.destroy() } catch (_: Exception) {}
-                        }
-                        if (!cont.isCompleted) cont.resume(res)
-                    }
-                }
-                wv.settings.javaScriptEnabled = true
-                wv.settings.domStorageEnabled = true
-                wv.settings.userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-                
-                wv.webViewClient = object : WebViewClient() {
-                    override fun onPageFinished(v: WebView?, u: String?) {
-                        v?.evaluateJavascript("(function(){ setInterval(function(){ var p=window.player||window.playerjs; if(p&&p.api) console.log('LINK:'+p.api('file')); }, 1000); })();", null)
-                    }
-                    override fun shouldInterceptRequest(v: WebView?, r: WebResourceRequest?): WebResourceResponse? {
-                        val u = r?.url?.toString() ?: ""
-                        if (u.contains(".m3u8") && !u.contains("blank")) finish(u)
-                        return null
-                    }
-                }
-                wv.loadUrl(url)
-                Handler(Looper.getMainLooper()).postDelayed({ finish(null) }, 25000)
+            newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
+                this.posterUrl = poster
             }
         }
     }
+
+    override suspend fun loadLinks(data: String, isCasting: Boolean, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit): Boolean {
+        return VidRiftExtractor().invoke(data, subtitleCallback, callback)
+    }
+
+    data class TmdbPage(val results: List<TmdbItem>?, @JsonProperty("total_pages") val totalPages: Int?)
+    data class TmdbItem(val id: Int?, val title: String?, val name: String?, @JsonProperty("media_type") val mediaType: String?, @JsonProperty("poster_path") val posterPath: String?)
+    data class TmdbDetails(val title: String?, val name: String?, @JsonProperty("poster_path") val posterPath: String?, val seasons: List<TmdbSeason>?)
+    data class TmdbSeason(@JsonProperty("season_number") val seasonNumber: Int?, @JsonProperty("episode_count") val episodeCount: Int?)
 }
