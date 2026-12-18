@@ -4,6 +4,7 @@ include(":Motphim")
 include(":Vega")
 include(":Mephim")
 include(":BiluTVHD")
+include(":VidRift")
 
 pluginManagement {
     repositories {
