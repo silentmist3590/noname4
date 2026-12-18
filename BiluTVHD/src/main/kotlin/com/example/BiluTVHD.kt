@@ -108,14 +108,12 @@ class BiluTVHD : MainAPI() {
         val isMovie = dataFilmAttr.contains("\"type\":\"single\"") || realEpisodes.isEmpty()
 
         return if (isMovie) {
-            // Phim lẻ: truyền trực tiếp URL trang phim vào loadLinks
             newMovieLoadResponse(title, url, TvType.Movie, url) {
                 this.posterUrl = poster
                 this.plot      = desc
                 this.year      = year
             }
         } else {
-            // Phim bộ: truyền URL từng tập vào loadLinks
             val episodes = realEpisodes.mapNotNull { a ->
                 val epUrl = a.attr("href").ifBlank { return@mapNotNull null }
                 val epName = a.selectFirst("b")?.text()?.trim() ?: a.text().trim().ifBlank { "Tập" }
@@ -142,7 +140,6 @@ class BiluTVHD : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         try {
-            // data chính là URL trang phim (hoặc trang tập phim)
             val doc = safeGet(data) ?: run {
                 android.util.Log.e("BiluTVHD", "loadLinks: safeGet failed for data=$data")
                 return false
@@ -156,7 +153,6 @@ class BiluTVHD : MainAPI() {
                 return false
             }
 
-            // Gửi request kèm Referer là chính trang phim/tập phim hiện tại
             val playerHeaders = mapOf(
                 "Referer" to data,
                 "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -183,7 +179,7 @@ class BiluTVHD : MainAPI() {
                     source = this.name,
                     name   = "BiluTVHD",
                     url    = m3u8Url,
-                    type   = ExtractorLinkType.VIDEO
+                    type   = ExtractorLinkType.M3U8 // Đã sửa thành M3U8 chuẩn cho HLS stream
                 ) {
                     this.referer = "https://player.phimapi.com/"
                     this.quality = Qualities.Unknown.value
