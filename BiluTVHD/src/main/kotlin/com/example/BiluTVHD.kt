@@ -28,15 +28,16 @@ class BiluTVHD : MainAPI() {
         "Accept-Language" to "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7"
     )
 
+    // Đã chuẩn hóa toàn bộ URL đúng với cấu trúc thực tế của website
     override val mainPage = mainPageOf(
-        "$mainUrl/phim-le"         to "Phim Lẻ",
-        "$mainUrl/phim-bo"         to "Phim Bộ",
-        "$mainUrl/phim-chieu-rap"  to "Phim Chiếu Rạp",
-        "$mainUrl/hoat-hinh"       to "Hoạt Hình",
-        "$mainUrl/phim-han-quoc"   to "Phim Hàn Quốc",
-        "$mainUrl/phim-trung-quoc" to "Phim Trung Quốc",
-        "$mainUrl/phim-my"         to "Phim Mỹ",
-        "$mainUrl/phim-viet-nam"   to "Phim Việt Nam"
+        "$mainUrl/phim-le"          to "Phim Lẻ",
+        "$mainUrl/phim-bo"          to "Phim Bộ",
+        "$mainUrl/hoat-hinh"        to "Hoạt Hình",
+        "$mainUrl/the-loai/hanh-dong" to "Phim Hành Động",
+        "$mainUrl/quoc-gia/han-quoc"  to "Phim Hàn Quốc",
+        "$mainUrl/quoc-gia/trung-quoc" to "Phim Trung Quốc",
+        "$mainUrl/quoc-gia/my"        to "Phim Mỹ",
+        "$mainUrl/quoc-gia/viet-nam"  to "Phim Việt Nam"
     )
 
     private suspend fun safeGet(url: String): Document? {
@@ -50,7 +51,9 @@ class BiluTVHD : MainAPI() {
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse? {
-        val url = if (page == 1) request.data else "${request.data}/page/$page/"
+        // Đảm bảo URL kết thúc bằng dấu / trước khi thêm page/N/
+        val baseUrl = if (request.data.endsWith("/")) request.data else "${request.data}/"
+        val url = if (page == 1) baseUrl else "${baseUrl}page/$page/"
         val doc = safeGet(url) ?: return null
 
         val items = doc.select("article.tile, main article").mapNotNull { el ->
@@ -95,9 +98,13 @@ class BiluTVHD : MainAPI() {
         val desc   = doc.selectFirst(".fd-synopsis, div.film-content p")?.text()?.trim()
         val year   = doc.selectFirst(".fd-facts dt:contains(Năm) + dd, .year")?.text()?.trim()?.toIntOrNull()
 
-        val episodeLinks = doc.select(".fd-numbers a.fd-number, div#list-eps a, .list-episode a")
+        val articleTag = doc.selectFirst("article.fd-movie")
+        val dataFilmAttr = articleTag?.attr("data-film") ?: ""
+        
+        val realEpisodes = doc.select("section.fd-episodes .fd-numbers a.fd-number, div#list-eps a")
+        val isMovie = dataFilmAttr.contains("\"type\":\"single\"") || realEpisodes.isEmpty()
 
-        return if (episodeLinks.isEmpty()) {
+        return if (isMovie) {
             val playerScreen = doc.selectFirst("#fd-screen")
             val dataSrc = playerScreen?.attr("data-src") ?: url
 
@@ -107,9 +114,9 @@ class BiluTVHD : MainAPI() {
                 this.year      = year
             }
         } else {
-            val episodes = episodeLinks.mapNotNull { a ->
+            val episodes = realEpisodes.mapNotNull { a ->
                 val epUrl = a.attr("href").ifBlank { return@mapNotNull null }
-                val epName = a.text().trim().ifBlank { a.attr("title") }.ifBlank { "Tập" }
+                val epName = a.selectFirst("b")?.text()?.trim() ?: a.text().trim().ifBlank { "Tập" }
                 val epNum  = Regex("""(\d+)""").find(epName)?.groupValues?.get(1)?.toIntOrNull()
 
                 newEpisode(epUrl) {
@@ -158,13 +165,16 @@ class BiluTVHD : MainAPI() {
                 callback(
                     newExtractorLink(
                         source = this.name,
-                        name   = "BiluTVHD Server",
+                        name   = "BiluTVHD",
                         url    = m3u8Url,
-                        type   = ExtractorLinkType.VIDEO // Đã sửa từ HLS sang VIDEO chuẩn SDK
+                        type   = ExtractorLinkType.VIDEO
                     ) {
                         this.referer = "https://player.phimapi.com/"
                         this.quality = Qualities.Unknown.value
-                        this.headers = mapOf("Referer" to "https://player.phimapi.com/")
+                        this.headers = mapOf(
+                            "Referer" to "https://player.phimapi.com/",
+                            "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                        )
                     }
                 )
                 return true
