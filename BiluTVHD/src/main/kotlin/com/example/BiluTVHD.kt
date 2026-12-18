@@ -95,11 +95,9 @@ class BiluTVHD : MainAPI() {
         val desc   = doc.selectFirst(".fd-synopsis, div.film-content p")?.text()?.trim()
         val year   = doc.selectFirst(".fd-facts dt:contains(Năm) + dd, .year")?.text()?.trim()?.toIntOrNull()
 
-        // Phân biệt phim bộ và phim lẻ dựa trên danh sách tập (.fd-numbers a hoặc danh sách tập)
         val episodeLinks = doc.select(".fd-numbers a.fd-number, div#list-eps a, .list-episode a")
 
         return if (episodeLinks.isEmpty()) {
-            // Phim lẻ
             val playerScreen = doc.selectFirst("#fd-screen")
             val dataSrc = playerScreen?.attr("data-src") ?: url
 
@@ -109,7 +107,6 @@ class BiluTVHD : MainAPI() {
                 this.year      = year
             }
         } else {
-            // Phim bộ
             val episodes = episodeLinks.mapNotNull { a ->
                 val epUrl = a.attr("href").ifBlank { return@mapNotNull null }
                 val epName = a.text().trim().ifBlank { a.attr("title") }.ifBlank { "Tập" }
@@ -135,7 +132,6 @@ class BiluTVHD : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        // Nếu data là URL player hoặc trang chi tiết tập phim
         val targetUrl = if (data.contains("/player/?v=")) {
             data
         } else {
@@ -146,12 +142,10 @@ class BiluTVHD : MainAPI() {
         if (targetUrl.isBlank()) return false
 
         try {
-            // Gửi request đến endpoint player của bilutvhd để lấy redirect URL (chứa phimapi)
             val res = app.get(targetUrl, headers = baseHeaders, interceptor = cfKiller, allowRedirects = false)
-            val redirectUrl = res.headers["location"] ?: res.header("location") ?: ""
+            val redirectUrl = res.headers["location"] ?: res.headers["Location"] ?: ""
 
             val m3u8Url = if (redirectUrl.contains("player.phimapi.com/player/?url=")) {
-                // Trích xuất trực tiếp param url từ phimapi player redirect
                 val parsed = android.net.Uri.parse(redirectUrl)
                 parsed.getQueryParameter("url") ?: redirectUrl
             } else if (redirectUrl.isNotBlank()) {
@@ -166,7 +160,7 @@ class BiluTVHD : MainAPI() {
                         source = this.name,
                         name   = "BiluTVHD Server",
                         url    = m3u8Url,
-                        type   = ExtractorLinkType.HLS
+                        type   = ExtractorLinkType.VIDEO // Đã sửa từ HLS sang VIDEO chuẩn SDK
                     ) {
                         this.referer = "https://player.phimapi.com/"
                         this.quality = Qualities.Unknown.value
