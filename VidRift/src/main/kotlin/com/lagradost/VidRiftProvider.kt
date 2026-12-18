@@ -17,9 +17,7 @@ class VidRiftProvider : MainAPI() {
 
     override val mainPage = mainPageOf(
         "$tmdbApi/trending/movie/week?api_key=$tmdbKey" to "Phim lẻ thịnh hành",
-        "$tmdbApi/trending/tv/week?api_key=$tmdbKey" to "Phim bộ thịnh hành",
-        "$tmdbApi/movie/popular?api_key=$tmdbKey" to "Phim lẻ phổ biến",
-        "$tmdbApi/tv/popular?api_key=$tmdbKey" to "Phim bộ phổ biến"
+        "$tmdbApi/trending/tv/week?api_key=$tmdbKey" to "Phim bộ thịnh hành"
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
@@ -30,7 +28,6 @@ class VidRiftProvider : MainAPI() {
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        if (query.isBlank()) return emptyList()
         val encoded = URLEncoder.encode(query.trim(), "UTF-8")
         val searchUrl = "$tmdbApi/search/multi?api_key=$tmdbKey&query=$encoded"
         val response = runCatching { app.get(searchUrl).parsedSafe<TmdbPage>() }.getOrNull()
@@ -40,9 +37,8 @@ class VidRiftProvider : MainAPI() {
     private fun TmdbItem.toSearchResponse(): SearchResponse? {
         val tmdbId = id ?: return null
         if (mediaType == "person") return null
-        // Xác định chính xác Phim bộ dựa trên media_type của TMDB
         val isTv = mediaType == "tv"
-        val displayTitle: String = (if (isTv) name ?: title else title ?: name) ?: return null
+        val displayTitle = (if (isTv) name ?: title else title ?: name) ?: return null
         val poster = posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
         
         return if (isTv) {
@@ -63,22 +59,19 @@ class VidRiftProvider : MainAPI() {
         
         val title = details.title ?: details.name ?: "VidRift"
         val poster = details.posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
-        val plot = details.overview
-        val year = (details.releaseDate ?: details.firstAirDate)?.take(4)?.toIntOrNull()
 
         return if (!isTv) {
             newMovieLoadResponse(title, url, TvType.Movie, "movie:$id") {
                 this.posterUrl = poster
-                this.plot = plot
-                this.year = year
             }
         } else {
             val episodes = mutableListOf<Episode>()
             details.seasons?.filter { (it.seasonNumber ?: 0) > 0 }?.forEach { season ->
                 val sNum = season.seasonNumber!!
                 for (eNum in 1..(season.episodeCount ?: 0)) {
+                    // Dữ liệu truyền xuống Extractor phải chuẩn: tv:ID:Season:Episode
                     episodes.add(newEpisode("tv:$id:$sNum:$eNum") {
-                        this.name = "Mùa $sNum - Tập $eNum"
+                        this.name = "Tập $eNum"
                         this.season = sNum
                         this.episode = eNum
                     })
@@ -86,8 +79,6 @@ class VidRiftProvider : MainAPI() {
             }
             newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
                 this.posterUrl = poster
-                this.plot = plot
-                this.year = year
             }
         }
     }
@@ -97,7 +88,7 @@ class VidRiftProvider : MainAPI() {
     }
 
     data class TmdbPage(val results: List<TmdbItem>?, @JsonProperty("total_pages") val totalPages: Int?)
-    data class TmdbItem(val id: Int?, val title: String?, val name: String?, @JsonProperty("media_type") val mediaType: String?, @JsonProperty("poster_path") val posterPath: String?, @JsonProperty("release_date") val releaseDate: String?, @JsonProperty("first_air_date") val firstAirDate: String?)
-    data class TmdbDetails(val title: String?, val name: String?, val overview: String?, @JsonProperty("poster_path") val posterPath: String?, @JsonProperty("release_date") val releaseDate: String?, @JsonProperty("first_air_date") val firstAirDate: String?, val seasons: List<TmdbSeason>?)
+    data class TmdbItem(val id: Int?, val title: String?, val name: String?, @JsonProperty("media_type") val mediaType: String?, @JsonProperty("poster_path") val posterPath: String?)
+    data class TmdbDetails(val title: String?, val name: String?, @JsonProperty("poster_path") val posterPath: String?, val seasons: List<TmdbSeason>?)
     data class TmdbSeason(@JsonProperty("season_number") val seasonNumber: Int?, @JsonProperty("episode_count") val episodeCount: Int?)
 }
