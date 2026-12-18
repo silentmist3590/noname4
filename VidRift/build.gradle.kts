@@ -7,7 +7,7 @@ cloudstream {
     description = "VidRift (vidrift.net) - Movies, TV & Anime with TMDB Catalog, Multiple Subtitles & Sniffer"
     authors = listOf("silentmist3590")
     status = 1
-    version = 1
+    version = 2
     tvTypes = listOf("Movie", "TvSeries", "Anime")
     iconUrl = "https://vidrift.net/assets/images/favicon-96x96.png"
 }
