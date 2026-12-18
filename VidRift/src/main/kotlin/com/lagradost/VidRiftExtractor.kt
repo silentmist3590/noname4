@@ -18,6 +18,11 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
+import kotlinx.coroutines.Dispatchers
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.utils.*
 
 class VidRiftExtractor {
     companion object {
