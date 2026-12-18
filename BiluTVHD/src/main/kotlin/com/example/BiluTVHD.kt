@@ -3,7 +3,6 @@ package com.example // Đổi lại package của bạn
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.cloudstream3.network.CloudflareKiller
-import com.lagradost.cloudstream3.CloudStreamApp
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 
@@ -40,23 +39,9 @@ class BiluTVHD : MainAPI() {
         "$mainUrl/quoc-gia/viet-nam"  to "Phim Việt Nam"
     )
 
-    private fun logError(e: Throwable) {
-        val msg = "BiluTVHD ERROR: ${e.javaClass.simpleName}: ${e.message}\n" + e.stackTraceToString()
+    private fun logError(tag: String, e: Throwable) {
+        val msg = "BiluTVHD [$tag] ERROR: ${e.javaClass.simpleName}: ${e.message}\n" + e.stackTraceToString()
         android.util.Log.e("BiluTVHD", msg)
-        try {
-            val ctx = CloudStreamApp.context
-            val cm  = ctx?.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-            cm?.setPrimaryClip(android.content.ClipData.newPlainText("BiluTVHD Log", msg))
-        } catch (_: Exception) {}
-    }
-
-    private fun logMessage(msg: String) {
-        android.util.Log.e("BiluTVHD", msg)
-        try {
-            val ctx = CloudStreamApp.context
-            val cm  = ctx?.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-            cm?.setPrimaryClip(android.content.ClipData.newPlainText("BiluTVHD Log", msg))
-        } catch (_: Exception) {}
     }
 
     private suspend fun safeGet(url: String): Document? {
@@ -64,7 +49,7 @@ class BiluTVHD : MainAPI() {
             val res = app.get(url, headers = baseHeaders, interceptor = cfKiller, timeout = 30)
             Jsoup.parse(res.text)
         } catch (e: Exception) {
-            logError(e)
+            logError("safeGet($url)", e)
             null
         }
     }
@@ -123,15 +108,14 @@ class BiluTVHD : MainAPI() {
         val isMovie = dataFilmAttr.contains("\"type\":\"single\"") || realEpisodes.isEmpty()
 
         return if (isMovie) {
-            val playerScreen = doc.selectFirst("#fd-screen")
-            val dataSrc = playerScreen?.attr("data-src") ?: url
-
-            newMovieLoadResponse(title, url, TvType.Movie, dataSrc) {
+            // Phim lẻ: truyền trực tiếp URL trang phim vào loadLinks
+            newMovieLoadResponse(title, url, TvType.Movie, url) {
                 this.posterUrl = poster
                 this.plot      = desc
                 this.year      = year
             }
         } else {
+            // Phim bộ: truyền URL từng tập vào loadLinks
             val episodes = realEpisodes.mapNotNull { a ->
                 val epUrl = a.attr("href").ifBlank { return@mapNotNull null }
                 val epName = a.selectFirst("b")?.text()?.trim() ?: a.text().trim().ifBlank { "Tập" }
@@ -157,23 +141,28 @@ class BiluTVHD : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val targetUrl = if (data.contains("/player/?v=")) {
-            data
-        } else {
+        try {
+            // data chính là URL trang phim (hoặc trang tập phim)
             val doc = safeGet(data) ?: run {
-                logMessage("BiluTVHD Error: safeGet returned null for data=$data")
+                android.util.Log.e("BiluTVHD", "loadLinks: safeGet failed for data=$data")
                 return false
             }
-            doc.selectFirst("#fd-screen")?.attr("data-src") ?: data
-        }
 
-        if (targetUrl.isBlank()) {
-            logMessage("BiluTVHD Error: targetUrl is blank")
-            return false
-        }
+            val playerScreen = doc.selectFirst("#fd-screen")
+            val targetUrl = playerScreen?.attr("data-src") ?: ""
 
-        try {
-            val res = app.get(targetUrl, headers = baseHeaders, interceptor = cfKiller)
+            if (targetUrl.isBlank()) {
+                android.util.Log.e("BiluTVHD", "loadLinks: #fd-screen data-src not found on page $data")
+                return false
+            }
+
+            // Gửi request kèm Referer là chính trang phim/tập phim hiện tại
+            val playerHeaders = mapOf(
+                "Referer" to data,
+                "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            )
+
+            val res = app.get(targetUrl, headers = playerHeaders, interceptor = cfKiller)
             val finalUrl = res.url
 
             val uri = android.net.Uri.parse(finalUrl)
@@ -185,7 +174,7 @@ class BiluTVHD : MainAPI() {
             }
 
             if (m3u8Url.isBlank()) {
-                logMessage("BiluTVHD Error: m3u8Url not found. targetUrl=$targetUrl, finalUrl=$finalUrl, response=${res.text.take(300)}")
+                android.util.Log.e("BiluTVHD", "loadLinks: m3u8Url extraction failed. targetUrl=$targetUrl, finalUrl=$finalUrl")
                 return false
             }
 
@@ -206,7 +195,7 @@ class BiluTVHD : MainAPI() {
             )
             return true
         } catch (e: Exception) {
-            logError(e)
+            logError("loadLinks", e)
         }
 
         return false
