@@ -1,9 +1,8 @@
-package com.example // Hãy sửa thành package thực tế của bạn (vd: com.lagradost.cloudstream3.plugins)
+package com.example // Đổi lại package của bạn
 
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.cloudstream3.network.CloudflareKiller
-import com.lagradost.cloudstream3.CloudStreamApp
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 
@@ -29,7 +28,6 @@ class BiluTVHD : MainAPI() {
         "Accept-Language" to "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7"
     )
 
-    // 1. Sửa URL: bỏ /page/ ra khỏi khai báo gốc
     override val mainPage = mainPageOf(
         "$mainUrl/phim-le"         to "Phim Lẻ",
         "$mainUrl/phim-bo"         to "Phim Bộ",
@@ -51,18 +49,17 @@ class BiluTVHD : MainAPI() {
         }
     }
 
-    // 2. Sửa getMainPage: Xử lý logic /page/n/ chuẩn xác và Selector mới
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse? {
         val url = if (page == 1) request.data else "${request.data}/page/$page/"
         val doc = safeGet(url) ?: return null
 
-        // Selector chính xác từ Playwright: main article
-        val items = doc.select("main article").mapNotNull { el ->
+        val items = doc.select("article.tile, main article").mapNotNull { el ->
             val a     = el.selectFirst("a") ?: return@mapNotNull null
             val href  = a.attr("href")
-            val title = el.selectFirst("strong")?.text()?.trim() ?: a.attr("title").trim()
-            val thumb = el.selectFirst("img")?.attr("src")?.ifBlank { el.selectFirst("img")?.attr("data-src") }
-                          ?: ""
+            val title = el.selectFirst("strong, .title")?.text()?.trim() ?: a.attr("title").trim()
+            val thumb = el.selectFirst("img")?.let { it.attr("src").ifBlank { it.attr("data-src") } } ?: ""
+
+            if (href.isBlank() || title.isBlank()) return@mapNotNull null
 
             newMovieSearchResponse(title, href, TvType.Movie) {
                 this.posterUrl = thumb
@@ -76,12 +73,14 @@ class BiluTVHD : MainAPI() {
         val url = "$mainUrl/?s=${query.replace(" ", "+")}"
         val doc = safeGet(url) ?: return emptyList()
 
-        return doc.select("main article").mapNotNull { el ->
+        return doc.select("article.tile, main article").mapNotNull { el ->
             val a     = el.selectFirst("a") ?: return@mapNotNull null
             val href  = a.attr("href")
-            val title = el.selectFirst("strong")?.text()?.trim() ?: a.attr("title").trim()
-            val thumb = el.selectFirst("img")?.attr("src")?.ifBlank { el.selectFirst("img")?.attr("data-src") }
-                          ?: ""
+            val title = el.selectFirst("strong, .title")?.text()?.trim() ?: a.attr("title").trim()
+            val thumb = el.selectFirst("img")?.let { it.attr("src").ifBlank { it.attr("data-src") } } ?: ""
+
+            if (href.isBlank() || title.isBlank()) return@mapNotNull null
+
             newMovieSearchResponse(title, href, TvType.Movie) {
                 this.posterUrl = thumb
             }
@@ -91,23 +90,29 @@ class BiluTVHD : MainAPI() {
     override suspend fun load(url: String): LoadResponse? {
         val doc = safeGet(url) ?: return null
 
-        val title  = doc.selectFirst("h1.entry-title, h1.film-title, .film-info h1")?.text()?.trim() ?: return null
-        val poster = doc.selectFirst("div.film-poster img, .entry-thumbnail img")?.let { it.attr("data-src").ifBlank { it.attr("src") } }
-        val desc   = doc.selectFirst("div.film-content p, div.entry-content p")?.text()?.trim()
-        val year   = doc.selectFirst(".year, [itemprop=datePublished]")?.text()?.trim()?.toIntOrNull()
+        val title  = doc.selectFirst("h1")?.text()?.trim() ?: return null
+        val poster = doc.selectFirst("div.fd-poster img, .entry-thumbnail img, article.fd-movie img")?.let { it.attr("data-src").ifBlank { it.attr("src") } }
+        val desc   = doc.selectFirst(".fd-synopsis, div.film-content p")?.text()?.trim()
+        val year   = doc.selectFirst(".fd-facts dt:contains(Năm) + dd, .year")?.text()?.trim()?.toIntOrNull()
 
-        val episodeLinks = doc.select("div#list-eps a, .list-episode a, ul.episodelist a")
+        // Phân biệt phim bộ và phim lẻ dựa trên danh sách tập (.fd-numbers a hoặc danh sách tập)
+        val episodeLinks = doc.select(".fd-numbers a.fd-number, div#list-eps a, .list-episode a")
 
         return if (episodeLinks.isEmpty()) {
-            newMovieLoadResponse(title, url, TvType.Movie, url) {
+            // Phim lẻ
+            val playerScreen = doc.selectFirst("#fd-screen")
+            val dataSrc = playerScreen?.attr("data-src") ?: url
+
+            newMovieLoadResponse(title, url, TvType.Movie, dataSrc) {
                 this.posterUrl = poster
                 this.plot      = desc
                 this.year      = year
             }
         } else {
+            // Phim bộ
             val episodes = episodeLinks.mapNotNull { a ->
                 val epUrl = a.attr("href").ifBlank { return@mapNotNull null }
-                val epName = a.text().trim().ifBlank { "Tập" }
+                val epName = a.text().trim().ifBlank { a.attr("title") }.ifBlank { "Tập" }
                 val epNum  = Regex("""(\d+)""").find(epName)?.groupValues?.get(1)?.toIntOrNull()
 
                 newEpisode(epUrl) {
@@ -130,26 +135,50 @@ class BiluTVHD : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        // Logica loadLinks cũ của bạn giữ nguyên, nó đã dùng đúng factory method
-        val doc = safeGet(data) ?: return false
-        
-        doc.select("iframe[src], div#player [data-src]").forEach { el ->
-            val src = el.attr("src").ifBlank { el.attr("data-src") }
-            if (src.isNotBlank()) {
+        // Nếu data là URL player hoặc trang chi tiết tập phim
+        val targetUrl = if (data.contains("/player/?v=")) {
+            data
+        } else {
+            val doc = safeGet(data) ?: return false
+            doc.selectFirst("#fd-screen")?.attr("data-src") ?: data
+        }
+
+        if (targetUrl.isBlank()) return false
+
+        try {
+            // Gửi request đến endpoint player của bilutvhd để lấy redirect URL (chứa phimapi)
+            val res = app.get(targetUrl, headers = baseHeaders, interceptor = cfKiller, allowRedirects = false)
+            val redirectUrl = res.headers["location"] ?: res.header("location") ?: ""
+
+            val m3u8Url = if (redirectUrl.contains("player.phimapi.com/player/?url=")) {
+                // Trích xuất trực tiếp param url từ phimapi player redirect
+                val parsed = android.net.Uri.parse(redirectUrl)
+                parsed.getQueryParameter("url") ?: redirectUrl
+            } else if (redirectUrl.isNotBlank()) {
+                redirectUrl
+            } else {
+                targetUrl
+            }
+
+            if (m3u8Url.isNotBlank() && m3u8Url.contains(".m3u8")) {
                 callback(
                     newExtractorLink(
                         source = this.name,
-                        name   = "BiluTVHD",
-                        url    = src,
-                        type   = ExtractorLinkType.VIDEO
+                        name   = "BiluTVHD Server",
+                        url    = m3u8Url,
+                        type   = ExtractorLinkType.HLS
                     ) {
-                        this.referer = data
+                        this.referer = "https://player.phimapi.com/"
                         this.quality = Qualities.Unknown.value
-                        this.headers = baseHeaders
+                        this.headers = mapOf("Referer" to "https://player.phimapi.com/")
                     }
                 )
+                return true
             }
+        } catch (e: Exception) {
+            android.util.Log.e("BiluTVHD", "LoadLink Error: ${e.message}")
         }
-        return true
+
+        return false
     }
 }
