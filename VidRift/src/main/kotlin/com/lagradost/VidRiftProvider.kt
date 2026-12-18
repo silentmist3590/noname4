@@ -66,7 +66,7 @@ class VidRiftProvider : MainAPI() {
         val year = (details.releaseDate ?: details.firstAirDate)?.take(4)?.toIntOrNull()
 
         return if (!isTv) {
-            newMovieLoadResponse(title, url, TvType.Movie, id) {
+            newMovieLoadResponse(title, url, TvType.Movie, "movie:$id") {
                 this.posterUrl = poster
                 this.plot = plot
                 this.year = year
@@ -98,7 +98,6 @@ class VidRiftProvider : MainAPI() {
         return VidRiftExtractor().invoke(data, subtitleCallback, callback)
     }
 
-    // Models
     data class TmdbPage(val results: List<TmdbItem>?, @JsonProperty("total_pages") val totalPages: Int?)
     data class TmdbItem(val id: Int?, val title: String?, val name: String?, @JsonProperty("media_type") val mediaType: String?, @JsonProperty("poster_path") val posterPath: String?, @JsonProperty("release_date") val releaseDate: String?, @JsonProperty("first_air_date") val firstAirDate: String?)
     data class TmdbDetails(val title: String?, val name: String?, val overview: String?, @JsonProperty("poster_path") val posterPath: String?, @JsonProperty("release_date") val releaseDate: String?, @JsonProperty("first_air_date") val firstAirDate: String?, val seasons: List<TmdbSeason>?)
