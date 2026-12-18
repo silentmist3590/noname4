@@ -57,7 +57,7 @@ class VidRiftProvider : MainAPI() {
         val type = if (isTv) "tv" else "movie"
         
         val details = runCatching { 
-            app.get("$tmdbApi/$type/$id?api_key=$tmdbKey&append_to_response=external_ids,seasons").parsedSafe<TmdbDetails>() 
+            app.get("$tmdbApi/$type/$id?api_key=$tmdbKey&append_to_response=seasons").parsedSafe<TmdbDetails>() 
         }.getOrNull() ?: return null
         
         val title = details.title ?: details.name ?: "VidRift"
@@ -66,18 +66,18 @@ class VidRiftProvider : MainAPI() {
         val year = (details.releaseDate ?: details.firstAirDate)?.take(4)?.toIntOrNull()
 
         return if (!isTv) {
+            // Đảm bảo truyền định dạng movie:ID
             newMovieLoadResponse(title, url, TvType.Movie, "movie:$id") {
                 this.posterUrl = poster
                 this.plot = plot
                 this.year = year
-                this.comingSoon = false
             }
         } else {
             val episodes = mutableListOf<Episode>()
-            details.seasons?.forEach { season ->
-                val sNum = season.seasonNumber ?: return@forEach
-                if (sNum == 0) return@forEach
+            details.seasons?.filter { (it.seasonNumber ?: 0) > 0 }?.forEach { season ->
+                val sNum = season.seasonNumber!!
                 for (eNum in 1..(season.episodeCount ?: 0)) {
+                    // Truyền định dạng chuẩn tv:ID:S:E để Extractor không bị nhầm
                     episodes.add(newEpisode("tv:$id:$sNum:$eNum") {
                         this.name = "Mùa $sNum - Tập $eNum"
                         this.season = sNum
@@ -89,7 +89,6 @@ class VidRiftProvider : MainAPI() {
                 this.posterUrl = poster
                 this.plot = plot
                 this.year = year
-                this.comingSoon = false
             }
         }
     }
