@@ -41,37 +41,27 @@ class VidRiftExtractor {
                 "$EMBED_URL/movie/$id"
             }
 
-            // 1. Tự động nạp phụ đề (02 Việt hoặc 02 Anh)
             loadSubtitles(id, subtitleCallback)
 
-            // 2. Sniff link video và bóc tách đa chất lượng
             val videoUrl = interceptVideoUrl(embedUrl)
             if (!videoUrl.isNullOrBlank()) {
                 try {
-                    // Sử dụng streamUrl thay cho url để khớp với M3u8Helper SDK
                     M3u8Helper.generateM3u8(
                         source = "VidRift",
                         streamUrl = videoUrl, 
                         referer = "https://embed.vidrift.net/"
-                    ).forEach { link ->
-                        callback(link)
-                    }
+                    ).forEach { link -> callback(link) }
                 } catch (e: Exception) {
-                    // FIX: Sử dụng named arguments để tránh lỗi Argument type mismatch
+                    // Cấu trúc DSL chuẩn: cấu hình referer/quality trong khối {}
                     callback(
-                        newExtractorLink(
-                            source = "VidRift",
-                            name = "VidRift Server",
-                            url = videoUrl,
-                            referer = "https://embed.vidrift.net/",
-                            type = ExtractorLinkType.VIDEO,
-                            quality = Qualities.Unknown.value
-                        )
+                        newExtractorLink("VidRift", "VidRift Server", videoUrl, ExtractorLinkType.VIDEO) {
+                            this.referer = "https://embed.vidrift.net/"
+                            this.quality = Qualities.Unknown.value
+                        }
                     )
                 }
                 return@withContext true
             }
-
             return@withContext false
         } catch (e: Exception) {
             return@withContext false
@@ -93,10 +83,9 @@ class VidRiftExtractor {
                 }
             }
 
-            val filtered = tempSubs.filter { it.lang == "Vietnamese" }.take(2).ifEmpty {
+            tempSubs.filter { it.lang == "Vietnamese" }.take(2).ifEmpty {
                 tempSubs.filter { it.lang == "English" }.take(2)
-            }
-            filtered.forEach { callback(it) }
+            }.forEach { callback(it) }
         }
     }
 
@@ -115,7 +104,6 @@ class VidRiftExtractor {
                         if (!cont.isCompleted) cont.resume(res)
                     }
                 }
-
                 wv.settings.javaScriptEnabled = true
                 wv.settings.domStorageEnabled = true
                 wv.settings.userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
