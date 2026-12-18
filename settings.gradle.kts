@@ -5,6 +5,7 @@ include(":Vega")
 include(":Mephim")
 include(":BiluTVHD")
 include(":VidRift")
+include(":Nxsha")
 
 pluginManagement {
     repositories {
