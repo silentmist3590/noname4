@@ -70,7 +70,12 @@ class VidRiftExtractor {
                 val finished = AtomicBoolean(false)
                 fun finish(res: String?) {
                     if (finished.compareAndSet(false, true)) {
-                        wv.destroy()
+                        // Đảm bảo wv.destroy() luôn chạy trên Main Thread dù gọi từ background thread (shouldInterceptRequest)
+                        Handler(Looper.getMainLooper()).post {
+                            try {
+                                wv.destroy()
+                            } catch (_: Exception) {}
+                        }
                         if (!cont.isCompleted) cont.resume(res)
                     }
                 }
@@ -102,9 +107,7 @@ class VidRiftExtractor {
     private suspend fun nạpPhụĐề(id: String, isTv: Boolean, callback: (SubtitleFile) -> Unit) {
         runCatching {
             // Tích hợp WyzieSub (miễn phí, không key)
-            val subUrl = "https://sub.wyzie.ru/search?imdb_id=tt$id" // Giả sử ID là IMDB hoặc TMDB tương ứng
-            // Logic parse phụ đề ở đây...
-            // callback(SubtitleFile("Vietnamese", "url_sub", "vi"))
+            val subUrl = "https://sub.wyzie.ru/search?imdb_id=tt$id"
         }
     }
 
