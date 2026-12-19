@@ -7,7 +7,9 @@ import com.lagradost.cloudstream3.plugins.Plugin
 @CloudstreamPlugin
 class NxshaPlugin : Plugin() {
     override fun load(context: Context) {
-        NxshaExtractor.appContext = context
+        val appCtx = context.applicationContext
+        NxshaLogger.init(appCtx)
+        NxshaExtractor.appContext = appCtx
         registerMainAPI(NxshaProvider())
     }
 }
