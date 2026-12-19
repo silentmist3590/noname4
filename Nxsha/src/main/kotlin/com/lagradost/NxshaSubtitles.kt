@@ -1,7 +1,7 @@
 package com.lagradost
 
+import android.util.Base64
 import com.lagradost.cloudstream3.*
-import com.lagradost.cloudstream3.utils.*
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -17,33 +17,63 @@ import java.util.zip.ZipInputStream
 object NxshaSubtitles {
     private const val TAG = "Subs"
     private const val REST_OS_UA = "trailers.to-UA"
+    private const val WEB_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
     private const val MAX_SUB_BYTES = 10 * 1024 * 1024
+    private const val WEB_SUB_TIMEOUT_MS = 12_000L
 
     private data class MediaMeta(val imdbId: String, val title: String)
     private class Candidate(val lang: String, val key: String, val resolve: suspend () -> String?)
 
     private val metaCache = ConcurrentHashMap<String, MediaMeta>()
 
+    private val TR_REGEX = Regex("""<tr\b[^>]*>(.*?)</tr>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val SUB_LANG_REGEX = Regex("""class="sub-lang"[^>]*>([^<]+)<""", RegexOption.IGNORE_CASE)
+    private val RATING_REGEX = Regex("""class="rating-cell"[^>]*>.*?>(-?\d+)<""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val SUB_HREF_REGEX = Regex("""href="(/subtitles/[^"]+)"""", RegexOption.IGNORE_CASE)
+    private val DATA_LINK_REGEX = Regex("""data-link="([^"]+)"""", RegexOption.IGNORE_CASE)
+    private val YIFY_ZIP_REGEX = Regex("""href="([^"]*subtitle/[^"]+\.zip)"""", RegexOption.IGNORE_CASE)
+
     suspend fun fetch(tmdbId: String, isTv: Boolean, season: Int?, episode: Int?): List<SubtitleFile> {
+        val meta = resolveMediaMeta(tmdbId, isTv)
         val candidates: List<Candidate> = coroutineScope {
             listOf(
-                async { guard("OpenSubRest") { searchRestOpenSubs(tmdbId, isTv, season, episode) } },
+                async { guard("OpenSubRest") { searchRestOpenSubs(meta, isTv, season, episode) } },
+                async { guard("YtsWeb", WEB_SUB_TIMEOUT_MS) { searchYtsWebSubs(meta, isTv) } },
                 async { guard("Wyzie") { searchWyzie(tmdbId, isTv, season, episode) } },
                 async { guard("OpenSubtitles") { searchOpenSubs(tmdbId, isTv, season, episode) } },
                 async { guard("SubDL") { searchSubdl(tmdbId, isTv, season, episode) } }
             ).awaitAll().flatten()
         }
 
-        val picked = pick(candidates)
-        NxshaLogger.i(TAG, "Tìm được ${candidates.size} phụ đề, chọn ${picked.size}")
+        val uniq = candidates.distinctBy { it.key }
+        val viCandidates = uniq.filter { it.lang == "vi" }.take(NxshaConfig.MAX_SUBS_PER_LANG * 2)
+        val enCandidates = uniq.filter { it.lang == "en" }.take(NxshaConfig.MAX_SUBS_PER_LANG * 2)
 
-        return coroutineScope {
-            picked.map { c -> async { resolveOne(c) } }.awaitAll().filterNotNull()
+        val resolvedVi = resolveBatch(viCandidates, NxshaConfig.MAX_SUBS_PER_LANG)
+        val finalSubs = if (resolvedVi.isNotEmpty()) {
+            resolvedVi
+        } else {
+            resolveBatch(enCandidates, NxshaConfig.MAX_SUBS_PER_LANG)
         }
+        NxshaLogger.i(TAG, "Tìm được ${uniq.size} ứng viên (VI=${viCandidates.size}, EN=${enCandidates.size}), chọn ${finalSubs.size}")
+        return finalSubs
     }
 
-    private suspend fun guard(name: String, block: suspend () -> List<Candidate>): List<Candidate> = try {
-        withTimeoutOrNull(NxshaConfig.PROVIDER_TIMEOUT_MS) { block() } ?: run {
+    private suspend fun resolveBatch(list: List<Candidate>, limit: Int): List<SubtitleFile> {
+        if (list.isEmpty()) return emptyList()
+        val resolved = coroutineScope {
+            list.map { c -> async { resolveOne(c) } }.awaitAll().filterNotNull()
+        }
+        return resolved.take(limit)
+    }
+
+    private suspend fun guard(
+        name: String,
+        timeoutMs: Long = NxshaConfig.PROVIDER_TIMEOUT_MS,
+        block: suspend () -> List<Candidate>
+    ): List<Candidate> = try {
+        withTimeoutOrNull(timeoutMs) { block() } ?: run {
             NxshaLogger.w(TAG, "$name quá thời gian")
             emptyList()
         }
@@ -52,22 +82,21 @@ object NxshaSubtitles {
     } catch (e: Exception) {
         NxshaLogger.w(TAG, "$name lỗi: ${e.message}")
         emptyList()
-    }
-
-    private fun pick(all: List<Candidate>): List<Candidate> {
-        val uniq = all.distinctBy { it.key }
-        val vi = uniq.filter { it.lang == "vi" }.take(NxshaConfig.MAX_SUBS_PER_LANG)
-        if (vi.isNotEmpty()) return vi
-        return uniq.filter { it.lang == "en" }.take(NxshaConfig.MAX_SUBS_PER_LANG)
+    } catch (e: LinkageError) {
+        NxshaLogger.w(TAG, "$name không tương thích API: ${e.message}")
+        emptyList()
     }
 
     private suspend fun resolveOne(c: Candidate): SubtitleFile? = try {
         withTimeoutOrNull(NxshaConfig.PROVIDER_TIMEOUT_MS) { c.resolve() }
-            ?.let { newSubtitleFile(labelOf(c.lang), it) }
+            ?.let { SubtitleFile(labelOf(c.lang), it) }
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
         NxshaLogger.w(TAG, "Resolve ${c.key} lỗi: ${e.message}")
+        null
+    } catch (e: LinkageError) {
+        NxshaLogger.w(TAG, "Resolve ${c.key} không tương thích API: ${e.message}")
         null
     }
 
@@ -108,9 +137,91 @@ object NxshaSubtitles {
         }
     }
 
+    // ===== Nguồn web HTML không cần API Key: yts-subs.com + yifysubtitles.ch (cho phim lẻ) =====
+    private suspend fun searchYtsWebSubs(meta: MediaMeta, isTv: Boolean): List<Candidate> {
+        if (isTv || meta.imdbId.isBlank()) return emptyList()
+        val out = mutableListOf<Candidate>()
+        out.addAll(scrapeYtsMirror(NxshaConfig.YTS_SUBS_BASE, meta.imdbId, useBase64DataLink = true))
+        if (out.none { it.lang == "vi" }) {
+            out.addAll(scrapeYtsMirror(NxshaConfig.YIFY_SUBS_BASE, meta.imdbId, useBase64DataLink = false))
+        }
+        return out
+    }
+
+    private suspend fun scrapeYtsMirror(baseUrl: String, imdbId: String, useBase64DataLink: Boolean): List<Candidate> {
+        val headers = mapOf(
+            "User-Agent" to WEB_UA,
+            "Accept-Language" to "vi,en;q=0.9",
+            "Referer" to "$baseUrl/"
+        )
+        val html = try {
+            app.get("$baseUrl/movie-imdb/$imdbId", headers = headers, timeout = 8L).text
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        if (html.isBlank()) return emptyList()
+
+        data class Row(val lang: String, val rating: Int, val detailUrl: String)
+        val rows = mutableListOf<Row>()
+        for (m in TR_REGEX.findAll(html)) {
+            val rowHtml = m.groupValues[1]
+            val rawLang = SUB_LANG_REGEX.find(rowHtml)?.groupValues?.getOrNull(1)?.trim() ?: continue
+            val normLang = normalizeLang(rawLang) ?: continue
+            val href = SUB_HREF_REGEX.find(rowHtml)?.groupValues?.getOrNull(1)?.trim() ?: continue
+            val rating = RATING_REGEX.find(rowHtml)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            val fullDetail = if (href.startsWith("http")) href else "$baseUrl$href"
+            rows.add(Row(normLang, rating, fullDetail))
+        }
+
+        val viTop = rows.filter { it.lang == "vi" }.sortedByDescending { it.rating }.take(NxshaConfig.MAX_SUBS_PER_LANG)
+        val enTop = rows.filter { it.lang == "en" }.sortedByDescending { it.rating }.take(NxshaConfig.MAX_SUBS_PER_LANG)
+        val selected = viTop.ifEmpty { enTop }
+
+        val prefix = if (useBase64DataLink) "yts" else "yify"
+        return selected.map { row ->
+            Candidate(row.lang, "$prefix:${row.detailUrl}") {
+                resolveYtsDetail(row.detailUrl, baseUrl, useBase64DataLink, prefix)
+            }
+        }
+    }
+
+    private suspend fun resolveYtsDetail(
+        detailUrl: String,
+        baseUrl: String,
+        useBase64DataLink: Boolean,
+        prefix: String
+    ): String? {
+        val headers = mapOf(
+            "User-Agent" to WEB_UA,
+            "Accept-Language" to "vi,en;q=0.9",
+            "Referer" to "$baseUrl/"
+        )
+        val detailHtml = try {
+            app.get(detailUrl, headers = headers, timeout = 8L).text
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return null
+        }
+
+        val zipUrl = if (useBase64DataLink) {
+            val b64 = DATA_LINK_REGEX.find(detailHtml)?.groupValues?.getOrNull(1)?.trim() ?: return null
+            runCatching { String(Base64.decode(b64, Base64.DEFAULT), Charsets.UTF_8).trim() }
+                .getOrNull()
+                ?.takeIf { it.startsWith("http") }
+                ?: return null
+        } else {
+            val href = YIFY_ZIP_REGEX.find(detailHtml)?.groupValues?.getOrNull(1)?.trim() ?: return null
+            if (href.startsWith("http")) href else "$baseUrl$href"
+        }
+
+        return downloadZipSub(zipUrl, referer = detailUrl, prefix = prefix)
+    }
+
     // ===== OpenSubtitles công khai không cần API Key (rest.opensubtitles.org + Stremio fallback) =====
-    private suspend fun searchRestOpenSubs(id: String, isTv: Boolean, s: Int?, e: Int?): List<Candidate> {
-        val meta = resolveMediaMeta(id, isTv)
+    private suspend fun searchRestOpenSubs(meta: MediaMeta, isTv: Boolean, s: Int?, e: Int?): List<Candidate> {
         val imdbDigits = meta.imdbId.removePrefix("tt").trim()
             .takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
             ?.let { it.trimStart('0').ifEmpty { it } }
@@ -139,7 +250,7 @@ object NxshaSubtitles {
             for (u in urls) {
                 if (out.size >= NxshaConfig.MAX_SUBS_PER_LANG) break
                 try {
-                    val res = app.get(u, headers = restHeaders, timeout = 10L).text.trim()
+                    val res = app.get(u, headers = restHeaders, timeout = 8L).text.trim()
                     if (!res.startsWith("[")) continue
                     val arr = JSONArray(res)
                     val sorted = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
@@ -261,16 +372,7 @@ object NxshaSubtitles {
             if (conn.responseCode !in 200..299) return@withContext null
             val bytes = conn.inputStream.use { rawStream ->
                 GZIPInputStream(rawStream).use { gzis ->
-                    val baos = ByteArrayOutputStream()
-                    val buf = ByteArray(16 * 1024)
-                    var total = 0
-                    while (total < MAX_SUB_BYTES) {
-                        val n = gzis.read(buf, 0, minOf(buf.size, MAX_SUB_BYTES - total))
-                        if (n <= 0) break
-                        baos.write(buf, 0, n)
-                        total += n
-                    }
-                    baos.toByteArray()
+                    readCappedBytes(gzis)
                 }
             }
             if (bytes.size < 20) return@withContext null
@@ -283,6 +385,60 @@ object NxshaSubtitles {
         } finally {
             conn.disconnect()
         }
+    }
+
+    private suspend fun downloadZipSub(url: String, referer: String? = null, prefix: String = "zip"): String? =
+        withContext(Dispatchers.IO) {
+            val ctx = NxshaExtractor.appContext ?: return@withContext null
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 10_000
+                readTimeout = 10_000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", WEB_UA)
+                if (!referer.isNullOrBlank()) setRequestProperty("Referer", referer)
+            }
+            try {
+                if (conn.responseCode !in 200..299) return@withContext null
+                val zipBytes = conn.inputStream.use { readCappedBytes(it) }
+                if (zipBytes.size < 32) return@withContext null
+                ZipInputStream(zipBytes.inputStream()).use { zip ->
+                    var entry = zip.nextEntry
+                    while (entry != null) {
+                        val n = entry.name.lowercase()
+                        if (!entry.isDirectory && (n.endsWith(".srt") || n.endsWith(".vtt"))) {
+                            val ext = if (n.endsWith(".vtt")) "vtt" else "srt"
+                            val data = readCappedBytes(zip)
+                            if (data.size >= 20) {
+                                val out = File(
+                                    ctx.cacheDir,
+                                    "nxsha_${prefix}_${System.currentTimeMillis()}_${url.hashCode()}.$ext"
+                                )
+                                out.writeBytes(data)
+                                return@withContext out.toURI().toString()
+                            }
+                        }
+                        entry = zip.nextEntry
+                    }
+                }
+                null
+            } catch (_: Exception) {
+                null
+            } finally {
+                conn.disconnect()
+            }
+        }
+
+    private fun readCappedBytes(stream: java.io.InputStream): ByteArray {
+        val baos = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        while (total < MAX_SUB_BYTES) {
+            val n = stream.read(buf, 0, minOf(buf.size, MAX_SUB_BYTES - total))
+            if (n <= 0) break
+            baos.write(buf, 0, n)
+            total += n
+        }
+        return baos.toByteArray()
     }
 
     // ===== Wyzie =====
@@ -371,27 +527,8 @@ object NxshaSubtitles {
             val lang = normalizeLang(o.optString("lang").ifBlank { o.optString("language") }) ?: continue
             val path = o.optString("url").takeIf { it.isNotBlank() } ?: continue
             val full = if (path.startsWith("http")) path else "${NxshaConfig.SUBDL_DL}$path"
-            out.add(Candidate(lang, "subdl:$full") { downloadSubdl(full) })
+            out.add(Candidate(lang, "subdl:$full") { downloadZipSub(full, prefix = "subdl") })
         }
         return out
-    }
-
-    private suspend fun downloadSubdl(url: String): String? = withContext(Dispatchers.IO) {
-        val ctx = NxshaExtractor.appContext ?: return@withContext null
-        val bytes = URL(url).openStream().use { it.readBytes() }
-        ZipInputStream(bytes.inputStream()).use { zip ->
-            var entry = zip.nextEntry
-            while (entry != null) {
-                val n = entry.name.lowercase()
-                if (!entry.isDirectory && (n.endsWith(".srt") || n.endsWith(".vtt"))) {
-                    val ext = if (n.endsWith(".vtt")) "vtt" else "srt"
-                    val out = File(ctx.cacheDir, "nxsha_subdl_${System.currentTimeMillis()}.$ext")
-                    out.writeBytes(zip.readBytes())
-                    return@withContext out.toURI().toString()
-                }
-                entry = zip.nextEntry
-            }
-        }
-        null
     }
 }
