@@ -243,6 +243,16 @@ object NxshaLocalProxy {
         return "http://127.0.0.1:$port/$id"
     }
 
+    fun registerSubtitle(url: String, customHeaders: Map<String, String>, ua: String): String {
+        val port = ensureStarted()
+        if (port <= 0) return url
+        val hdr = sanitizeHeadersForUrl(url, customHeaders, ua)
+        val (mime, ext) = detectSegMimeAndExt(url).let { (m, e) ->
+            if (e == "vtt" || e == "srt") m to e else "text/vtt; charset=utf-8" to "vtt"
+        }
+        return registerResource(url, hdr, ext, mime, port)
+    }
+
     private fun registerResource(url: String, hdr: Map<String, String>, ext: String, mime: String, port: Int): String {
         val id = "seg_${seq.incrementAndGet()}.$ext"
         entries[id] = Entry.RemoteResource(url, hdr, mime)
