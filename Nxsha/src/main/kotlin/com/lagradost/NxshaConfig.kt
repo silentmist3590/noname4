@@ -44,8 +44,8 @@ object NxshaConfig {
 
     data class Target(val isTv: Boolean, val id: String, val season: Int?, val episode: Int?)
 
-    // Nhận diện "/movie/{id}", "/tv/{id}" hoặc "/tv/{id}/{season}/{episode}" trong URL đầy đủ
-    private val TARGET_RE = Regex("""/(movie|tv)/(\d+)(?:/(\d+)/(\d+))?""")
+    // Chấp nhận cả "/movie/{id}" lẫn "movie:{id}", và "tv/{id}/{season}/{episode}"
+    private val TARGET_RE = Regex("""(movie|tv)[/:](\d+)(?:[/:](\d+)[/:](\d+))?""")
 
     fun parseTarget(data: String): Target? {
         val m = TARGET_RE.find(data) ?: return null
@@ -57,13 +57,15 @@ object NxshaConfig {
         )
     }
 
+    // Embed không có tham số server: trình phát tự chọn server
+    fun plainEmbedUrl(id: String, isTv: Boolean, season: Int?, episode: Int?): String =
+        if (isTv) "$SITE/embed/tv/$id/${season ?: 1}/${episode ?: 1}" else "$SITE/embed/movie/$id"
+
     fun embedUrl(id: String, isTv: Boolean, season: Int?, episode: Int?, server: String): String {
-        val path = if (isTv) "$SITE/embed/tv/$id/${season ?: 1}/${episode ?: 1}" else "$SITE/embed/movie/$id"
         val srv = URLEncoder.encode(server, "UTF-8").replace("+", "%20")
-        return "$path?server=$srv&one_server=true&autoplay=true&muted=true&disable_app_ad=true&disable_dl_button=true"
+        return "${plainEmbedUrl(id, isTv, season, episode)}?server=$srv&one_server=true&autoplay=true&muted=true&disable_app_ad=true&disable_dl_button=true"
     }
 
-    // Trang xem đầy đủ (đường dẫn bạn đã cung cấp). Cấu trúc TV là suy đoán, chưa kiểm chứng.
     fun watchUrl(id: String, isTv: Boolean, season: Int?, episode: Int?): String =
         if (isTv) "$SITE/watch/tv/$id/${season ?: 1}/${episode ?: 1}" else "$SITE/watch/movie/$id"
 }
