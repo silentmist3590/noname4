@@ -58,8 +58,22 @@ class NxshaExtractor {
         val seenMedia = HashSet<String>()
         val seenSubs = HashSet<String>()
         var emitted = 0
+        val apiMedia = try {
+            NxshaApi.fetchMedia(id, target.isTv, target.season, target.episode)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            NxshaLogger.w(TAG, "API lỗi: ${e.message}")
+            emptySet()
+        }
+        if (apiMedia.isNotEmpty()) {
+            val headers = buildHeaders()
+            for (m3u8 in apiMedia) {
+                if (seenMedia.add(m3u8)) emitted += emitHls(m3u8, "API", headers, callback)
+            }
+        }
 
-        for (src in sources) {
+        for (src in if (emitted == 0) sources else emptyList()) {
             val sniffed = try {
                 sniffPage(src.url)
             } catch (e: CancellationException) {
