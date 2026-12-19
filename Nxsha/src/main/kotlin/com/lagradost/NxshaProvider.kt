@@ -17,18 +17,26 @@ class NxshaProvider : MainAPI() {
     override val mainPage = mainPageOf(
         "trending/all/day" to "Xu hướng",
         "movie/popular" to "Phim lẻ",
-        "tv/popular" to "Phim bộ"
+        "tv/popular" to "Phim bộ",
+        "discover/movie?with_genres=28&sort_by=popularity.desc" to "Hành động",
+        "discover/movie?with_genres=35&sort_by=popularity.desc" to "Hài",
+        "discover/movie?with_genres=10752&sort_by=popularity.desc" to "Chiến tranh",
+        "discover/movie?with_genres=36&sort_by=popularity.desc" to "Lịch sử",
+        "discover/movie?with_keywords=445&without_keywords=6443&include_adult=true&sort_by=popularity.desc" to "Pornography",
+        "discover/movie?with_keywords=256466&without_keywords=6443&include_adult=true&sort_by=popularity.desc" to "Erotic"
     )
 
-    private fun tmdbUrl(path: String, extra: String = ""): String =
-        "${NxshaConfig.TMDB_API}/$path?api_key=${NxshaConfig.TMDB_KEY}&language=${NxshaConfig.TMDB_LANG}$extra"
+    private fun tmdbUrl(path: String, extra: String = ""): String {
+        val sep = if (path.contains("?")) "&" else "?"
+        return "${NxshaConfig.TMDB_API}/$path${sep}api_key=${NxshaConfig.TMDB_KEY}&language=${NxshaConfig.TMDB_LANG}$extra"
+    }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         try {
             val res = app.get(tmdbUrl(request.data, "&page=$page")).parsed<TmdbPage>()
             val forced = when {
-                request.data.startsWith("movie") -> "movie"
-                request.data.startsWith("tv") -> "tv"
+                request.data.startsWith("movie") || request.data.startsWith("discover/movie") -> "movie"
+                request.data.startsWith("tv") || request.data.startsWith("discover/tv") -> "tv"
                 else -> null
             }
             val items = res.results.orEmpty().mapNotNull { it.toSearch(forced) }
