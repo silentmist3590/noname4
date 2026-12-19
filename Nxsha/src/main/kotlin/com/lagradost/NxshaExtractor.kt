@@ -130,7 +130,7 @@ class NxshaExtractor {
         return variants.size
     }
 
-    private fun makeLink(
+       private suspend fun makeLink(
         server: String,
         label: String,
         url: String,
@@ -143,6 +143,7 @@ class NxshaExtractor {
             this.headers = headers
         }
     }
+
 
     private fun qualityOf(h: Int): Int = when {
         h >= 1080 -> Qualities.P1080.value
