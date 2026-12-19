@@ -49,7 +49,9 @@ class NxshaExtractor {
 
         NxshaSubtitles.fetch(id, target.isTv, target.season, target.episode).forEach { subtitleCallback(it) }
 
-        val sources = NxshaConfig.SERVERS.take(NxshaConfig.MAX_SERVERS).map { s ->
+        val sources = listOf(
+            Source("Embed", NxshaConfig.plainEmbedUrl(id, target.isTv, target.season, target.episode))
+        ) + NxshaConfig.SERVERS.take(NxshaConfig.MAX_SERVERS).map { s ->
             Source(s, NxshaConfig.embedUrl(id, target.isTv, target.season, target.episode, s))
         } + Source("Watch", NxshaConfig.watchUrl(id, target.isTv, target.season, target.episode))
 
