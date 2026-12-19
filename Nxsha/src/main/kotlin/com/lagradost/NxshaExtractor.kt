@@ -7,7 +7,6 @@ import android.os.Looper
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
-import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.lagradost.cloudstream3.*
@@ -28,44 +27,46 @@ class NxshaExtractor {
         @Volatile
         var appContext: Context? = null
 
-        // User-Agent của WebView. Cookie cf_clearance gắn với UA này nên phải dùng cùng UA khi tải.
         @Volatile
         var userAgent: String = ""
     }
 
     private data class Sniffed(val media: Set<String>, val subs: Set<String>, val cloudflareHit: Boolean)
+    private data class Source(val label: String, val url: String)
 
     suspend fun invoke(
         data: String,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean = withContext(Dispatchers.IO) {
-        val parts = data.split(":")
-        val isTv = parts[0] == "tv"
-        val id = parts.getOrNull(1) ?: throw IllegalArgumentException("data không hợp lệ: $data")
-        val season = parts.getOrNull(2)?.toIntOrNull()
-        val episode = parts.getOrNull(3)?.toIntOrNull()
-        NxshaLogger.i(TAG, "Bắt đầu lấy link: $data")
+        val target = NxshaConfig.parseTarget(data)
+        if (target == null || (target.isTv && (target.season == null || target.episode == null))) {
+            NxshaLogger.reportError(TAG, "data không hợp lệ: $data")
+            return@withContext false
+        }
+        val id = target.id
+        NxshaLogger.i(TAG, "Bắt đầu: tv=${target.isTv} id=$id s=${target.season} e=${target.episode}")
 
-        // Phụ đề bên ngoài (Wyzie, OpenSubtitles, SubDL)
-        NxshaSubtitles.fetch(id, isTv, season, episode).forEach { subtitleCallback(it) }
+        NxshaSubtitles.fetch(id, target.isTv, target.season, target.episode).forEach { subtitleCallback(it) }
+
+        val sources = NxshaConfig.SERVERS.take(NxshaConfig.MAX_SERVERS).map { s ->
+            Source(s, NxshaConfig.embedUrl(id, target.isTv, target.season, target.episode, s))
+        } + Source("Watch", NxshaConfig.watchUrl(id, target.isTv, target.season, target.episode))
 
         val seenMedia = HashSet<String>()
         val seenSubs = HashSet<String>()
         var emitted = 0
 
-        for (server in NxshaConfig.SERVERS.take(NxshaConfig.MAX_SERVERS)) {
-            val embed = NxshaConfig.embedUrl(id, isTv, season, episode, server)
+        for (src in sources) {
             val sniffed = try {
-                sniffServer(embed)
+                sniffPage(src.url)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                NxshaLogger.w(TAG, "Sniff $server lỗi: ${e.message}")
+                NxshaLogger.w(TAG, "Sniff ${src.label} lỗi: ${e.message}")
                 continue
             }
 
-            // Phụ đề của web
             val webSubs = sniffed.subs.filter { seenSubs.add(it) }.take(NxshaConfig.MAX_WEB_SUBS)
             for (sub in webSubs) {
                 subtitleCallback(newSubtitleFile(webSubLabel(sub), sub))
@@ -73,14 +74,14 @@ class NxshaExtractor {
 
             if (sniffed.media.isEmpty()) {
                 val cfNote = if (sniffed.cloudflareHit) " (có dấu hiệu Cloudflare)" else ""
-                NxshaLogger.w(TAG, "$server: không bắt được m3u8$cfNote")
+                NxshaLogger.w(TAG, "${src.label}: không bắt được m3u8$cfNote")
                 continue
             }
 
             val headers = buildHeaders()
             for (m3u8 in sniffed.media) {
                 if (seenMedia.add(m3u8)) {
-                    emitted += emitHls(m3u8, server, headers, callback)
+                    emitted += emitHls(m3u8, src.label, headers, callback)
                 }
             }
         }
@@ -104,13 +105,12 @@ class NxshaExtractor {
 
     private suspend fun emitHls(
         url: String,
-        server: String,
+        label: String,
         headers: Map<String, String>,
         callback: (ExtractorLink) -> Unit
     ): Int {
-        val referer = NxshaConfig.SITE + "/"
         val text = try {
-            app.get(url, headers = headers, referer = referer).text
+            app.get(url, headers = headers, referer = NxshaConfig.SITE + "/").text
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -120,30 +120,29 @@ class NxshaExtractor {
 
         val variants = parseVariants(url, text)
         if (variants.isEmpty()) {
-            callback(makeLink(server, "Auto", url, Qualities.Unknown.value, headers))
+            callback(makeLink(label, "Auto", url, Qualities.Unknown.value, headers))
             return 1
         }
         for ((height, vUrl) in variants) {
-            val label = if (height > 0) "${height}p" else "Auto"
-            callback(makeLink(server, label, vUrl, qualityOf(height), headers))
+            val q = if (height > 0) "${height}p" else "Auto"
+            callback(makeLink(label, q, vUrl, qualityOf(height), headers))
         }
         return variants.size
     }
 
-       private suspend fun makeLink(
-        server: String,
+    private suspend fun makeLink(
         label: String,
+        quality: String,
         url: String,
-        quality: Int,
+        qualityValue: Int,
         headers: Map<String, String>
     ): ExtractorLink {
-        return newExtractorLink("Nxsha", "Nxsha · $server · $label", url, ExtractorLinkType.M3U8) {
+        return newExtractorLink("Nxsha", "Nxsha · $label · $quality", url, ExtractorLinkType.M3U8) {
             this.referer = NxshaConfig.SITE + "/"
-            this.quality = quality
+            this.quality = qualityValue
             this.headers = headers
         }
     }
-
 
     private fun qualityOf(h: Int): Int = when {
         h >= 1080 -> Qualities.P1080.value
@@ -184,7 +183,7 @@ class NxshaExtractor {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private suspend fun sniffServer(embedUrl: String): Sniffed {
+    private suspend fun sniffPage(pageUrl: String): Sniffed {
         val ctx = appContext ?: throw IllegalStateException("Chưa khởi tạo Context")
         val media = Collections.synchronizedSet(LinkedHashSet<String>())
         val subs = Collections.synchronizedSet(LinkedHashSet<String>())
@@ -202,7 +201,7 @@ class NxshaExtractor {
                 s.javaScriptEnabled = true
                 s.domStorageEnabled = true
                 s.mediaPlaybackRequiresUserGesture = false
-                s.loadsImagesAutomatically = false // tiết kiệm RAM và băng thông
+                s.loadsImagesAutomatically = false
                 userAgent = s.userAgentString ?: userAgent
 
                 val cookies = CookieManager.getInstance()
@@ -222,7 +221,6 @@ class NxshaExtractor {
                     }
 
                     override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                        // Chặn điều hướng khung chính sang domain lạ (quảng cáo, popup)
                         if (request == null) return false
                         val host = request.url?.host ?: return false
                         return request.isForMainFrame && !host.endsWith(siteHost)
@@ -236,11 +234,11 @@ class NxshaExtractor {
                         val code = errorResponse?.statusCode ?: return
                         if (request != null && request.isForMainFrame && (code == 403 || code == 503)) {
                             cfFlag.set(true)
-                            NxshaLogger.w(TAG, "HTTP $code từ ${request.url}: có thể là Cloudflare, WebView sẽ thử giải challenge")
+                            NxshaLogger.w(TAG, "HTTP $code từ ${request.url}: có thể là Cloudflare")
                         }
                     }
                 }
-                wv.loadUrl(embedUrl, mapOf("Referer" to NxshaConfig.SITE + "/"))
+                wv.loadUrl(pageUrl, mapOf("Referer" to NxshaConfig.SITE + "/"))
             } catch (e: Exception) {
                 NxshaLogger.e(TAG, "Không tạo được WebView", e)
                 firstHit.complete(Unit)
