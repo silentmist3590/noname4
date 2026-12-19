@@ -32,6 +32,19 @@ object NxshaCrypto {
             null
         }
     }
+    /** Mã hóa JSON thành chuỗi q theo cùng định dạng CryptoJS, dùng base64 URL-safe không có padding */
+    fun encrypt(plain: String): String {
+        val salt = ByteArray(8).also { java.security.SecureRandom().nextBytes(it) }
+        val (key, iv) = evpBytesToKey(PASSPHRASE.toByteArray(Charsets.UTF_8), salt, 32, 16)
+        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
+        val body = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+        val all = "Salted__".toByteArray(Charsets.US_ASCII) + salt + body
+        return Base64.encodeToString(all, Base64.NO_WRAP)
+            .replace('+', '-')
+            .replace('/', '_')
+            .trimEnd('=')
+    }
 
     // Tương đương OpenSSL EVP_BytesToKey với MD5, dùng bởi CryptoJS
     private fun evpBytesToKey(pass: ByteArray, salt: ByteArray, keyLen: Int, ivLen: Int): Pair<ByteArray, ByteArray> {
