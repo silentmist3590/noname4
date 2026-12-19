@@ -9,10 +9,11 @@ object NxshaConfig {
     const val OPENSUBTITLES_USER_AGENT = "Noname4-CloudStream/2.0"
 
     // ===== CẤU HÌNH DỰ PHÒNG PASSPHRASE (TÙY CHỌN) =====
-    // Nếu site đổi khóa mã hóa, bạn có thể thêm khóa mới vào danh sách này hoặc
-    // trỏ tới 1 URL raw JSON {"passphrase":"..."} / text thuần do bạn tự host.
+    // Nếu site đổi khóa mã hóa (hoặc dùng khóa riêng cho _hash phản hồi khác với q),
+    // thêm khóa vào danh sách này hoặc trỏ tới URL raw JSON {"passphrase":"..."} / text thuần do bạn tự host.
     const val REMOTE_PASSPHRASE_URL = ""
     val PASSPHRASE_FALLBACKS: List<String> = emptyList()
+    val RESPONSE_PASSPHRASE_FALLBACKS: List<String> = emptyList()
     // ===== HẾT PHẦN ĐIỀN KEY =====
 
     const val SITE = "https://nxsha.space"
@@ -28,6 +29,7 @@ object NxshaConfig {
     const val YIFY_SUBS_BASE = "https://yifysubtitles.ch"
 
     val SERVERS = listOf(
+        "StreamFlix",
         "Mahalala - [Multi-Lang]",
         "Multi-bill-[Multi-Lang]",
         "CastVid",
@@ -43,7 +45,7 @@ object NxshaConfig {
         "Hindi"
     )
 
-    const val MAX_SERVERS = 5
+    const val MAX_SERVERS = 6
     const val SNIFF_TIMEOUT_MS = 15_000L
     const val SNIFF_GRACE_MS = 2_500L
     const val PROVIDER_TIMEOUT_MS = 10_000L
