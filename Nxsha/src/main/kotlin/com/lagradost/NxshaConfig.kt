@@ -7,6 +7,12 @@ object NxshaConfig {
     const val OPENSUBTITLES_API_KEY = "YOUR_OPENSUBTITLES_API_KEY"
     const val SUBDL_API_KEY = "YOUR_SUBDL_API_KEY"
     const val OPENSUBTITLES_USER_AGENT = "Noname4-CloudStream/2.0"
+
+    // ===== CẤU HÌNH DỰ PHÒNG PASSPHRASE (TÙY CHỌN) =====
+    // Nếu site đổi khóa mã hóa, bạn có thể thêm khóa mới vào danh sách này hoặc
+    // trỏ tới 1 URL raw JSON {"passphrase":"..."} / text thuần do bạn tự host.
+    const val REMOTE_PASSPHRASE_URL = ""
+    val PASSPHRASE_FALLBACKS: List<String> = emptyList()
     // ===== HẾT PHẦN ĐIỀN KEY =====
 
     const val SITE = "https://nxsha.space"
@@ -18,6 +24,8 @@ object NxshaConfig {
     const val OPENSUBS_API = "https://api.opensubtitles.com/api/v1"
     const val SUBDL_API = "https://api.subdl.com/api/v1/subtitles"
     const val SUBDL_DL = "https://dl.subdl.com"
+    const val YTS_SUBS_BASE = "https://yts-subs.com"
+    const val YIFY_SUBS_BASE = "https://yifysubtitles.ch"
 
     val SERVERS = listOf(
         "Mahalala - [Multi-Lang]",
