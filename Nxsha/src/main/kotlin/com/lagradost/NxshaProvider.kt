@@ -62,6 +62,7 @@ class NxshaProvider : MainAPI() {
         }
     }
 
+
     override suspend fun load(url: String): LoadResponse? {
         try {
             val t = NxshaConfig.parseTarget(url) ?: return null
