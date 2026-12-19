@@ -45,59 +45,57 @@ class NxshaExtractor {
             return@withContext false
         }
         val id = target.id
-        NxshaLogger.i(TAG, "Bắt đầu: tv=${target.isTv} id=$id s=${target.season} e=${target.episode}")
+        val s = target.season
+        val e = target.episode
+        NxshaLogger.i(TAG, "Bắt đầu: tv=${target.isTv} id=$id s=$s e=$e")
 
-        NxshaSubtitles.fetch(id, target.isTv, target.season, target.episode).forEach { subtitleCallback(it) }
+        NxshaSubtitles.fetch(id, target.isTv, s, e).forEach { subtitleCallback(it) }
 
-        val sources = listOf(
-            Source("Embed", NxshaConfig.plainEmbedUrl(id, target.isTv, target.season, target.episode))
-        ) + NxshaConfig.SERVERS.take(NxshaConfig.MAX_SERVERS).map { s ->
-            Source(s, NxshaConfig.embedUrl(id, target.isTv, target.season, target.episode, s))
-        } + Source("Watch", NxshaConfig.watchUrl(id, target.isTv, target.season, target.episode))
-
-        val seenMedia = HashSet<String>()
-        val seenSubs = HashSet<String>()
+        val seen = HashSet<String>()
         var emitted = 0
-        val apiMedia = try {
-            NxshaApi.fetchMedia(id, target.isTv, target.season, target.episode)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            NxshaLogger.w(TAG, "API lỗi: ${e.message}")
-            emptySet()
+
+        // Bước 1: API (nhanh, không cần WebView)
+        val apiLinks = try {
+            NxshaApi.fetchMedia(id, target.isTv, s, e)
+        } catch (ex: CancellationException) {
+            throw ex
+        } catch (ex: Exception) {
+            NxshaLogger.w(TAG, "API lỗi: ${ex.message}")
+            emptySet<String>()
         }
-        if (apiMedia.isNotEmpty()) {
-            val headers = buildHeaders()
-            for (m3u8 in apiMedia) {
-                if (seenMedia.add(m3u8)) emitted += emitHls(m3u8, "API", headers, callback)
-            }
+        for (url in apiLinks) {
+            if (seen.add(url)) emitted += emitStream(url, "API", buildHeaders(), callback)
         }
+        NxshaLogger.i(TAG, "Sau bước API: $emitted link")
 
-        for (src in if (emitted == 0) sources else emptyList()) {
-            val sniffed = try {
-                sniffPage(src.url)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                NxshaLogger.w(TAG, "Sniff ${src.label} lỗi: ${e.message}")
-                continue
-            }
+        // Bước 2: WebView sniff, chỉ chạy khi API không có link
+        if (emitted == 0) {
+            val sources = NxshaConfig.SERVERS.take(NxshaConfig.MAX_SERVERS).map { srv ->
+                Source(srv, NxshaConfig.embedUrl(id, target.isTv, s, e, srv))
+            } + Source("Watch", NxshaConfig.watchUrl(id, target.isTv, s, e))
 
-            val webSubs = sniffed.subs.filter { seenSubs.add(it) }.take(NxshaConfig.MAX_WEB_SUBS)
-            for (sub in webSubs) {
-                subtitleCallback(newSubtitleFile(webSubLabel(sub), sub))
-            }
+            val seenSubs = HashSet<String>()
+            for (src in sources) {
+                val sniffed = try {
+                    sniffPage(src.url)
+                } catch (ex: CancellationException) {
+                    throw ex
+                } catch (ex: Exception) {
+                    NxshaLogger.w(TAG, "Sniff ${src.label} lỗi: ${ex.message}")
+                    continue
+                }
 
-            if (sniffed.media.isEmpty()) {
-                val cfNote = if (sniffed.cloudflareHit) " (có dấu hiệu Cloudflare)" else ""
-                NxshaLogger.w(TAG, "${src.label}: không bắt được m3u8$cfNote")
-                continue
-            }
+                val webSubs = sniffed.subs.filter { seenSubs.add(it) }.take(NxshaConfig.MAX_WEB_SUBS)
+                for (sub in webSubs) subtitleCallback(newSubtitleFile(webSubLabel(sub), sub))
 
-            val headers = buildHeaders()
-            for (m3u8 in sniffed.media) {
-                if (seenMedia.add(m3u8)) {
-                    emitted += emitHls(m3u8, src.label, headers, callback)
+                if (sniffed.media.isEmpty()) {
+                    val cfNote = if (sniffed.cloudflareHit) " (có dấu hiệu Cloudflare)" else ""
+                    NxshaLogger.w(TAG, "${src.label}: không bắt được m3u8$cfNote")
+                    continue
+                }
+                val headers = buildHeaders()
+                for (m in sniffed.media) {
+                    if (seen.add(m)) emitted += emitStream(m, src.label, headers, callback)
                 }
             }
         }
@@ -119,6 +117,19 @@ class NxshaExtractor {
         return h
     }
 
+    private suspend fun emitStream(
+        url: String,
+        label: String,
+        headers: Map<String, String>,
+        callback: (ExtractorLink) -> Unit
+    ): Int {
+        if (url.contains(".mpd", ignoreCase = true)) {
+            callback(makeLink(label, "DASH", url, Qualities.Unknown.value, headers, ExtractorLinkType.DASH))
+            return 1
+        }
+        return emitHls(url, label, headers, callback)
+    }
+
     private suspend fun emitHls(
         url: String,
         label: String,
@@ -130,18 +141,18 @@ class NxshaExtractor {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            NxshaLogger.w(TAG, "Không đọc được playlist $url: ${e.message}")
+            NxshaLogger.w(TAG, "Không đọc được playlist: ${e.message}")
             ""
         }
 
         val variants = parseVariants(url, text)
         if (variants.isEmpty()) {
-            callback(makeLink(label, "Auto", url, Qualities.Unknown.value, headers))
+            callback(makeLink(label, "Auto", url, Qualities.Unknown.value, headers, ExtractorLinkType.M3U8))
             return 1
         }
         for ((height, vUrl) in variants) {
             val q = if (height > 0) "${height}p" else "Auto"
-            callback(makeLink(label, q, vUrl, qualityOf(height), headers))
+            callback(makeLink(label, q, vUrl, qualityOf(height), headers, ExtractorLinkType.M3U8))
         }
         return variants.size
     }
@@ -151,9 +162,10 @@ class NxshaExtractor {
         quality: String,
         url: String,
         qualityValue: Int,
-        headers: Map<String, String>
+        headers: Map<String, String>,
+        type: ExtractorLinkType
     ): ExtractorLink {
-        return newExtractorLink("Nxsha", "Nxsha · $label · $quality", url, ExtractorLinkType.M3U8) {
+        return newExtractorLink("Nxsha", "Nxsha · $label · $quality", url, type) {
             this.referer = NxshaConfig.SITE + "/"
             this.quality = qualityValue
             this.headers = headers
@@ -228,7 +240,7 @@ class NxshaExtractor {
                     override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                         val u = request?.url?.toString() ?: return null
                         val low = u.lowercase()
-                        if (low.contains(".m3u8")) {
+                        if (low.contains(".m3u8") || low.contains(".mpd")) {
                             if (media.add(u)) firstHit.complete(Unit)
                         } else if ((low.contains(".vtt") || low.contains(".srt")) && !low.contains("thumb")) {
                             subs.add(u)
