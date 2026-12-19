@@ -1,75 +1,152 @@
 package com.lagradost
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import kotlinx.coroutines.CancellationException
 import java.net.URLEncoder
 
 class NxshaProvider : MainAPI() {
-    override var mainUrl = "https://nxsha.space"
+    override var mainUrl = NxshaConfig.SITE
     override var name = "Nxsha"
     override var lang = "vi"
     override val hasMainPage = true
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.Anime)
 
-    private val tmdbApi = "https://tmdb-proxy.silentmist3590.workers.dev/3"
-    private val tmdbKey = "c3d997893bf55c01f39f821b53781547"
-
     override val mainPage = mainPageOf(
-        "$tmdbApi/trending/all/day?api_key=$tmdbKey" to "Xu hướng",
-        "$tmdbApi/movie/popular?api_key=$tmdbKey" to "Phim lẻ",
-        "$tmdbApi/tv/popular?api_key=$tmdbKey" to "Phim bộ"
+        "trending/all/day" to "Xu hướng",
+        "movie/popular" to "Phim lẻ",
+        "tv/popular" to "Phim bộ"
     )
 
+    private fun tmdbUrl(path: String, extra: String = ""): String =
+        "${NxshaConfig.TMDB_API}/$path?api_key=${NxshaConfig.TMDB_KEY}&language=${NxshaConfig.TMDB_LANG}$extra"
+
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val res = app.get("${request.data}&page=$page").parsed<TmdbPage>()
-        val items = res.results?.mapNotNull { it.toSearchResponse() } ?: emptyList()
-        return newHomePageResponse(request.name, items, true)
+        try {
+            val res = app.get(tmdbUrl(request.data, "&page=$page")).parsed<TmdbPage>()
+            val forced = when {
+                request.data.startsWith("movie") -> "movie"
+                request.data.startsWith("tv") -> "tv"
+                else -> null
+            }
+            val items = res.results.orEmpty().mapNotNull { it.toSearch(forced) }
+            val hasNext = page < (res.totalPages ?: 1)
+            return newHomePageResponse(request.name, items, hasNext)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            NxshaLogger.reportError("Main", "Tải danh mục ${request.name} trang $page thất bại", e)
+            throw e
+        }
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        val encoded = URLEncoder.encode(query.trim(), "UTF-8")
-        val res = app.get("$tmdbApi/search/multi?api_key=$tmdbKey&query=$encoded").parsed<TmdbPage>()
-        return res.results?.mapNotNull { it.toSearchResponse() } ?: emptyList()
+        val q = URLEncoder.encode(query.trim(), "UTF-8")
+        val res = app.get(tmdbUrl("search/multi", "&query=$q&include_adult=false")).parsed<TmdbPage>()
+        return res.results.orEmpty()
+            .filter { it.mediaType == "movie" || it.mediaType == "tv" }
+            .mapNotNull { it.toSearch(null) }
     }
 
-    private fun TmdbItem.toSearchResponse(): SearchResponse? {
-        val id = id ?: return null
-        val isTv = mediaType == "tv"
-        return if (isTv) {
-            newTvSeriesSearchResponse(name ?: "", "tv:$id", TvType.TvSeries) { posterUrl = "https://image.tmdb.org/t/p/w500$posterPath" }
-        } else {
-            newMovieSearchResponse(title ?: "", "movie:$id", TvType.Movie) { posterUrl = "https://image.tmdb.org/t/p/w500$posterPath" }
+    private fun TmdbItem.toSearch(forced: String?): SearchResponse? {
+        val tmdbId = id ?: return null
+        val kind = mediaType ?: forced ?: return null
+        val t = this.title ?: this.name ?: return null
+        val poster = posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
+        return when (kind) {
+            "tv" -> newTvSeriesSearchResponse(t, "tv:$tmdbId", TvType.TvSeries) { posterUrl = poster }
+            "movie" -> newMovieSearchResponse(t, "movie:$tmdbId", TvType.Movie) { posterUrl = poster }
+            else -> null
         }
     }
 
-    override suspend fun load(url: String): LoadResponse {
-        val id = url.substringAfterLast(":")
-        val isTv = url.startsWith("tv:")
-        val details = app.get("$tmdbApi/${if (isTv) "tv" else "movie"}/$id?api_key=$tmdbKey&append_to_response=seasons").parsed<TmdbDetails>()
-        val title = details.title ?: details.name ?: ""
+    override suspend fun load(url: String): LoadResponse? {
+        try {
+            val parts = url.split(":")
+            val isTv = parts[0] == "tv"
+            val id = parts.getOrNull(1) ?: return null
+            val path = if (isTv) "tv" else "movie"
+            val details = app.get(tmdbUrl("$path/$id", "&append_to_response=seasons")).parsed<TmdbDetails>()
+            val title = details.title ?: details.name ?: ""
+            val poster = details.posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
+            val plot = details.overview
 
-        return if (isTv) {
-            val eps = mutableListOf<Episode>()
-            details.seasons?.filter { (it.seasonNumber ?: 0) > 0 }?.forEach { s ->
-                for (i in 1..(s.episodeCount ?: 0)) {
-                    eps.add(newEpisode("tv:$id:${s.seasonNumber}:$i") {
-                        this.name = "Tập $i"; this.season = s.seasonNumber; this.episode = i
-                    })
+            if (isTv) {
+                val eps = mutableListOf<Episode>()
+                details.seasons.orEmpty()
+                    .filter { (it.seasonNumber ?: 0) > 0 }
+                    .forEach { s ->
+                        val sn = s.seasonNumber ?: return@forEach
+                        for (i in 1..(s.episodeCount ?: 0)) {
+                            eps.add(newEpisode("tv:$id:$sn:$i") {
+                                this.name = "Tập $i"
+                                this.season = sn
+                                this.episode = i
+                            })
+                        }
+                    }
+                return newTvSeriesLoadResponse(title, url, TvType.TvSeries, eps) {
+                    posterUrl = poster
+                    this.plot = plot
                 }
             }
-            newTvSeriesLoadResponse(title, url, TvType.TvSeries, eps) { posterUrl = "https://image.tmdb.org/t/p/w500${details.posterPath}" }
-        } else {
-            newMovieLoadResponse(title, url, TvType.Movie, "movie:$id") { posterUrl = "https://image.tmdb.org/t/p/w500${details.posterPath}" }
+            return newMovieLoadResponse(title, url, TvType.Movie, "movie:$id") {
+                posterUrl = poster
+                this.plot = plot
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            NxshaLogger.reportError("Load", "Tải thông tin $url thất bại", e)
+            throw e
         }
     }
 
-    override suspend fun loadLinks(data: String, isCasting: Boolean, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit): Boolean {
-        return NxshaExtractor().invoke(data, subtitleCallback, callback)
+    override suspend fun loadLinks(
+        data: String,
+        isCasting: Boolean,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        return try {
+            NxshaExtractor().invoke(data, subtitleCallback, callback)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            NxshaLogger.reportError("Links", "loadLinks thất bại: $data", e)
+            false
+        }
     }
 
-    data class TmdbPage(val results: List<TmdbItem>?)
-    data class TmdbItem(val id: Int?, val title: String?, val name: String?, @JsonProperty("media_type") val mediaType: String?, @JsonProperty("poster_path") val posterPath: String?)
-    data class TmdbDetails(val title: String?, val name: String?, @JsonProperty("poster_path") val posterPath: String?, val seasons: List<TmdbSeason>?)
-    data class TmdbSeason(@JsonProperty("season_number") val seasonNumber: Int?, @JsonProperty("episode_count") val episodeCount: Int?)
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    data class TmdbPage(
+        val results: List<TmdbItem>?,
+        @JsonProperty("total_pages") val totalPages: Int?
+    )
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    data class TmdbItem(
+        val id: Int?,
+        val title: String?,
+        val name: String?,
+        @JsonProperty("media_type") val mediaType: String?,
+        @JsonProperty("poster_path") val posterPath: String?
+    )
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    data class TmdbDetails(
+        val title: String?,
+        val name: String?,
+        val overview: String?,
+        @JsonProperty("poster_path") val posterPath: String?,
+        val seasons: List<TmdbSeason>?
+    )
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    data class TmdbSeason(
+        @JsonProperty("season_number") val seasonNumber: Int?,
+        @JsonProperty("episode_count") val episodeCount: Int?
+    )
 }
