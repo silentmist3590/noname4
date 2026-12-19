@@ -6,10 +6,9 @@ import org.json.JSONObject
 
 object NxshaApi {
     private const val TAG = "API"
-    private val M3U8_RE = Regex("""https?://[^\s"'<>\\]+?\.m3u8[^\s"'<>\\]*""")
+    private val FALLBACK_RE = Regex("""https?://[^\s"'<>\\]+?\.(?:m3u8|mpd)[^\s"'<>\\]*""")
     private const val SALT_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789"
 
-    // "Mahalala - [Multi-Lang]" -> "mahalala", "Multi-bill-[Multi-Lang]" -> "multi-bill" (suy đoán, cần kiểm chứng qua log)
     private fun providerOf(serverName: String): String =
         serverName.substringBefore(" - ").substringBefore("-[").trim().lowercase()
 
@@ -26,6 +25,7 @@ object NxshaApi {
         ""
     }
 
+    /** Trả về danh sách URL m3u8 hoặc mpd từ tất cả provider */
     suspend fun fetchMedia(id: String, isTv: Boolean, season: Int?, episode: Int?): Set<String> {
         val type = if (isTv) "tv" else "movie"
         val tmdbInt = id.toIntOrNull() ?: return emptySet()
@@ -60,11 +60,21 @@ object NxshaApi {
                     NxshaLogger.w(TAG, "$provider: không giải mã được phản hồi")
                     continue
                 }
-                NxshaLogger.i(TAG, "$provider giải mã được (${plain.length} ký tự): ${plain.take(600)}")
 
-                val clean = plain.replace("\\/", "/").replace("\\u0026", "&")
-                val found = M3U8_RE.findAll(clean).map { it.value }.toList()
-                NxshaLogger.i(TAG, "$provider: ${found.size} link m3u8")
+                val found = LinkedHashSet<String>()
+                val json = try { JSONObject(plain) } catch (e: Exception) { null }
+                val arr = json?.optJSONArray("sources")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val u = arr.optJSONObject(i)?.optString("url").orEmpty()
+                        if (u.startsWith("http")) found.add(u)
+                    }
+                } else {
+                    FALLBACK_RE.findAll(plain.replace("\\/", "/")).forEach { found.add(it.value) }
+                }
+
+                val err = json?.optString("error").orEmpty()
+                NxshaLogger.i(TAG, "$provider: ${found.size} link" + if (err.isNotBlank()) " (lỗi: $err)" else "")
                 media.addAll(found)
             } catch (e: CancellationException) {
                 throw e
@@ -72,7 +82,7 @@ object NxshaApi {
                 NxshaLogger.w(TAG, "$provider lỗi: ${e.message}")
             }
         }
-        NxshaLogger.i(TAG, "API tổng cộng ${media.size} link m3u8")
+        NxshaLogger.i(TAG, "API tổng cộng ${media.size} link")
         return media
     }
 }
