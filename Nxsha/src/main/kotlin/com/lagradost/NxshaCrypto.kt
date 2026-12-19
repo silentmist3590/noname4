@@ -23,16 +23,21 @@ object NxshaCrypto {
     data class DecryptResult(val plain: String?, val badDecrypt: Boolean)
 
     @Volatile
-    private var activePassphrase: String = DEFAULT_PASSPHRASE
+    private var activeRequestPassphrase: String = DEFAULT_PASSPHRASE
+
+    @Volatile
+    private var activeResponsePassphrase: String = DEFAULT_PASSPHRASE
 
     private val extraPassphrases = CopyOnWriteArrayList<String>()
     private val remoteRefreshTried = AtomicBoolean(false)
 
     private fun candidatePassphrases(): List<String> {
         val ordered = LinkedHashSet<String>()
-        if (activePassphrase.isNotBlank()) ordered.add(activePassphrase)
+        if (activeResponsePassphrase.isNotBlank()) ordered.add(activeResponsePassphrase)
+        NxshaConfig.RESPONSE_PASSPHRASE_FALLBACKS.filter { it.isNotBlank() }.forEach { ordered.add(it.trim()) }
         extraPassphrases.filter { it.isNotBlank() }.forEach { ordered.add(it) }
         NxshaConfig.PASSPHRASE_FALLBACKS.filter { it.isNotBlank() }.forEach { ordered.add(it.trim()) }
+        if (activeRequestPassphrase.isNotBlank()) ordered.add(activeRequestPassphrase)
         ordered.add(DEFAULT_PASSPHRASE)
         return ordered.toList()
     }
@@ -71,6 +76,7 @@ object NxshaCrypto {
             raw.startsWith("{") -> {
                 val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return emptyList()
                 obj.optString("passphrase").trim().takeIf { it.isNotBlank() }?.let { out.add(it) }
+                obj.optString("response_passphrase").trim().takeIf { it.isNotBlank() }?.let { out.add(it) }
                 val arr = obj.optJSONArray("passphrases")
                 if (arr != null) {
                     for (i in 0 until arr.length()) {
@@ -107,7 +113,7 @@ object NxshaCrypto {
                 val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
                 cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
                 val plain = String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
-                activePassphrase = pass
+                activeResponsePassphrase = pass
                 return DecryptResult(plain, badDecrypt = false)
             } catch (e: Exception) {
                 lastErr = e
@@ -140,7 +146,7 @@ object NxshaCrypto {
     }
 
     /** Mã hóa JSON thành chuỗi q theo cùng định dạng CryptoJS, dùng base64 URL-safe không có padding */
-    fun encrypt(plain: String, passphrase: String = activePassphrase): String {
+    fun encrypt(plain: String, passphrase: String = activeRequestPassphrase): String {
         val salt = ByteArray(8).also { SecureRandom().nextBytes(it) }
         val (key, iv) = evpBytesToKey(passphrase.toByteArray(Charsets.UTF_8), salt, 32, 16)
         val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
