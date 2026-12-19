@@ -363,8 +363,8 @@ object NxshaLocalProxy {
         val initAttrRegex = Regex("""initialization="([^"]+)"""")
         val mediaAttrRegex = Regex("""media="([^"]+)"""")
         val baseUrlTagRegex = Regex("""(<BaseURL[^>]*>)([^<]+)(</BaseURL>)""", RegexOption.IGNORE_CASE)
-        val numTokenRegex = Regex("""\$Number(?:%[^$]*)?\$""")
-        val timeTokenRegex = Regex("""\$Time(?:%[^$]*)?\$""")
+        val numTokenRegex = Regex("\\\$Number(?:%[^$]*)?\\\$")
+        val timeTokenRegex = Regex("\\\$Time(?:%[^$]*)?\\\$")
 
         var rewritten = repBlockRegex.replace(rawMpd) { rm ->
             val openTag = rm.groupValues[1]
