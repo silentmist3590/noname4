@@ -8,6 +8,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicBoolean
 
 object NxshaApi {
     private const val TAG = "API"
@@ -52,23 +53,51 @@ object NxshaApi {
         return map
     }
 
+    private fun parseSourcesFromPlain(provider: String, plain: String): List<MediaSource> {
+        val found = mutableListOf<MediaSource>()
+        val json = try { JSONObject(plain) } catch (_: Exception) { null }
+        val arr = json?.optJSONArray("sources")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val u = item.optString("url").trim()
+                if (!u.startsWith("http", ignoreCase = true)) continue
+                val label = item.optString("label")
+                    .ifBlank { item.optString("quality") }
+                    .trim()
+                val srcType = item.optString("type").trim().lowercase()
+                val hdrs = parseHeaders(item.optJSONObject("headers"))
+                found.add(MediaSource(provider, u, label, srcType, hdrs))
+            }
+        } else {
+            FALLBACK_RE.findAll(plain.replace("\\/", "/")).forEach { m ->
+                found.add(MediaSource(provider, m.value))
+            }
+        }
+        return found
+    }
+
     /** Trả về danh sách nguồn phát kèm metadata (provider, label, type, headers) */
     suspend fun fetchMediaSources(id: String, isTv: Boolean, season: Int?, episode: Int?): List<MediaSource> {
         val type = if (isTv) "tv" else "movie"
         val tmdbInt = id.toIntOrNull() ?: return emptyList()
         val imdb = fetchImdbId(id, isTv)
         val referer = "${NxshaConfig.SITE}/embed/$type/$id"
+        val passphraseBroken = AtomicBoolean(false)
 
         val results = coroutineScope {
             NxshaConfig.SERVERS.take(NxshaConfig.MAX_SERVERS).map { server ->
                 val provider = providerOf(server)
                 async(Dispatchers.IO) {
-                    fetchProvider(provider, tmdbInt, imdb, type, season ?: 1, episode ?: 1, referer)
+                    fetchProvider(provider, tmdbInt, imdb, type, season ?: 1, episode ?: 1, referer, passphraseBroken)
                 }
             }.awaitAll().flatten()
         }
 
         val deduped = results.distinctBy { it.url }
+        if (deduped.isEmpty() && passphraseBroken.get()) {
+            NxshaLogger.w(TAG, "Passphrase không khớp -> bỏ qua API và chuyển sang WebView dự phòng")
+        }
         NxshaLogger.i(TAG, "API tổng cộng ${deduped.size} nguồn")
         return deduped
     }
@@ -80,8 +109,10 @@ object NxshaApi {
         type: String,
         season: Int,
         episode: Int,
-        referer: String
+        referer: String,
+        passphraseBroken: AtomicBoolean
     ): List<MediaSource> {
+        if (passphraseBroken.get()) return emptyList()
         return try {
             val payload = JSONObject().apply {
                 put("ex_lang", false)
@@ -103,39 +134,34 @@ object NxshaApi {
                 return emptyList()
             }
 
-            val hash = JSONObject(body).optString("_hash")
-            if (hash.isBlank()) {
+            val root = runCatching { JSONObject(body) }.getOrNull()
+            val hash = root?.optString("_hash").orEmpty()
+            val plain = if (hash.isBlank()) {
+                // Dự phòng khi API trả trực tiếp JSON sources hoặc link m3u8/mpd không mã hóa
+                val direct = parseSourcesFromPlain(provider, body)
+                if (direct.isNotEmpty()) {
+                    NxshaLogger.i(TAG, "$provider: ${direct.size} link (không mã hóa)")
+                    return direct
+                }
                 NxshaLogger.w(TAG, "$provider: phản hồi không có _hash: ${body.take(200)}")
                 return emptyList()
-            }
-            val plain = NxshaCrypto.decrypt(hash)
-            if (plain == null) {
-                NxshaLogger.w(TAG, "$provider: không giải mã được phản hồi")
-                return emptyList()
-            }
-
-            val found = mutableListOf<MediaSource>()
-            val json = try { JSONObject(plain) } catch (_: Exception) { null }
-            val arr = json?.optJSONArray("sources")
-            if (arr != null) {
-                for (i in 0 until arr.length()) {
-                    val item = arr.optJSONObject(i) ?: continue
-                    val u = item.optString("url").trim()
-                    if (!u.startsWith("http", ignoreCase = true)) continue
-                    val label = item.optString("label")
-                        .ifBlank { item.optString("quality") }
-                        .trim()
-                    val srcType = item.optString("type").trim().lowercase()
-                    val hdrs = parseHeaders(item.optJSONObject("headers"))
-                    found.add(MediaSource(provider, u, label, srcType, hdrs))
-                }
             } else {
-                FALLBACK_RE.findAll(plain.replace("\\/", "/")).forEach { m ->
-                    found.add(MediaSource(provider, m.value))
+                var dec = NxshaCrypto.decryptWithFallback(hash)
+                if (dec.plain == null && dec.badDecrypt) {
+                    if (NxshaCrypto.refreshRemotePassphrase()) {
+                        dec = NxshaCrypto.decryptWithFallback(hash)
+                    }
                 }
+                if (dec.plain == null) {
+                    if (dec.badDecrypt) passphraseBroken.set(true)
+                    NxshaLogger.w(TAG, "$provider: không giải mã được phản hồi")
+                    return emptyList()
+                }
+                dec.plain
             }
 
-            val err = json?.optString("error").orEmpty()
+            val found = parseSourcesFromPlain(provider, plain)
+            val err = runCatching { JSONObject(plain).optString("error") }.getOrDefault("")
             NxshaLogger.i(TAG, "$provider: ${found.size} link" + if (err.isNotBlank()) " (lỗi: $err)" else "")
             found
         } catch (e: CancellationException) {
