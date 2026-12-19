@@ -22,7 +22,7 @@ class NxshaExtractor {
     companion object {
         private const val TAG = "Extractor"
         private const val DEFAULT_UA =
-            "Mozilla/5.0 (Linux; Android 7.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+            "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"
 
         @Volatile
         var appContext: Context? = null
@@ -33,6 +33,7 @@ class NxshaExtractor {
 
     private data class Sniffed(val media: Set<String>, val subs: Set<String>, val cloudflareHit: Boolean)
     private data class Source(val label: String, val url: String)
+    private data class HlsVariant(val infLine: String, val absUrl: String, val height: Int, val bandwidth: Long)
 
     suspend fun invoke(
         data: String,
@@ -49,26 +50,38 @@ class NxshaExtractor {
         val e = target.episode
         NxshaLogger.i(TAG, "Bắt đầu: tv=${target.isTv} id=$id s=$s e=$e")
 
-        NxshaSubtitles.fetch(id, target.isTv, s, e).forEach { subtitleCallback(it) }
+        val subsJob = async(Dispatchers.IO) {
+            try {
+                NxshaSubtitles.fetch(id, target.isTv, s, e)
+            } catch (ex: CancellationException) {
+                throw ex
+            } catch (ex: Exception) {
+                NxshaLogger.w(TAG, "Subtitles lỗi: ${ex.message}")
+                emptyList()
+            }
+        }
 
         val seen = HashSet<String>()
         var emitted = 0
 
-        // Bước 1: API (nhanh, không cần WebView)
-        val apiLinks = try {
-            NxshaApi.fetchMedia(id, target.isTv, s, e)
+        // Bước 1: API (nhanh, chạy song song các provider)
+        val apiSources = try {
+            NxshaApi.fetchMediaSources(id, target.isTv, s, e)
         } catch (ex: CancellationException) {
             throw ex
         } catch (ex: Exception) {
             NxshaLogger.w(TAG, "API lỗi: ${ex.message}")
-            emptySet<String>()
+            emptyList()
         }
-        for (url in apiLinks) {
-            if (seen.add(url)) emitted += emitStream(url, "API", buildHeaders(), callback)
-        }
-        NxshaLogger.i(TAG, "Sau bước API: $emitted link")
 
-        // Bước 2: WebView sniff, chỉ chạy khi API không có link
+        for (src in apiSources) {
+            if (!seen.add(src.url)) continue
+            val tag = buildSourceTag(src.provider, src.label)
+            emitted += emitStream(src.url, tag, src.type, src.headers, callback)
+        }
+        NxshaLogger.i(TAG, "Sau bước API: $emitted link sống")
+
+        // Bước 2: WebView sniff, chỉ chạy khi API không có link sống
         if (emitted == 0) {
             val sources = NxshaConfig.SERVERS.take(NxshaConfig.MAX_SERVERS).map { srv ->
                 Source(srv, NxshaConfig.embedUrl(id, target.isTv, s, e, srv))
@@ -90,115 +103,190 @@ class NxshaExtractor {
 
                 if (sniffed.media.isEmpty()) {
                     val cfNote = if (sniffed.cloudflareHit) " (có dấu hiệu Cloudflare)" else ""
-                    NxshaLogger.w(TAG, "${src.label}: không bắt được m3u8$cfNote")
+                    NxshaLogger.w(TAG, "${src.label}: không bắt được m3u8/mpd$cfNote")
                     continue
                 }
-                val headers = buildHeaders()
                 for (m in sniffed.media) {
-                    if (seen.add(m)) emitted += emitStream(m, src.label, headers, callback)
+                    if (seen.add(m)) emitted += emitStream(m, src.label, "", emptyMap(), callback)
                 }
             }
         }
 
+        subsJob.await().forEach { subtitleCallback(it) }
+
         if (emitted == 0) {
-            NxshaLogger.reportError(TAG, "Không lấy được link nào cho $data")
+            NxshaLogger.reportError(TAG, "Không lấy được link phát nào cho $data")
         }
         emitted > 0
     }
 
-    private fun buildHeaders(): Map<String, String> {
-        val h = mutableMapOf("User-Agent" to userAgent.ifBlank { DEFAULT_UA })
-        val cookie = try {
-            CookieManager.getInstance().getCookie(NxshaConfig.SITE)
-        } catch (e: Exception) {
-            null
-        }
-        if (!cookie.isNullOrBlank()) h["Cookie"] = cookie
-        return h
+    private fun buildSourceTag(provider: String, label: String): String {
+        val p = provider.replaceFirstChar { it.uppercase() }
+        return if (label.isNotBlank()) "$p ($label)" else p
     }
+
+    private fun currentUa(): String = userAgent.ifBlank { DEFAULT_UA }
 
     private suspend fun emitStream(
         url: String,
         label: String,
-        headers: Map<String, String>,
+        hintType: String,
+        customHeaders: Map<String, String>,
         callback: (ExtractorLink) -> Unit
     ): Int {
-        if (url.contains(".mpd", ignoreCase = true)) {
-            callback(makeLink(label, "DASH", url, Qualities.Unknown.value, headers, ExtractorLinkType.DASH))
-            return 1
+        val isDash = hintType == "mpd" || url.substringBefore('?').endsWith(".mpd", ignoreCase = true) ||
+            url.contains(".mpd?", ignoreCase = true)
+        return if (isDash) {
+            emitDash(url, label, customHeaders, callback)
+        } else {
+            emitHls(url, label, customHeaders, callback)
         }
-        return emitHls(url, label, headers, callback)
+    }
+
+    private suspend fun emitDash(
+        url: String,
+        label: String,
+        customHeaders: Map<String, String>,
+        callback: (ExtractorLink) -> Unit
+    ): Int {
+        val fetched = NxshaLocalProxy.fetchText(url, customHeaders, currentUa())
+        if (fetched == null || !fetched.second.contains("<MPD", ignoreCase = true)) {
+            NxshaLogger.w(TAG, "Bỏ qua DASH chết/bị chặn ($label): ${url.take(100)}")
+            return 0
+        }
+        val (finalUrl, mpdText) = fetched
+        val proxiedMpd = NxshaLocalProxy.registerDashManifest(mpdText, finalUrl, customHeaders, currentUa())
+        val maxHeight = Regex("""height="(\d+)"""", RegexOption.IGNORE_CASE)
+            .findAll(mpdText)
+            .mapNotNull { it.groupValues[1].toIntOrNull() }
+            .maxOrNull() ?: 0
+        val qLabel = if (maxHeight > 0) "${maxHeight}p DASH" else "DASH"
+
+        // Dùng LocalProxy nên không truyền Referer/Headers trực tiếp cho ExoPlayer (proxy tự quản lý)
+        callback(makeProxiedLink(label, qLabel, proxiedMpd, qualityOf(maxHeight), ExtractorLinkType.DASH))
+        return 1
     }
 
     private suspend fun emitHls(
         url: String,
         label: String,
-        headers: Map<String, String>,
+        customHeaders: Map<String, String>,
         callback: (ExtractorLink) -> Unit
     ): Int {
-        val text = try {
-            app.get(url, headers = headers, referer = NxshaConfig.SITE + "/").text
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            NxshaLogger.w(TAG, "Không đọc được playlist: ${e.message}")
-            ""
+        val fetched = NxshaLocalProxy.fetchText(url, customHeaders, currentUa())
+        if (fetched == null || !fetched.second.trimStart('\uFEFF').trimStart().startsWith("#EXTM3U")) {
+            NxshaLogger.w(TAG, "Bỏ qua HLS chết/bị chặn ($label): ${url.take(100)}")
+            return 0
         }
+        val (finalUrl, rawText) = fetched
+        val cleanText = rawText.trimStart('\uFEFF').replace("\r\n", "\n")
 
-        val variants = parseVariants(url, text)
-        if (variants.isEmpty()) {
-            callback(makeLink(label, "Auto", url, Qualities.Unknown.value, headers, ExtractorLinkType.M3U8))
+        if (!cleanText.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
+            val proxied = NxshaLocalProxy.registerPlaylist(cleanText, finalUrl, customHeaders, currentUa())
+            val h = Regex("""(?:_v|_)(\d{3,4})p?(?:[._/?]|$)""", RegexOption.IGNORE_CASE)
+                .find(finalUrl)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            val qLabel = if (h > 0) "${h}p" else "HLS"
+            callback(makeProxiedLink(label, qLabel, proxied, qualityOf(h), ExtractorLinkType.M3U8))
             return 1
         }
-        for ((height, vUrl) in variants) {
-            val q = if (height > 0) "${height}p" else "Auto"
-            callback(makeLink(label, q, vUrl, qualityOf(height), headers, ExtractorLinkType.M3U8))
+
+        val lines = cleanText.lines()
+        val headerTags = mutableListOf<String>()
+        val mediaLines = mutableListOf<String>()
+        val variants = mutableListOf<HlsVariant>()
+        val seenVarUrls = HashSet<String>()
+
+        var i = 0
+        while (i < lines.size) {
+            val line = lines[i].trim()
+            when {
+                line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true) -> {
+                    val nextUri = lines.drop(i + 1)
+                        .firstOrNull { it.isNotBlank() && !it.trimStart().startsWith("#") }
+                        ?.trim()
+                    if (nextUri != null) {
+                        val absVar = NxshaLocalProxy.resolveUrl(finalUrl, nextUri)
+                        if (seenVarUrls.add(absVar)) {
+                            val res = Regex("""RESOLUTION=(\d+)x(\d+)""", RegexOption.IGNORE_CASE).find(line)
+                            val h = res?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
+                            val bw = Regex("""BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE)
+                                .find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                            variants.add(HlsVariant(line, absVar, h, bw))
+                        }
+                    }
+                    while (i + 1 < lines.size && lines[i + 1].trim().startsWith("#")) i++
+                    i++
+                }
+                line.startsWith("#EXT-X-MEDIA", ignoreCase = true) -> mediaLines.add(line)
+                line.startsWith("#EXTM3U") ||
+                    line.startsWith("#EXT-X-VERSION") ||
+                    line.startsWith("#EXT-X-INDEPENDENT-SEGMENTS") -> headerTags.add(line)
+            }
+            i++
         }
-        return variants.size
+
+        var emittedCount = 0
+        val ua = currentUa()
+        val sorted = variants.sortedWith(compareByDescending<HlsVariant> { it.height }.thenByDescending { it.bandwidth })
+        val port = NxshaLocalProxy.ensureStarted()
+
+        if (sorted.size > 1 && port > 0) {
+            val hdr = NxshaLocalProxy.sanitizeHeadersForUrl(finalUrl, customHeaders, ua)
+            val rewrittenMedia = mediaLines.map { m ->
+                NxshaLocalProxy.rewriteHlsUriLine(m, finalUrl, hdr, port)
+            }
+            for (v in sorted) {
+                val proxiedVar = NxshaLocalProxy.registerRemotePlaylist(v.absUrl, customHeaders, ua)
+                val singleMaster = buildString {
+                    if (headerTags.none { it.startsWith("#EXTM3U") }) append("#EXTM3U\n")
+                    headerTags.forEach { append(it).append('\n') }
+                    rewrittenMedia.forEach { append(it).append('\n') }
+                    append(v.infLine).append('\n')
+                    append(proxiedVar).append('\n')
+                }
+                val singleUrl = NxshaLocalProxy.registerInlinePlaylist(singleMaster)
+                val qLabel = if (v.height > 0) "${v.height}p" else "Stream"
+                callback(makeProxiedLink(label, qLabel, singleUrl, qualityOf(v.height), ExtractorLinkType.M3U8))
+                emittedCount++
+            }
+        }
+
+        val fullMasterUrl = NxshaLocalProxy.registerPlaylist(cleanText, finalUrl, customHeaders, ua)
+        val bestH = sorted.firstOrNull()?.height ?: 0
+        callback(
+            makeProxiedLink(
+                label,
+                if (sorted.size > 1) "Auto" else if (bestH > 0) "${bestH}p" else "HLS",
+                fullMasterUrl,
+                if (sorted.size > 1) Qualities.Unknown.value else qualityOf(bestH),
+                ExtractorLinkType.M3U8
+            )
+        )
+        return emittedCount + 1
     }
 
-    private suspend fun makeLink(
+    private suspend fun makeProxiedLink(
         label: String,
         quality: String,
         url: String,
         qualityValue: Int,
-        headers: Map<String, String>,
         type: ExtractorLinkType
     ): ExtractorLink {
         return newExtractorLink("Nxsha", "Nxsha · $label · $quality", url, type) {
-            this.referer = NxshaConfig.SITE + "/"
+            this.referer = ""
             this.quality = qualityValue
-            this.headers = headers
+            this.headers = emptyMap()
         }
     }
 
     private fun qualityOf(h: Int): Int = when {
-        h >= 1080 -> Qualities.P1080.value
-        h >= 720 -> Qualities.P720.value
-        h >= 480 -> Qualities.P480.value
-        h >= 360 -> Qualities.P360.value
+        h >= 2000 -> Qualities.P2160.value
+        h >= 1400 -> Qualities.P1440.value
+        h >= 1000 -> Qualities.P1080.value
+        h >= 700 -> Qualities.P720.value
+        h >= 450 -> Qualities.P480.value
+        h >= 340 -> Qualities.P360.value
         else -> Qualities.Unknown.value
-    }
-
-    private fun parseVariants(base: String, text: String): List<Pair<Int, String>> {
-        if (!text.contains("#EXT-X-STREAM-INF")) return emptyList()
-        val lines = text.lines()
-        val out = mutableListOf<Pair<Int, String>>()
-        lines.forEachIndexed { i, raw ->
-            val line = raw.trim()
-            if (!line.startsWith("#EXT-X-STREAM-INF")) return@forEachIndexed
-            val next = lines.getOrNull(i + 1)?.trim().orEmpty()
-            if (next.isEmpty() || next.startsWith("#")) return@forEachIndexed
-            val h = Regex("RESOLUTION=\\d+x(\\d+)").find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-            out.add(h to resolveUrl(base, next))
-        }
-        return out.sortedByDescending { it.first }
-    }
-
-    private fun resolveUrl(base: String, rel: String): String = try {
-        URI(base).resolve(rel).toString()
-    } catch (e: Exception) {
-        rel
     }
 
     private fun webSubLabel(url: String): String {
@@ -218,7 +306,7 @@ class NxshaExtractor {
         val firstHit = CompletableDeferred<Unit>()
         val cfFlag = AtomicBoolean(false)
         val holder = AtomicReference<WebView?>(null)
-        val siteHost = try { URI(NxshaConfig.SITE).host ?: "" } catch (e: Exception) { "" }
+        val siteHost = try { URI(NxshaConfig.SITE).host ?: "" } catch (_: Exception) { "" }
         val main = Handler(Looper.getMainLooper())
 
         main.post {
