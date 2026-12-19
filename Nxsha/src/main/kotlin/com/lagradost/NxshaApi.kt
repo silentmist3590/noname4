@@ -96,7 +96,7 @@ object NxshaApi {
 
         val deduped = results.distinctBy { it.url }
         if (deduped.isEmpty() && passphraseBroken.get()) {
-            NxshaLogger.w(TAG, "Passphrase không khớp -> bỏ qua API và chuyển sang WebView dự phòng")
+            NxshaLogger.w(TAG, "Không giải mã được _hash phản hồi (passphrase request q có thể khác khóa giải mã _hash hoặc server trả lỗi) -> chuyển sang WebView dự phòng")
         }
         NxshaLogger.i(TAG, "API tổng cộng ${deduped.size} nguồn")
         return deduped
