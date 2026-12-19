@@ -56,31 +56,29 @@ class NxshaProvider : MainAPI() {
         val t = this.title ?: this.name ?: return null
         val poster = posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
         return when (kind) {
-            "tv" -> newTvSeriesSearchResponse(t, "tv:$tmdbId", TvType.TvSeries) { posterUrl = poster }
-            "movie" -> newMovieSearchResponse(t, "movie:$tmdbId", TvType.Movie) { posterUrl = poster }
+            "tv" -> newTvSeriesSearchResponse(t, "${NxshaConfig.SITE}/tv/$tmdbId", TvType.TvSeries) { posterUrl = poster }
+            "movie" -> newMovieSearchResponse(t, "${NxshaConfig.SITE}/movie/$tmdbId", TvType.Movie) { posterUrl = poster }
             else -> null
         }
     }
 
     override suspend fun load(url: String): LoadResponse? {
         try {
-            val parts = url.split(":")
-            val isTv = parts[0] == "tv"
-            val id = parts.getOrNull(1) ?: return null
-            val path = if (isTv) "tv" else "movie"
-            val details = app.get(tmdbUrl("$path/$id", "&append_to_response=seasons")).parsed<TmdbDetails>()
+            val t = NxshaConfig.parseTarget(url) ?: return null
+            val path = if (t.isTv) "tv" else "movie"
+            val details = app.get(tmdbUrl("$path/${t.id}", "&append_to_response=seasons")).parsed<TmdbDetails>()
             val title = details.title ?: details.name ?: ""
             val poster = details.posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
             val plot = details.overview
 
-            if (isTv) {
+            if (t.isTv) {
                 val eps = mutableListOf<Episode>()
                 details.seasons.orEmpty()
                     .filter { (it.seasonNumber ?: 0) > 0 }
                     .forEach { s ->
                         val sn = s.seasonNumber ?: return@forEach
                         for (i in 1..(s.episodeCount ?: 0)) {
-                            eps.add(newEpisode("tv:$id:$sn:$i") {
+                            eps.add(newEpisode("${NxshaConfig.SITE}/tv/${t.id}/$sn/$i") {
                                 this.name = "Tập $i"
                                 this.season = sn
                                 this.episode = i
@@ -92,7 +90,7 @@ class NxshaProvider : MainAPI() {
                     this.plot = plot
                 }
             }
-            return newMovieLoadResponse(title, url, TvType.Movie, "movie:$id") {
+            return newMovieLoadResponse(title, url, TvType.Movie, "${NxshaConfig.SITE}/movie/${t.id}") {
                 posterUrl = poster
                 this.plot = plot
             }
