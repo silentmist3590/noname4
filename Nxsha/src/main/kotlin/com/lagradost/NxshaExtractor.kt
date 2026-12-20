@@ -121,7 +121,7 @@ class NxshaExtractor {
 
         for (src in apiSources) {
             if (!seen.add(src.url)) continue
-            val tag = buildSourceTag(src.provider, src.label)
+            val tag = buildSourceTag(src.provider, src.label, src.url)
             emitted += emitStream(src.url, tag, src.type, src.headers, emittedSubUrls, subtitleCallback, callback)
         }
         NxshaLogger.i(TAG, "Sau bước API: $emitted link sống")
@@ -156,7 +156,8 @@ class NxshaExtractor {
                 }
                 for (m in sniffed.media) {
                     if (seen.add(m)) {
-                        emitted += emitStream(m, src.label, "", emptyMap(), emittedSubUrls, subtitleCallback, callback)
+                        val cleanWebLabel = buildWebSourceTag(src.label, m)
+                        emitted += emitStream(m, cleanWebLabel, "", emptyMap(), emittedSubUrls, subtitleCallback, callback)
                     }
                 }
             }
@@ -189,9 +190,67 @@ class NxshaExtractor {
         }
     }
 
-    private fun buildSourceTag(provider: String, label: String): String {
-        val p = provider.replaceFirstChar { it.uppercase() }
-        return if (label.isNotBlank()) "$p ($label)" else p
+    private val genericLabels = setOf(
+        "api", "nxsha", "nxsha api", "auto", "default", "hls", "dash", "mpd", "m3u8", "unknown", "video", "stream", "direct", "watch"
+    )
+
+    private fun prettyProvider(raw: String): String {
+        val clean = raw.substringBefore(" - ").substringBefore("-[").trim()
+        return when (clean.lowercase()) {
+            "streamflix" -> "StreamFlix"
+            "multi-bill", "multibill" -> "Multi-Bill"
+            "mahalala" -> "Mahalala"
+            "castvid" -> "CastVid"
+            "nitro" -> "Nitro"
+            "awsply" -> "AwsPly"
+            "stremfx" -> "StremFx"
+            "purewave" -> "PureWave"
+            "vixo" -> "Vixo"
+            "stvvid" -> "Stvvid"
+            "xuhd" -> "Xuhd"
+            "zoko" -> "Zoko"
+            "animevid" -> "AnimeVid"
+            "hindi" -> "Hindi"
+            "" -> "Web"
+            else -> clean.replaceFirstChar { it.uppercase() }
+        }
+    }
+
+    private fun extractHostTag(url: String): String {
+        val host = runCatching { URI(url).host.orEmpty() }.getOrDefault("")
+            .lowercase()
+            .removePrefix("www.")
+        if (host.isBlank() || host == "127.0.0.1" || host == "localhost") return ""
+        val parts = host.split('.').filter { it.isNotBlank() }
+        return when {
+            parts.size >= 3 && parts.takeLast(2).joinToString(".") in setOf("workers.dev", "pages.dev", "cloudfront.net") ->
+                "${parts[0]}.${parts[parts.size - 2]}"
+            parts.size >= 2 -> parts[parts.size - 2]
+            else -> host
+        }.take(24)
+    }
+
+    private fun buildSourceTag(provider: String, label: String, url: String): String {
+        val p = prettyProvider(provider)
+        val lbl = label.trim()
+        val isGeneric = lbl.isBlank() || lbl.lowercase() in genericLabels
+        return when {
+            !isGeneric -> "$p · $lbl"
+            extractHostTag(url).isNotBlank() -> "$p (${extractHostTag(url)})"
+            else -> p
+        }
+    }
+
+    private fun buildWebSourceTag(serverLabel: String, url: String): String {
+        val hostTag = extractHostTag(url)
+        val cleanServer = prettyProvider(serverLabel)
+        val isGenericServer = serverLabel.trim().lowercase() in genericLabels
+        return when {
+            isGenericServer && hostTag.isNotBlank() -> "Web ($hostTag)"
+            isGenericServer -> "Web"
+            hostTag.isNotBlank() && !cleanServer.equals(hostTag, ignoreCase = true) -> "$cleanServer ($hostTag)"
+            else -> cleanServer
+        }
     }
 
     private fun currentUa(): String = userAgent.ifBlank { DEFAULT_UA }
@@ -394,7 +453,7 @@ class NxshaExtractor {
         qualityValue: Int,
         type: ExtractorLinkType
     ): ExtractorLink {
-        return newExtractorLink("Nxsha", "Nxsha · $label · $quality", url, type) {
+        return newExtractorLink("Nxsha", "$label · $quality", url, type) {
             this.referer = ""
             this.quality = qualityValue
             this.headers = emptyMap()
