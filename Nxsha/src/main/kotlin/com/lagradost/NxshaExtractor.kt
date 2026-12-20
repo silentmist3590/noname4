@@ -44,6 +44,7 @@ class NxshaExtractor {
         )
         private val BASE_URL_RE = Regex("""<BaseURL[^>]*>([^<]+)</BaseURL>""", RegexOption.IGNORE_CASE)
         private val DASH_LANG_RE = Regex("""\blang="([^"]+)"""", RegexOption.IGNORE_CASE)
+        private val LABEL_HEIGHT_RE = Regex("""(\d{3,4})\s*p""", RegexOption.IGNORE_CASE)
 
         private const val SNIFF_HELPER_JS = """
             (function() {
@@ -121,7 +122,9 @@ class NxshaExtractor {
 
         for (src in apiSources) {
             if (!seen.add(src.url)) continue
-            val tag = buildSourceTag(src.provider, src.label, src.url)
+            val nameSource = src.displayName.takeIf { it.isNotBlank() && it.trim().lowercase() !in genericLabels }
+                ?: src.provider
+            val tag = buildSourceTag(nameSource, src.label, src.url)
             emitted += emitStream(src.url, tag, src.type, src.headers, emittedSubUrls, subtitleCallback, callback)
         }
         NxshaLogger.i(TAG, "Sau bước API: $emitted link sống")
@@ -195,8 +198,11 @@ class NxshaExtractor {
     )
 
     private fun prettyProvider(raw: String): String {
-        val clean = raw.substringBefore(" - ").substringBefore("-[").trim()
-        return when (clean.lowercase()) {
+        val trimmed = raw.trim()
+        if (trimmed.contains(" - ") || trimmed.contains("-[")) {
+            return trimmed
+        }
+        return when (trimmed.lowercase()) {
             "streamflix" -> "StreamFlix"
             "multi-bill", "multibill" -> "Multi-Bill"
             "mahalala" -> "Mahalala"
@@ -212,7 +218,7 @@ class NxshaExtractor {
             "animevid" -> "AnimeVid"
             "hindi" -> "Hindi"
             "" -> "Web"
-            else -> clean.replaceFirstChar { it.uppercase() }
+            else -> trimmed.replaceFirstChar { it.uppercase() }
         }
     }
 
@@ -264,13 +270,66 @@ class NxshaExtractor {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Int {
-        val isDash = hintType == "mpd" || url.substringBefore('?').endsWith(".mpd", ignoreCase = true) ||
-            url.contains(".mpd?", ignoreCase = true)
-        return if (isDash) {
-            emitDash(url, label, customHeaders, emittedSubUrls, subtitleCallback, callback)
-        } else {
-            emitHls(url, label, customHeaders, emittedSubUrls, subtitleCallback, callback)
+        val hint = hintType.trim().lowercase()
+        val pathNoQuery = url.substringBefore('#').substringBefore('?')
+        val isHlsHint = hint == "m3u8" || hint == "hls" || hint.contains("mpegurl")
+        val isDashHint = hint == "mpd" || hint.contains("dash")
+        val isVideoHint = hint == "mp4" || hint == "video" || hint == "webm" || hint.startsWith("video/")
+        val isDashUrl = pathNoQuery.endsWith(".mpd", ignoreCase = true) || url.contains(".mpd?", ignoreCase = true)
+        val isVideoUrl = pathNoQuery.endsWith(".mp4", ignoreCase = true) ||
+            pathNoQuery.endsWith(".webm", ignoreCase = true) ||
+            pathNoQuery.endsWith(".mkv", ignoreCase = true) ||
+            url.contains(".mp4?", ignoreCase = true) ||
+            url.contains(".webm?", ignoreCase = true)
+        return when {
+            isDashHint || (!isHlsHint && !isVideoHint && isDashUrl) ->
+                emitDash(url, label, customHeaders, emittedSubUrls, subtitleCallback, callback)
+            isVideoHint || (!isHlsHint && isVideoUrl) ->
+                emitVideo(url, label, customHeaders, callback)
+            else ->
+                emitHls(url, label, customHeaders, emittedSubUrls, subtitleCallback, callback)
         }
+    }
+
+    private fun parseHeightFromText(text: String): Int =
+        LABEL_HEIGHT_RE.find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            ?.takeIf { it in 240..4320 } ?: 0
+
+    private fun mergeVideoHeaders(customHeaders: Map<String, String>): Map<String, String> {
+        val merged = LinkedHashMap<String, String>()
+        fun putIgnoreCase(k: String, v: String) {
+            val existing = merged.keys.firstOrNull { it.equals(k, ignoreCase = true) }
+            if (existing != null) merged.remove(existing)
+            merged[k] = v
+        }
+        putIgnoreCase("Origin", NxshaConfig.SITE)
+        putIgnoreCase("Referer", "${NxshaConfig.SITE}/")
+        putIgnoreCase("User-Agent", currentUa())
+        for ((k, v) in customHeaders) {
+            if (k.isNotBlank() && v.isNotBlank()) putIgnoreCase(k.trim(), v.trim())
+        }
+        return merged
+    }
+
+    private suspend fun emitVideo(
+        url: String,
+        label: String,
+        customHeaders: Map<String, String>,
+        callback: (ExtractorLink) -> Unit
+    ): Int {
+        val headers = mergeVideoHeaders(customHeaders)
+        val ref = headers.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
+            ?: "${NxshaConfig.SITE}/"
+        val h = parseHeightFromText(label).takeIf { it > 0 } ?: parseHeightFromText(url)
+        val qLabel = if (h > 0) "${h}p MP4" else "MP4"
+        callback(
+            newExtractorLink("Nxsha", "$label · $qLabel", url, ExtractorLinkType.VIDEO) {
+                this.referer = ref
+                this.quality = qualityOf(h)
+                this.headers = headers
+            }
+        )
+        return 1
     }
 
     private fun extractDashSubtitles(
@@ -365,7 +424,9 @@ class NxshaExtractor {
         if (!cleanText.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
             val proxied = NxshaLocalProxy.registerPlaylist(cleanText, finalUrl, customHeaders, currentUa())
             val h = Regex("""(?:_v|_)(\d{3,4})p?(?:[._/?]|$)""", RegexOption.IGNORE_CASE)
-                .find(finalUrl)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+                .find(finalUrl)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ?.takeIf { it in 240..4320 }
+                ?: parseHeightFromText(label)
             val qLabel = if (h > 0) "${h}p" else "HLS"
             callback(makeProxiedLink(label, qLabel, proxied, qualityOf(h), ExtractorLinkType.M3U8))
             return 1
