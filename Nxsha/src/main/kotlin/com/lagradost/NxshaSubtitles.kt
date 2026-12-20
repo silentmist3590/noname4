@@ -38,6 +38,7 @@ object NxshaSubtitles {
         val meta = resolveMediaMeta(tmdbId, isTv)
         val candidates: List<Candidate> = coroutineScope {
             listOf(
+                async { guard("NxshaApi") { searchNxshaApiSubs(tmdbId, isTv, season, episode) } },
                 async { guard("OpenSubRest") { searchRestOpenSubs(meta, isTv, season, episode) } },
                 async { guard("YtsWeb", WEB_SUB_TIMEOUT_MS) { searchYtsWebSubs(meta, isTv) } },
                 async { guard("Wyzie") { searchWyzie(tmdbId, isTv, season, episode) } },
@@ -102,10 +103,32 @@ object NxshaSubtitles {
 
     private fun labelOf(lang: String): String = if (lang == "vi") "Vietnamese" else "English"
 
-    private fun normalizeLang(raw: String): String? = when (raw.trim().lowercase()) {
-        "vi", "vie", "vietnamese", "tiếng việt" -> "vi"
-        "en", "eng", "english" -> "en"
-        else -> null
+    private fun normalizeLang(raw: String): String? {
+        val cleaned = raw.trim().lowercase()
+        val base = cleaned.substringBefore('-').substringBefore('_').trim()
+        return when {
+            cleaned == "tiếng việt" || base == "vi" || base == "vie" || base == "vietnamese" -> "vi"
+            base == "en" || base == "eng" || base == "english" -> "en"
+            else -> null
+        }
+    }
+
+    // ===== Phụ đề trực tiếp từ /api/subtitles của nxsha.space (không cần API key riêng) =====
+    private suspend fun searchNxshaApiSubs(
+        tmdbId: String,
+        isTv: Boolean,
+        season: Int?,
+        episode: Int?
+    ): List<Candidate> {
+        val items = NxshaApi.fetchSubtitlesJson(tmdbId, isTv, season, episode)
+        if (items.isEmpty()) return emptyList()
+        val out = mutableListOf<Candidate>()
+        for ((lang, title, uri) in items) {
+            if (!uri.startsWith("http", ignoreCase = true)) continue
+            val normLang = normalizeLang(lang) ?: normalizeLang(title) ?: continue
+            out.add(Candidate(normLang, "nxsha:$uri") { uri })
+        }
+        return out
     }
 
     private fun keyReady(key: String): Boolean = key.isNotBlank() && !key.startsWith("YOUR_")
