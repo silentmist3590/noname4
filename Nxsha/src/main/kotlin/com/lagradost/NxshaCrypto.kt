@@ -16,8 +16,10 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 object NxshaCrypto {
-    // Passphrase mặc định, có thể bổ sung qua NxshaConfig.PASSPHRASE_FALLBACKS hoặc REMOTE_PASSPHRASE_URL
+    // Passphrase lấy từ cấu hình người dùng cung cấp; hỗ trợ dự phòng qua NxshaConfig.PASSPHRASE_FALLBACKS / REMOTE_PASSPHRASE_URL
     private const val DEFAULT_PASSPHRASE =
+        "ade88f5cd26319282b1500491a38a7c47af208c642a20c5966f009a7e7c66eb0"
+    private const val LEGACY_PASSPHRASE =
         "38c8cd65d781936f4b9fe1fd985234fd7335699855051abf76ea3493bcfc0120"
 
     data class DecryptResult(val plain: String?, val badDecrypt: Boolean)
@@ -39,6 +41,7 @@ object NxshaCrypto {
         NxshaConfig.PASSPHRASE_FALLBACKS.filter { it.isNotBlank() }.forEach { ordered.add(it.trim()) }
         if (activeRequestPassphrase.isNotBlank()) ordered.add(activeRequestPassphrase)
         ordered.add(DEFAULT_PASSPHRASE)
+        ordered.add(LEGACY_PASSPHRASE)
         return ordered.toList()
     }
 
