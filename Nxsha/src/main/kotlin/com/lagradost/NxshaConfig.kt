@@ -45,10 +45,11 @@ object NxshaConfig {
         "Hindi"
     )
 
-    const val MAX_SERVERS = 6
+    const val MAX_SERVERS = 30
+    const val API_CONCURRENCY = 5
     const val SNIFF_TIMEOUT_MS = 15_000L
     const val SNIFF_GRACE_MS = 2_500L
-    const val PROVIDER_TIMEOUT_MS = 10_000L
+    const val PROVIDER_TIMEOUT_MS = 20_000L
     const val MAX_SUBS_PER_LANG = 2
     const val MAX_WEB_SUBS = 4
 
