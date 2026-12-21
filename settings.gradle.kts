@@ -6,6 +6,7 @@ include(":Mephim")
 include(":BiluTVHD")
 include(":VidRift")
 include(":Nxsha")
+include(":Phim4ktop")
 
 pluginManagement {
     repositories {
