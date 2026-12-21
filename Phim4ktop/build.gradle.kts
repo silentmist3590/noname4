@@ -1,8 +1,8 @@
 cloudstream {
-    language = "en"
+    language = "vi"
     description = "Phim4k - Phim mới, phim hay, xem vietsub"
     authors = listOf("silentmist3590 adaptation")
-    version = 1
+    version = 2
     status = 1
     tvTypes = listOf("Movie", "TvSeries")
 }
