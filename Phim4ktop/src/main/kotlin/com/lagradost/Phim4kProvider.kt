@@ -7,40 +7,27 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
-import com.lagradost.cloudstream3.app
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.net.HttpURLConnection
+import java.net.URI
+import java.net.URL
+import java.net.URLDecoder
 import java.net.URLEncoder
+import java.util.Collections
 
-/**
- * Plugin cho phim4k.top
- *
- * GHI CHÚ QUAN TRỌNG (dựa trên dữ liệu nghiên cứu bạn cung cấp, CHƯA kiểm thử thực tế trên app):
- * 1. Cấu trúc "Tập phim / server" trên trang /phim/{slug} chỉ được xác nhận rõ với 1 ví dụ PHIM LẺ
- *    (nhiều server, 1 tập). Với PHIM BỘ (nhiều tập), cách nhóm server theo từng tập dựa trên suy
- *    luận từ nhãn hiển thị (vd "Tập 12") — có thể cần chỉnh lại selector/regex sau khi test thật.
- * 2. "player.phimapi.com": theo tài liệu, fetch trực tiếp link .m3u8 kèm Referer+Origin vẫn bị 401 —
- *    rất có thể cần 1 bước lấy cookie/token qua chính trang player trước. Code dưới đây thử fetch
- *    trực tiếp trước, nếu fail sẽ fallback sang WebViewResolver để trình duyệt ảo tự tải và lộ ra
- *    link thật (giống cơ chế đã dùng cho site khác).
- * 3. "embed2.streamc.xyz" cùng họ với site đã phân tích trước đây (mã hoá AES-GCM, chống truy cập
- *    trực tiếp ngoài iframe) — WebViewResolver có thể KHÔNG sniff được, cần test thật để xác nhận.
- * 4. "vidsrc.sh" dùng chung `loadExtractor()` của CloudStream — nếu bản CloudStream bạn dùng có sẵn
- *    extractor cho vidsrc.sh thì sẽ tự động chạy, nếu không sẽ fallback WebViewResolver.
- * 5. "watch.asiastream.cc" bắt buộc đúng Referer dạng "https://watch.asiastream.cc/watch?v=..."
- *    (trang trả "referer error" nếu thiếu) — đã set đúng trong code.
- * 6. Link rác cố định `https://bf.333xbet.com/18881999/video888.mp4` xuất hiện ở nhiều server —
- *    đã lọc bỏ tuyệt đối, không bao giờ trả về cho người dùng.
- *
- * Vì tài liệu nghiên cứu chưa có ví dụ HTML đầy đủ cho trang danh sách / trang chủ / tìm kiếm,
- * phần selector danh sách phim dùng nhiều candidate + fallback (giống các plugin trước), cần
- * test thật và báo lại nếu danh sách phim rỗng để mình chỉnh selector chính xác.
- */
 class Phim4kProvider(
     private val appContext: Context
 ) : MainAPI() {
@@ -55,13 +42,15 @@ class Phim4kProvider(
         TvType.Movie, TvType.TvSeries, TvType.Anime, TvType.AsianDrama
     )
 
+    private data class ServerEntry(val url: String, val label: String)
+
     // Link rác cố định xuất hiện ở nhiều server, không bao giờ trả về
     private val JUNK_LINKS = setOf(
         "https://bf.333xbet.com/18881999/video888.mp4"
     )
 
     private val userAgent =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
 
     private val defaultHeaders: Map<String, String>
         get() = mapOf(
@@ -72,7 +61,9 @@ class Phim4kProvider(
             "Origin" to mainUrl
         )
 
-    // ===== Copy clipboard debug (ClipboardLogger) =====
+    private val posterRefHeaders: Map<String, String>
+        get() = mapOf("Referer" to "$mainUrl/")
+
     private fun copyToClipboard(label: String, text: String) {
         try {
             val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -82,17 +73,70 @@ class Phim4kProvider(
         }
     }
 
+    private fun originOf(url: String): String {
+        return try {
+            val u = URI(url)
+            val scheme = u.scheme ?: "https"
+            val host = u.host ?: return mainUrl
+            "$scheme://$host"
+        } catch (_: Exception) {
+            mainUrl
+        }
+    }
+
+    private fun resolveUrl(base: String, raw: String): String {
+        val u = raw.trim().replace("\\/", "/")
+        return when {
+            u.isBlank() -> ""
+            u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true) -> u
+            u.startsWith("//") -> "https:$u"
+            u.startsWith("/") -> "${originOf(base)}$u"
+            else -> "${originOf(base)}/$u"
+        }
+    }
+
+    private fun fixUrl(url: String): String = resolveUrl(mainUrl, url)
+
+    private fun safeEmitSub(subtitleCallback: (SubtitleFile) -> Unit, label: String, url: String) {
+        if (url.isBlank()) return
+        try {
+            subtitleCallback(SubtitleFile(label, url))
+        } catch (e: LinkageError) {
+            println("Phim4k: không gửi được phụ đề ($label): ${e.message}")
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun formatSubLabel(code: String, fallbackName: String): String {
+        val c = code.trim().lowercase()
+        val n = fallbackName.trim().lowercase()
+        return when {
+            c == "vi" || c == "vie" || c.startsWith("vi-") || n.contains("viet") || n.startsWith("vie ") -> "Vietnamese"
+            c == "en" || c == "eng" || c.startsWith("en-") || n.contains("eng") -> "English"
+            c == "th" || c == "tha" -> "Thai"
+            c == "ko" || c == "kor" -> "Korean"
+            c == "ja" || c == "jpn" -> "Japanese"
+            c == "zh" || c == "zho" || c == "chi" -> "Chinese"
+            c == "fr" || c == "fre" || c == "fra" -> "French"
+            c == "de" || c == "ger" || c == "deu" -> "German"
+            code.isNotBlank() -> code.trim()
+            fallbackName.isNotBlank() -> fallbackName.trim().take(24)
+            else -> "Subtitle"
+        }
+    }
+
     private suspend fun safeGet(
         url: String,
         referer: String = "$mainUrl/",
-        extraHeaders: Map<String, String> = emptyMap()
+        extraHeaders: Map<String, String> = emptyMap(),
+        timeoutMs: Long = 15_000L
     ): String {
         val headers = defaultHeaders + extraHeaders + mapOf("Referer" to referer)
-        return withTimeoutOrNull(15_000L) {
+        return withTimeoutOrNull(timeoutMs) {
             val first = runCatching { app.get(url, headers = headers) }.getOrNull()
             if (first != null && first.code !in 400..499 &&
                 !first.text.contains("Just a moment", ignoreCase = true) &&
-                first.text.length > 500
+                first.text.length > 200
             ) {
                 return@withTimeoutOrNull first.text
             }
@@ -102,6 +146,48 @@ class Phim4kProvider(
             second ?: first?.text ?: ""
         } ?: ""
     }
+
+    /**
+     * Kiểm tra thực tế xem URL HLS có trả HTTP 200..299 và nội dung #EXTM3U hay không.
+     * Ngăn lỗi ExoPlayer 2004 (HTTP 401/403/404) và 3003 (HTML/JSON thay vì playlist m3u8).
+     */
+    private suspend fun isPlayableHls(url: String, headers: Map<String, String>): Boolean =
+        withContext(Dispatchers.IO) {
+            if (url.isBlank() || url in JUNK_LINKS) return@withContext false
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    instanceFollowRedirects = true
+                    connectTimeout = 6_000
+                    readTimeout = 6_000
+                    setRequestProperty("User-Agent", userAgent)
+                    setRequestProperty("Accept", "*/*")
+                    setRequestProperty("Range", "bytes=0-4095")
+                    for ((k, v) in headers) {
+                        if (k.isNotBlank() && v.isNotBlank()) setRequestProperty(k, v)
+                    }
+                }
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    println("Phim4k: Bỏ qua HLS lỗi HTTP $code: ${url.take(120)}")
+                    return@withContext false
+                }
+                val buf = ByteArray(2048)
+                val n = conn.inputStream.use { it.read(buf) }
+                if (n <= 0) return@withContext false
+                val head = String(buf, 0, n, Charsets.UTF_8).trimStart('\uFEFF').trimStart()
+                val ok = head.startsWith("#EXTM3U")
+                if (!ok) {
+                    println("Phim4k: Bỏ qua phản hồi không phải #EXTM3U: ${url.take(120)}")
+                }
+                ok
+            } catch (_: Exception) {
+                false
+            } finally {
+                conn?.disconnect()
+            }
+        }
 
     private fun parseHtml(html: String): Document = Jsoup.parse(html, mainUrl)
 
@@ -114,38 +200,76 @@ class Phim4kProvider(
         "$mainUrl/phim-hot" to "Phim Hot"
     )
 
-    private fun extractPosterUrl(anchor: Element): String {
-        val img = anchor.selectFirst("img") ?: return ""
-        val raw = img.attr("data-src").ifBlank {
-            img.attr("data-original").ifBlank { img.attr("src") }
-        }
+    private fun extractPosterUrl(container: Element): String {
+        val img = container.selectFirst("a.v-thumbnail img, img") ?: return ""
+        val candidates = listOf(
+            img.attr("data-src"),
+            img.attr("data-original"),
+            img.attr("src")
+        )
+        val raw = candidates.firstOrNull {
+            it.isNotBlank() && !it.startsWith("data:image", ignoreCase = true)
+        } ?: return ""
         return fixUrl(raw)
+    }
+
+    private fun cleanCardTitle(raw: String): String {
+        return raw.replace(Regex("""\s+"""), " ").trim()
     }
 
     private fun extractMovies(html: String): List<SearchResponse> {
         val document = parseHtml(html)
-        val selectorCandidates = listOf(
-            "a[href^=/phim/]", "a[href*=/phim/]",
-            "article a.v-thumbnail", "div.movie-item a", "article.movie-item a"
-        )
-        for (selector in selectorCandidates) {
-            val anchors = document.select(selector)
-            if (anchors.isEmpty()) continue
-            val items = anchors.mapNotNull { anchor ->
-                val href = anchor.attr("href").takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                if (!href.contains("/phim/")) return@mapNotNull null
-                val title = anchor.selectFirst("h1, h2, h3, h4, .title, .name")?.text()?.trim()
-                    ?: anchor.attr("title").takeIf { it.isNotBlank() }
-                    ?: anchor.text().trim().takeIf { it.isNotBlank() }
+
+        // Ưu tiên cấu trúc chuẩn phim4k.top: div.sw-item -> h4.item-title a + a.v-thumbnail img
+        val cards = document.select("div.sw-item")
+        if (cards.isNotEmpty()) {
+            val items = cards.mapNotNull { card ->
+                val linkEl = card.selectFirst("h4.item-title a[href*=/phim/]")
+                    ?: card.selectFirst("a.v-thumbnail[href*=/phim/]")
+                    ?: card.selectFirst("a[href*=/phim/]")
                     ?: return@mapNotNull null
-                val poster = extractPosterUrl(anchor)
-                newMovieSearchResponse(title, fixUrl(href), TvType.Movie) {
-                    this.posterUrl = poster
+                val href = linkEl.attr("href").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                val title = listOf(
+                    card.selectFirst("h4.item-title a")?.text().orEmpty(),
+                    card.selectFirst("h4.item-title a")?.attr("title").orEmpty(),
+                    card.selectFirst("a.v-thumbnail img")?.attr("alt").orEmpty(),
+                    card.selectFirst("div.info a[title]")?.attr("title").orEmpty()
+                ).map(::cleanCardTitle).firstOrNull { it.isNotBlank() } ?: return@mapNotNull null
+
+                val poster = extractPosterUrl(card)
+                val fullUrl = fixUrl(href)
+                val tagsText = card.select("span.tag-small").text()
+                val isSeries = tagsText.contains("Tập ", ignoreCase = true) ||
+                    Regex("""\(\d+/\d+\)""").containsMatchIn(tagsText)
+
+                if (isSeries) {
+                    newTvSeriesSearchResponse(title, fullUrl, TvType.TvSeries) {
+                        this.posterUrl = poster.ifBlank { null }
+                        this.posterHeaders = posterRefHeaders
+                    }
+                } else {
+                    newMovieSearchResponse(title, fullUrl, TvType.Movie) {
+                        this.posterUrl = poster.ifBlank { null }
+                        this.posterHeaders = posterRefHeaders
+                    }
                 }
             }.distinctBy { it.url }
             if (items.isNotEmpty()) return items
         }
-        return emptyList()
+
+        // Fallback an toàn: không bao giờ lấy anchor.text() chứa thẻ <style> bên trong a.v-thumbnail
+        return document.select("a.v-thumbnail[href*=/phim/]").mapNotNull { anchor ->
+            val href = anchor.attr("href").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val title = listOf(
+                anchor.selectFirst("img")?.attr("alt").orEmpty(),
+                anchor.attr("title")
+            ).map(::cleanCardTitle).firstOrNull { it.isNotBlank() } ?: return@mapNotNull null
+            val poster = extractPosterUrl(anchor)
+            newMovieSearchResponse(title, fixUrl(href), TvType.Movie) {
+                this.posterUrl = poster.ifBlank { null }
+                this.posterHeaders = posterRefHeaders
+            }
+        }.distinctBy { it.url }
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
@@ -153,9 +277,10 @@ class Phim4kProvider(
             val url = "${request.data}/page/$page/"
             val html = safeGet(url)
             if (html.length < 500) return newHomePageResponse(request.name, emptyList())
-            newHomePageResponse(request.name, extractMovies(html))
+            val list = extractMovies(html)
+            newHomePageResponse(request.name, list, hasNext = list.isNotEmpty())
         } catch (e: CancellationException) {
-            newHomePageResponse(request.name, emptyList())
+            throw e
         } catch (t: Throwable) {
             println("Phim4k: getMainPage lỗi: ${t.message}")
             newHomePageResponse(request.name, emptyList())
@@ -164,8 +289,9 @@ class Phim4kProvider(
 
     override suspend fun search(query: String): List<SearchResponse> {
         return try {
-            val encoded = URLEncoder.encode(query, "UTF-8")
-            // API gợi ý tìm kiếm (theo tài liệu nghiên cứu)
+            val encoded = URLEncoder.encode(query.trim(), "UTF-8")
+
+            // 1) API gợi ý tìm kiếm trả trường "thumb" (không phải "poster")
             val apiText = safeGet("$mainUrl/api/?action=search_suggest&q=$encoded")
             val results = mutableListOf<SearchResponse>()
             runCatching {
@@ -174,381 +300,552 @@ class Phim4kProvider(
                 if (items != null) {
                     for (i in 0 until items.length()) {
                         val item = items.optJSONObject(i) ?: continue
-                        val slug = item.optString("slug").ifBlank { item.optString("url") }
-                        val title = item.optString("name").ifBlank { item.optString("title") }
-                        if (slug.isBlank() || title.isBlank()) continue
-                        val href = if (slug.startsWith("http")) slug else "$mainUrl/phim/$slug"
+                        val rawUrl = item.optString("url").ifBlank { item.optString("slug") }.trim()
+                        val title = item.optString("name").ifBlank { item.optString("title") }.trim()
+                        if (rawUrl.isBlank() || title.isBlank()) continue
+                        val href = when {
+                            rawUrl.startsWith("http") -> rawUrl
+                            rawUrl.startsWith("/") -> "$mainUrl$rawUrl"
+                            else -> "$mainUrl/phim/$rawUrl"
+                        }
+                        val poster = item.optString("thumb")
+                            .ifBlank { item.optString("poster") }
+                            .ifBlank { item.optString("image") }
+                            .trim()
+                            .let { if (it.isNotBlank()) fixUrl(it) else "" }
+                        val year = item.optInt("year", 0).takeIf { it in 1900..2100 }
                         results.add(
                             newMovieSearchResponse(title, href, TvType.Movie) {
-                                this.posterUrl = item.optString("poster").ifBlank { null }
+                                this.posterUrl = poster.ifBlank { null }
+                                this.posterHeaders = posterRefHeaders
+                                this.year = year
                             }
                         )
                     }
                 }
             }
-            if (results.isNotEmpty()) return results
+            if (results.isNotEmpty()) return results.distinctBy { it.url }
 
-            // Fallback: nếu API không trả JSON dùng được, thử trang tìm kiếm HTML (suy đoán, cần kiểm chứng)
-            val html = safeGet("$mainUrl/tim-kiem?keyword=$encoded")
+            // 2) Fallback trang tìm kiếm HTML dùng đúng tham số ?q=
+            val html = safeGet("$mainUrl/tim-kiem?q=$encoded")
             extractMovies(html)
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
             println("Phim4k: search lỗi: ${t.message}")
             emptyList()
         }
     }
 
+    private fun normalizeServerLabel(raw: String): String {
+        val clean = raw.replace(Regex("""\s+"""), " ").trim()
+        return clean.ifBlank { "Server" }
+    }
+
     // ===== load(): trang chi tiết phim /phim/{slug} =====
     override suspend fun load(url: String): LoadResponse? {
         return try {
             val html = safeGet(url)
+            if (html.isBlank()) return null
             val doc = parseHtml(html)
 
-            val title = doc.selectFirst("meta[property=og:title]")?.attr("content")?.trim()
-                ?.substringBefore(" - ")
-                ?: doc.selectFirst("h1")?.text()?.trim()
+            val title = doc.selectFirst("h1")?.text()?.trim()?.takeIf { it.isNotBlank() }
+                ?: doc.selectFirst("meta[property=og:title]")?.attr("content")?.trim()
+                    ?.substringBefore(" | ")
+                    ?.substringBefore(" - ")
+                    ?.trim()
                 ?: return null
 
             val poster = doc.selectFirst("meta[property=og:image]")?.attr("content")
+                ?.takeIf { it.isNotBlank() }
+                ?.let(::fixUrl)
             val description = doc.selectFirst("meta[property=og:description]")?.attr("content")
+                ?.trim()?.takeIf { it.isNotBlank() }
                 ?: doc.selectFirst("div.content, div.description, div.noi-dung-phim")?.text()?.trim()
-            val year = Regex("""(19|20)\d{2}""").find(doc.text())?.value?.toIntOrNull()
 
-            val isSeries = html.contains("Phim Bộ", ignoreCase = true) ||
-                    html.contains("Tập ", ignoreCase = true)
+            val bodyText = doc.body()?.text().orEmpty()
+            val year = Regex("""Năm\s*:\s*((?:19|20)\d{2})""").find(bodyText)?.groupValues?.get(1)?.toIntOrNull()
+                ?: Regex("""-((?:19|20)\d{2})(?:/)?$""").find(url)?.groupValues?.get(1)?.toIntOrNull()
 
-            // ===== Lấy danh sách link "Tập phim / Server" =====
-            val episodeLinks = doc.select("a[href*=/xem-phim/]").mapNotNull { a ->
+            // ===== Lấy danh sách link "Tập phim / Server" (loại nút "Xem Ngay" trùng lặp) =====
+            val serverEntries = doc.select("a[href*=/xem-phim/]").mapNotNull { a ->
                 val href = a.attr("href").takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                val label = a.text().trim().ifBlank { a.attr("title") }
-                fixUrl(href) to label
-            }.distinctBy { it.first }
+                val label = normalizeServerLabel(a.text().ifBlank { a.attr("title") })
+                if (label.equals("Xem Ngay", ignoreCase = true)) return@mapNotNull null
+                ServerEntry(fixUrl(href), label)
+            }.distinctBy { it.url }
 
-            if (episodeLinks.isEmpty()) {
-                println("Phim4k: load($url) → KHÔNG tìm thấy link /xem-phim/ nào, kiểm tra lại selector")
+            if (serverEntries.isEmpty()) {
+                println("Phim4k: load($url) → KHÔNG tìm thấy link /xem-phim/ nào")
                 return null
             }
 
-            // Nhóm theo số tập (nếu có) từ nhãn hiển thị, ví dụ "Tập 12" / "Tập 12 - VS1"
-            val groups = LinkedHashMap<String, MutableList<String>>()
-            for ((href, label) in episodeLinks) {
-                val epNum = Regex("""[Tt]ập\s*(\d+)""").find(label)?.groupValues?.get(1)
+            // Nhóm theo số tập (từ nhãn "Tập 12" hoặc query "tap=tap-001")
+            val groups = LinkedHashMap<String, MutableList<ServerEntry>>()
+            for (entry in serverEntries) {
+                val epFromLabel = Regex("""[Tt]ập\s*(\d+)""").find(entry.label)?.groupValues?.get(1)
+                val epFromQuery = Regex("""[?&]tap=(?:tap[-_]?)?(\d+)(?:&|$)""", RegexOption.IGNORE_CASE)
+                    .find(entry.url)?.groupValues?.get(1)
+                val epNum = (epFromLabel ?: epFromQuery)?.toIntOrNull()?.toString()
                 val key = epNum ?: "full"
-                groups.getOrPut(key) { mutableListOf() }.add(href)
+                groups.getOrPut(key) { mutableListOf() }.add(entry)
             }
 
             val episodes = groups.entries.mapIndexed { index, (key, servers) ->
                 val epNumber = key.toIntOrNull() ?: (index + 1)
-                val data = JSONArray(servers).toString()
-                newEpisode(data) {
+                val arr = JSONArray()
+                for (srv in servers) {
+                    arr.put(
+                        JSONObject().apply {
+                            put("url", srv.url)
+                            put("label", srv.label)
+                        }
+                    )
+                }
+                newEpisode(arr.toString()) {
                     this.name = if (key == "full") "Full" else "Tập $key"
                     this.episode = epNumber
                 }
             }
 
-            when {
-                !isSeries && episodes.size <= 1 -> {
-                    newMovieLoadResponse(title, url, TvType.Movie, episodes.firstOrNull()?.data ?: url) {
-                        this.posterUrl = poster
-                        this.plot = description
-                        this.year = year
-                    }
+            val typeLabel = Regex("""Loại\s*:\s*(Phim\s*Bộ|Phim\s*Lẻ)""", RegexOption.IGNORE_CASE)
+                .find(bodyText)?.groupValues?.get(1).orEmpty()
+            val isSeries = typeLabel.contains("Bộ", ignoreCase = true) ||
+                (!typeLabel.contains("Lẻ", ignoreCase = true) && episodes.size > 1)
+
+            if (!isSeries) {
+                val allArr = JSONArray()
+                for (srv in serverEntries) {
+                    allArr.put(
+                        JSONObject().apply {
+                            put("url", srv.url)
+                            put("label", srv.label)
+                        }
+                    )
                 }
-                !isSeries -> {
-                    // Phim lẻ nhưng có nhiều "nhóm" (hiếm, phòng hờ) → gộp hết server vào 1 data
-                    val allServers = episodeLinks.map { it.first }
-                    newMovieLoadResponse(title, url, TvType.Movie, JSONArray(allServers).toString()) {
-                        this.posterUrl = poster
-                        this.plot = description
-                        this.year = year
-                    }
+                newMovieLoadResponse(title, url, TvType.Movie, allArr.toString()) {
+                    this.posterUrl = poster
+                    this.posterHeaders = posterRefHeaders
+                    this.plot = description
+                    this.year = year
                 }
-                else -> {
-                    newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
-                        this.posterUrl = poster
-                        this.plot = description
-                        this.year = year
-                    }
+            } else {
+                newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
+                    this.posterUrl = poster
+                    this.posterHeaders = posterRefHeaders
+                    this.plot = description
+                    this.year = year
                 }
             }
         } catch (e: CancellationException) {
-            null
+            throw e
         } catch (t: Throwable) {
             println("Phim4k: load lỗi: ${t.message}")
             null
         }
     }
 
-    // ===== Trích xuất rx-player-data từ trang /xem-phim/... =====
     private fun extractRxPlayerData(html: String): JSONObject? {
         return try {
-            val doc = parseHtml(html)
-            val raw = doc.selectFirst("script#rx-player-data")?.html() ?: return null
+            val raw = parseHtml(html).selectFirst("script#rx-player-data")?.html() ?: return null
             JSONObject(raw)
-        } catch (t: Throwable) {
-            println("Phim4k: extractRxPlayerData lỗi: ${t.message}")
+        } catch (_: Throwable) {
             null
         }
     }
 
-    // ===== Giải quyết 1 URL /xem-phim/... thành ExtractorLink(s) =====
-    private suspend fun resolveWatchPage(
-        watchUrl: String,
-        subtitleCallback: (SubtitleFile) -> Unit,
+    private fun cleanDisplayLabel(serverLabel: String, providerHint: String): String {
+        val base = serverLabel.substringBefore(" • ").substringBefore("•").trim()
+        return when {
+            serverLabel.contains("Thuyết minh", ignoreCase = true) -> "$base Thuyết minh"
+            serverLabel.contains("Lồng tiếng", ignoreCase = true) -> "$base Lồng tiếng"
+            serverLabel.contains("Phụ đề", ignoreCase = true) -> "$base Phụ đề"
+            base.isNotBlank() && !base.equals("Server", ignoreCase = true) -> "$base ($providerHint)"
+            else -> providerHint
+        }.trim()
+    }
+
+    private suspend fun emitVerifiedHls(
+        m3u8Url: String,
+        displayName: String,
+        referer: String,
+        origin: String,
+        emittedLinks: MutableSet<String>,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val log = StringBuilder()
-        try {
-            log.appendLine("Phim4k: resolveWatchPage $watchUrl")
-            val html = safeGet(watchUrl)
-            val playerData = extractRxPlayerData(html)
+        if (m3u8Url.isBlank() || m3u8Url in JUNK_LINKS) return false
+        val headers = mapOf(
+            "Referer" to referer,
+            "Origin" to origin,
+            "User-Agent" to userAgent
+        )
+        if (!isPlayableHls(m3u8Url, headers)) return false
+        if (!emittedLinks.add(m3u8Url)) return true
+        callback(
+            newExtractorLink(
+                source = name,
+                name = "$name · $displayName",
+                url = m3u8Url,
+                type = ExtractorLinkType.M3U8
+            ) {
+                this.referer = referer
+                this.headers = headers
+            }
+        )
+        return true
+    }
 
-            val directM3u8 = playerData?.optString("m3u8")?.takeIf { it.isNotBlank() }
-            val embed = playerData?.optString("embed")?.takeIf { it.isNotBlank() }
+    private suspend fun resolveWatchPage(
+        entry: ServerEntry,
+        emittedLinks: MutableSet<String>,
+        emittedSubs: MutableSet<String>,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+        allowWebView: Boolean
+    ): Boolean {
+        return try {
+            val html = safeGet(entry.url, timeoutMs = 12_000L)
+            if (html.isBlank()) return false
+            val playerData = extractRxPlayerData(html)
+            val directM3u8 = playerData?.optString("m3u8")?.trim()?.takeIf { it.isNotBlank() }?.let(::fixUrl)
+            val embed = playerData?.optString("embed")?.trim()?.takeIf { it.isNotBlank() }?.let(::fixUrl)
 
             var found = false
-
-            // 1) Link m3u8 trực tiếp nhúng sẵn trong trang
             if (directM3u8 != null && directM3u8 !in JUNK_LINKS) {
-                callback(
-                    newExtractorLink(
-                        source = name,
-                        name = name,
-                        url = directM3u8,
-                        type = ExtractorLinkType.M3U8
-                    ) {
-                        this.referer = "$mainUrl/"
-                        this.headers = mapOf("Referer" to "$mainUrl/", "User-Agent" to userAgent)
-                    }
+                val ok = emitVerifiedHls(
+                    directM3u8,
+                    cleanDisplayLabel(entry.label, "Direct"),
+                    referer = "$mainUrl/",
+                    origin = mainUrl,
+                    emittedLinks = emittedLinks,
+                    callback = callback
                 )
-                found = true
-                log.appendLine("✅ m3u8 trực tiếp: $directM3u8")
+                if (ok) found = true
             }
 
-            if (embed != null) {
-                found = resolveEmbed(embed, watchUrl, subtitleCallback, callback, log) || found
+            if (!found && embed != null) {
+                found = resolveEmbed(
+                    embed = embed,
+                    serverLabel = entry.label,
+                    emittedLinks = emittedLinks,
+                    emittedSubs = emittedSubs,
+                    subtitleCallback = subtitleCallback,
+                    callback = callback,
+                    allowWebView = allowWebView
+                )
             }
-
-            if (!found) log.appendLine("❌ Không lấy được link nào từ $watchUrl")
-            return found
+            found
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
-            log.appendLine("lỗi resolveWatchPage: ${t.message}")
-            return false
-        } finally {
-            println(log.toString())
+            println("Phim4k: lỗi resolveWatchPage(${entry.url}): ${t.message}")
+            false
         }
     }
 
-    // ===== Giải quyết embed theo từng domain đã biết =====
     private suspend fun resolveEmbed(
         embed: String,
-        watchUrl: String,
+        serverLabel: String,
+        emittedLinks: MutableSet<String>,
+        emittedSubs: MutableSet<String>,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
-        log: StringBuilder
+        allowWebView: Boolean
     ): Boolean {
-        try {
+        val embedOrigin = originOf(embed)
+        return try {
             when {
-                // ---- playembed.vip: JSON render sẵn trong HTML, không cần JS ----
-                embed.contains("playembed.vip") -> {
-                    val html = safeGet(embed, referer = "$mainUrl/")
-                    val m3u8 = Regex(""""initialM3u8"\s*:\s*"([^"]+)"""").find(html)
-                        ?.groupValues?.get(1)?.replace("\\/", "/")
-                    if (!m3u8.isNullOrBlank() && m3u8 !in JUNK_LINKS) {
-                        callback(
-                            newExtractorLink(
-                                source = name, name = "$name (Playembed)",
-                                url = m3u8, type = ExtractorLinkType.M3U8
-                            ) {
-                                this.referer = embed
-                                this.headers = mapOf("Referer" to embed, "User-Agent" to userAgent)
-                            }
-                        )
-                        log.appendLine("✅ playembed.vip m3u8: $m3u8")
+                // ---- streamvsmov.com: trả master.m3u8 + phụ đề .vtt trực tiếp ----
+                embed.contains("streamvsmov.com", ignoreCase = true) -> {
+                    val html = safeGet(embed, referer = "$mainUrl/", timeoutMs = 12_000L)
+                    if (html.isBlank()) return false
 
-                        // Phụ đề (nếu có initialSubtitles)
-                        Regex(""""initialSubtitles"\s*:\s*(\[[^\]]*\])""").find(html)?.groupValues?.get(1)
-                            ?.let { arrText ->
+                    val uuid = Regex("""videoHash\s*=\s*"([^"]+)"""").find(html)?.groupValues?.get(1)
+                        ?: Regex("""/video/([a-zA-Z0-9\-]+)""").find(embed)?.groupValues?.get(1)
+                    val enableSigned = Regex("""enableSignedUrl\s*[:=]\s*true""").containsMatchIn(html)
+                    val signedUrl = if (enableSigned) {
+                        Regex("""signedMasterUrl["']?\s*[:=]\s*["']([^"']+)""").find(html)?.groupValues?.get(1)
+                            ?.let { resolveUrl(embed, it) }
+                    } else null
+
+                    val masterUrl = signedUrl?.takeIf { it.isNotBlank() }
+                        ?: uuid?.let { "$embedOrigin/stream/$it/master.m3u8" }
+                        ?: return false
+
+                    val ok = emitVerifiedHls(
+                        masterUrl,
+                        cleanDisplayLabel(serverLabel, "StreamVSMOV"),
+                        referer = embed,
+                        origin = embedOrigin,
+                        emittedLinks = emittedLinks,
+                        callback = callback
+                    )
+
+                    if (ok) {
+                        Regex("""subtitles\s*:\s*(\[[^\]]*\])""").find(html)?.groupValues?.get(1)?.let { arrText ->
+                            runCatching {
+                                val arr = JSONArray(arrText)
+                                for (i in 0 until arr.length()) {
+                                    val sub = arr.optJSONObject(i) ?: continue
+                                    val rawSub = sub.optString("url").takeIf { it.isNotBlank() } ?: continue
+                                    val fullSub = resolveUrl(embed, rawSub)
+                                    if (emittedSubs.add(fullSub)) {
+                                        val lbl = formatSubLabel(sub.optString("code"), sub.optString("name"))
+                                        safeEmitSub(subtitleCallback, lbl, fullSub)
+                                    }
+                                }
+                            }
+                        }
+                        return true
+                    }
+                    if (allowWebView) sniffWithWebView(embed, serverLabel, embed, embedOrigin, emittedLinks, callback) else false
+                }
+
+                // ---- watch.asiastream.cc: sniff("slug","uid","md5",...) -> master.txt (HLS) ----
+                embed.contains("asiastream.cc", ignoreCase = true) -> {
+                    val html = safeGet(embed, referer = "$mainUrl/", timeoutMs = 12_000L)
+                    val sniffMatch = Regex("""sniff\s*\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"""")
+                        .find(html)
+                    if (sniffMatch != null) {
+                        val uid = sniffMatch.groupValues[2]
+                        val md5 = sniffMatch.groupValues[3]
+                        val candidates = listOf(
+                            "$embedOrigin/m3u8/$uid/$md5/master.txt?s=1&cache=1",
+                            "$embedOrigin/m3u8/$uid/$md5/master.m3u8?s=1&cache=1"
+                        )
+                        for (master in candidates) {
+                            if (emitVerifiedHls(
+                                    master,
+                                    cleanDisplayLabel(serverLabel, "AsiaStream"),
+                                    referer = embed,
+                                    origin = embedOrigin,
+                                    emittedLinks = emittedLinks,
+                                    callback = callback
+                                )
+                            ) {
+                                return true
+                            }
+                        }
+                    }
+                    if (allowWebView) {
+                        sniffWithWebView(
+                            embedUrl = embed,
+                            serverLabel = serverLabel,
+                            referer = embed,
+                            origin = embedOrigin,
+                            emittedLinks = emittedLinks,
+                            callback = callback,
+                            regex = Regex("""master\.(m3u8|txt)""")
+                        )
+                    } else false
+                }
+
+                // ---- playembed.vip: hỗ trợ JSON thường & escape trong Next.js ----
+                embed.contains("playembed.vip", ignoreCase = true) -> {
+                    val html = safeGet(embed, referer = "$mainUrl/", timeoutMs = 12_000L)
+                    val m3u8 = Regex("""\\?"initialM3u8\\?"\s*:\s*\\?"([^"\\]+(?:\\.[^"\\]*)*)""")
+                        .find(html)?.groupValues?.get(1)
+                        ?.replace("\\/", "/")
+                        ?.replace("\\u0026", "&")
+                    if (!m3u8.isNullOrBlank() && m3u8 !in JUNK_LINKS) {
+                        val ok = emitVerifiedHls(
+                            m3u8,
+                            cleanDisplayLabel(serverLabel, "Playembed"),
+                            referer = embed,
+                            origin = embedOrigin,
+                            emittedLinks = emittedLinks,
+                            callback = callback
+                        )
+                        if (ok) {
+                            val subMatch = Regex("""\\?"initialSubtitles\\?"\s*:\s*(\[[^\]]*\])""").find(html)?.groupValues?.get(1)
+                            subMatch?.replace("\\\"", "\"")?.replace("\\/", "/")?.let { arrText ->
                                 runCatching {
                                     val arr = JSONArray(arrText)
                                     for (i in 0 until arr.length()) {
                                         val sub = arr.optJSONObject(i) ?: continue
-                                        val lang = sub.optString("lang").ifBlank { "Unknown" }
-                                        val subUrl = sub.optString("url").takeIf { it.isNotBlank() } ?: continue
-                                        subtitleCallback(SubtitleFile(lang, subUrl))
+                                        val subUrl = sub.optString("url").takeIf { it.isNotBlank() }?.let { resolveUrl(embed, it) } ?: continue
+                                        if (emittedSubs.add(subUrl)) {
+                                            val lbl = formatSubLabel(sub.optString("lang"), sub.optString("label"))
+                                            safeEmitSub(subtitleCallback, lbl, subUrl)
+                                        }
                                     }
                                 }
                             }
-                        return true
-                    }
-                    log.appendLine("❌ playembed.vip: không tìm thấy initialM3u8")
-                    return false
-                }
-
-                // ---- player.phimapi.com: m3u8 thật nằm ngay trong query param ?url= ----
-                embed.contains("player.phimapi.com") -> {
-                    val m3u8 = Regex("""[?&]url=([^&]+)""").find(embed)?.groupValues?.get(1)
-                        ?.let { java.net.URLDecoder.decode(it, "UTF-8") }
-                    if (!m3u8.isNullOrBlank() && m3u8 !in JUNK_LINKS) {
-                        // Thử fetch trực tiếp trước (có thể bị 401 theo tài liệu nghiên cứu)
-                        val testHeaders = mapOf(
-                            "Referer" to embed,
-                            "Origin" to "https://player.phimapi.com",
-                            "User-Agent" to userAgent
-                        )
-                        val testCode = runCatching { app.get(m3u8, headers = testHeaders).code }.getOrNull()
-                        if (testCode != null && testCode < 400) {
-                            callback(
-                                newExtractorLink(
-                                    source = name, name = "$name (PhimAPI)",
-                                    url = m3u8, type = ExtractorLinkType.M3U8
-                                ) {
-                                    this.referer = embed
-                                    this.headers = testHeaders
-                                }
-                            )
-                            log.appendLine("✅ player.phimapi.com m3u8 (fetch trực tiếp OK): $m3u8")
                             return true
                         }
-                        log.appendLine("⚠️ player.phimapi.com m3u8 fetch trực tiếp lỗi ($testCode) → thử WebViewResolver")
-                        return sniffWithWebView(embed, embed, callback, log)
                     }
-                    return false
+                    if (allowWebView) sniffWithWebView(embed, serverLabel, embed, embedOrigin, emittedLinks, callback) else false
                 }
 
-                // ---- watch.asiastream.cc: bắt buộc đúng Referer, cần JS để lộ master.m3u8/master.txt ----
-                embed.contains("asiastream.cc") -> {
-                    return sniffWithWebView(
-                        embed, embed, callback, log,
-                        regex = Regex("""master\.(m3u8|txt)"""),
-                        extraHeaders = mapOf("Referer" to embed)
-                    )
+                // ---- player.phimapi.com: chỉ phát khi m3u8 thật sự sống (tránh lỗi 2004/3003) ----
+                embed.contains("player.phimapi.com", ignoreCase = true) -> {
+                    val m3u8 = Regex("""[?&]url=([^&]+)""").find(embed)?.groupValues?.get(1)
+                        ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
+                    if (!m3u8.isNullOrBlank() && m3u8 !in JUNK_LINKS) {
+                        if (emitVerifiedHls(
+                                m3u8,
+                                cleanDisplayLabel(serverLabel, "PhimAPI"),
+                                referer = embed,
+                                origin = embedOrigin,
+                                emittedLinks = emittedLinks,
+                                callback = callback
+                            )
+                        ) return true
+                        if (emitVerifiedHls(
+                                m3u8,
+                                cleanDisplayLabel(serverLabel, "PhimAPI"),
+                                referer = "$mainUrl/",
+                                origin = mainUrl,
+                                emittedLinks = emittedLinks,
+                                callback = callback
+                            )
+                        ) return true
+                    }
+                    false
                 }
 
-                // ---- embed2.streamc.xyz: cùng họ site mã hoá AES-GCM đã phân tích trước,
-                //      WebViewResolver có thể không sniff được — best-effort ----
-                embed.contains("streamc.xyz") -> {
-                    log.appendLine("⚠️ streamc.xyz: site có cơ chế chống truy cập trực tiếp mạnh, thử best-effort")
-                    return sniffWithWebView(embed, embed, callback, log)
-                }
-
-                // ---- vidsrc.sh và các domain lạ khác: thử extractor có sẵn của CloudStream trước ----
+                // ---- Các embed khác (vidsrc.sh, relative kp_play, ...) ----
                 else -> {
-                    val okViaBuiltin = runCatching {
+                    val okBuiltin = runCatching {
                         loadExtractor(embed, "$mainUrl/", subtitleCallback, callback)
                     }.getOrDefault(false)
-                    if (okViaBuiltin) {
-                        log.appendLine("✅ giải quyết được qua loadExtractor() có sẵn: $embed")
-                        return true
-                    }
-                    log.appendLine("⚠️ loadExtractor() không nhận domain này → thử WebViewResolver: $embed")
-                    return sniffWithWebView(embed, embed, callback, log)
+                    if (okBuiltin) return true
+                    if (allowWebView) {
+                        sniffWithWebView(embed, serverLabel, embed, embedOrigin, emittedLinks, callback)
+                    } else false
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
-            log.appendLine("lỗi resolveEmbed($embed): ${t.message}")
-            return false
+            println("Phim4k: lỗi resolveEmbed($embed): ${t.message}")
+            false
         }
     }
 
-    // ===== Fallback chung: sniff .m3u8/.mp4 qua WebViewResolver =====
     private suspend fun sniffWithWebView(
         embedUrl: String,
+        serverLabel: String,
         referer: String,
+        origin: String,
+        emittedLinks: MutableSet<String>,
         callback: (ExtractorLink) -> Unit,
-        log: StringBuilder,
-        regex: Regex = Regex("""\.m3u8|\.mp4"""),
-        extraHeaders: Map<String, String> = emptyMap()
+        regex: Regex = Regex("""(\.m3u8|master\.txt|\.mp4)""")
     ): Boolean {
         return try {
             val resolver = WebViewResolver(regex)
             val response = app.get(
                 embedUrl,
                 referer = referer,
-                headers = mapOf("User-Agent" to userAgent) + extraHeaders,
+                headers = mapOf("User-Agent" to userAgent, "Referer" to referer, "Origin" to origin),
                 interceptor = resolver,
-                timeout = 25_000
+                timeout = 18_000
             )
             val videoUrl = response.url
-            if (videoUrl.isNotBlank() && videoUrl != embedUrl && videoUrl !in JUNK_LINKS) {
+            if (videoUrl.isBlank() || videoUrl == embedUrl || videoUrl in JUNK_LINKS) return false
+
+            val isHls = videoUrl.contains(".m3u8", ignoreCase = true) ||
+                videoUrl.contains("master.txt", ignoreCase = true) ||
+                videoUrl.contains("/m3u8/", ignoreCase = true)
+
+            if (isHls) {
+                emitVerifiedHls(
+                    videoUrl,
+                    cleanDisplayLabel(serverLabel, "Web"),
+                    referer = referer,
+                    origin = origin,
+                    emittedLinks = emittedLinks,
+                    callback = callback
+                )
+            } else {
+                if (!emittedLinks.add(videoUrl)) return true
                 callback(
                     newExtractorLink(
-                        source = name, name = name,
+                        source = name,
+                        name = "$name · ${cleanDisplayLabel(serverLabel, "Web")}",
                         url = videoUrl,
-                        type = if (videoUrl.contains(".m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+                        type = ExtractorLinkType.VIDEO
                     ) {
                         this.referer = referer
-                        this.headers = mapOf("Referer" to referer, "User-Agent" to userAgent) + extraHeaders
+                        this.headers = mapOf("Referer" to referer, "Origin" to origin, "User-Agent" to userAgent)
                     }
                 )
-                log.appendLine("✅ WebViewResolver sniff OK: $videoUrl")
                 true
-            } else {
-                log.appendLine("❌ WebViewResolver không sniff được gì mới cho $embedUrl")
-                false
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
-            log.appendLine("WebViewResolver lỗi: ${t.message}")
+            println("Phim4k: WebViewResolver lỗi: ${t.message}")
             false
         }
     }
 
-    // ===== loadLinks(): data là JSON array các URL /xem-phim/... (server) của 1 tập =====
+    private fun parseServerEntries(data: String): List<ServerEntry> {
+        val out = mutableListOf<ServerEntry>()
+        try {
+            val arr = JSONArray(data)
+            for (i in 0 until arr.length()) {
+                val item = arr.opt(i)
+                when (item) {
+                    is JSONObject -> {
+                        val u = item.optString("url").trim()
+                        val lbl = item.optString("label").trim().ifBlank { "SV${i + 1}" }
+                        if (u.isNotBlank()) out.add(ServerEntry(fixUrl(u), lbl))
+                    }
+                    is String -> {
+                        if (item.isNotBlank()) out.add(ServerEntry(fixUrl(item), "SV${i + 1}"))
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            if (data.contains("/xem-phim/")) {
+                out.add(ServerEntry(fixUrl(data), "Server"))
+            }
+        }
+        return out.distinctBy { it.url }
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val debugLog = StringBuilder()
-        fun log(msg: String) {
-            println("Phim4k: $msg")
-            debugLog.appendLine(msg)
+        val entries = parseServerEntries(data)
+        if (entries.isEmpty()) {
+            copyToClipboard("Phim4k Debug", "Không có URL /xem-phim/ hợp lệ trong data = $data")
+            return false
         }
 
-        return try {
-            log("=== loadLinks BẮT ĐẦU ===")
-            log("data = $data")
+        val emittedLinks = Collections.synchronizedSet(HashSet<String>())
+        val emittedSubs = Collections.synchronizedSet(HashSet<String>())
+        val sem = Semaphore(4)
 
-            val watchUrls: List<String> = try {
-                val arr = JSONArray(data)
-                (0 until arr.length()).map { arr.getString(it) }
-            } catch (t: Throwable) {
-                // data không phải JSON array → coi như 1 URL đơn (hoặc trang /phim/ gốc, fallback)
-                if (data.contains("/xem-phim/")) listOf(data) else emptyList()
-            }
-
-            if (watchUrls.isEmpty()) {
-                log("❌ Không có URL /xem-phim/ hợp lệ trong data")
-                copyToClipboard("Phim4k Debug", debugLog.toString())
-                return false
-            }
-
-            var anySuccess = false
-            for (watchUrl in watchUrls) {
-                val ok = resolveWatchPage(watchUrl, subtitleCallback, callback)
-                anySuccess = anySuccess || ok
-            }
-
-            log(if (anySuccess) "✅ HOÀN TẤT: ít nhất 1 server trả được link" else "❌ KHÔNG SERVER NÀO TRẢ ĐƯỢC LINK")
-            copyToClipboard("Phim4k Debug", debugLog.toString())
-            anySuccess
-        } catch (e: CancellationException) {
-            log("bị hủy")
-            copyToClipboard("Phim4k Debug", debugLog.toString())
-            false
-        } catch (t: Throwable) {
-            log("lỗi: ${t.message}")
-            copyToClipboard("Phim4k Debug", debugLog.toString())
-            false
+        // Bước 1: Giải quyết nhanh song song tất cả server trực tiếp (không mở WebView)
+        val fastOk = coroutineScope {
+            entries.map { entry ->
+                async(Dispatchers.IO) {
+                    sem.withPermit {
+                        resolveWatchPage(entry, emittedLinks, emittedSubs, subtitleCallback, callback, allowWebView = false)
+                    }
+                }
+            }.awaitAll()
         }
-    }
 
-    private fun fixUrl(url: String): String {
-        return when {
-            url.startsWith("http") -> url
-            url.startsWith("//") -> "https:$url"
-            url.startsWith("/") -> "$mainUrl$url"
-            else -> "$mainUrl/$url"
+        var anySuccess = fastOk.any { it }
+
+        // Bước 2: Nếu chưa có link nào sống mới fallback sang WebViewResolver (tối đa 3 server)
+        if (!anySuccess) {
+            for (entry in entries.take(3)) {
+                val ok = resolveWatchPage(entry, emittedLinks, emittedSubs, subtitleCallback, callback, allowWebView = true)
+                if (ok) {
+                    anySuccess = true
+                    break
+                }
+            }
         }
+
+        println("Phim4k: loadLinks xong -> ${emittedLinks.size} link sống, ${emittedSubs.size} phụ đề")
+        return anySuccess
     }
 }
