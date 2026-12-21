@@ -34,7 +34,7 @@ class Phim4kProvider(
 
     override var mainUrl = "https://phim4k.top"
     override var name = "Phim4k"
-    override val lang = "vi"
+    override var lang = "vi"
     override val hasMainPage = true
     override val hasDownloadSupport = true
     override val usesWebView = true
