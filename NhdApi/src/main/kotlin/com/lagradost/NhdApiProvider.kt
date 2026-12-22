@@ -144,7 +144,6 @@ class NhdApiProvider : MainAPI() {
             val backdrop = root.path("backdrop_path").asText("").takeIf { it.isNotBlank() }?.let { "https://image.tmdb.org/t/p/w780$it" }
             val year = root.path("release_date").asText("").ifBlank { root.path("first_air_date").asText("") }.take(4).toIntOrNull()
             val imdbId = root.path("external_ids").path("imdb_id").asText("").takeIf { it.startsWith("tt") }
-            val rating = (root.path("vote_average").asDouble(0.0) * 1000).toInt()
 
             NhdApiLogger.stage("LOAD_VIDEO", "type=$kind tmdb=${target.id} imdb=$imdbId title=$title")
 
@@ -171,7 +170,6 @@ class NhdApiProvider : MainAPI() {
                     this.backgroundPosterUrl = backdrop
                     this.plot = plot
                     this.year = year
-                    this.rating = rating
                     addImdbId(imdbId)
                 }
             }
@@ -181,7 +179,6 @@ class NhdApiProvider : MainAPI() {
                 this.backgroundPosterUrl = backdrop
                 this.plot = plot
                 this.year = year
-                this.rating = rating
                 addImdbId(imdbId)
             }
         } catch (e: CancellationException) {
