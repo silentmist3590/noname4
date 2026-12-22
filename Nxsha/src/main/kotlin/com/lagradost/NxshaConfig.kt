@@ -4,8 +4,8 @@ import java.net.URLEncoder
 
 object NxshaConfig {
     // ===== ĐIỀN API KEY CỦA BẠN VÀO ĐÂY =====
-    const val OPENSUBTITLES_API_KEY = "YOUR_OPENSUBTITLES_API_KEY"
-    const val SUBDL_API_KEY = "YOUR_SUBDL_API_KEY"
+    const val OPENSUBTITLES_API_KEY = "OHFlEutMFovpvfcNEgdZ34pPIB2IptP6"
+    const val SUBDL_API_KEY = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"
     const val OPENSUBTITLES_USER_AGENT = "Noname4-CloudStream/2.0"
 
     // ===== CẤU HÌNH DỰ PHÒNG PASSPHRASE (TÙY CHỌN) =====
