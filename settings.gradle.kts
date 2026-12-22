@@ -7,6 +7,7 @@ include(":BiluTVHD")
 include(":VidRift")
 include(":Nxsha")
 include(":Phim4ktop")
+include(":NhdApi")
 
 pluginManagement {
     repositories {
