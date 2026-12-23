@@ -1,6 +1,7 @@
 package com.lagradost
 
 import android.content.Context
+import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.utils.ExtractorApi
@@ -9,11 +10,21 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.getQualityFromName
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.Request
+import java.io.BufferedReader
+import java.io.InputStreamReader
 import java.net.URI
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.TimeUnit
 
 /**
  * Extractor đa server cho nhdapi.com tương thích repo silentmist3590/noname4:
- * - Sử dụng appContext từ NhdApiPlugin để chạy WebView fallback khi cần.
+ * - Gọi trực tiếp NHD Stream API (Server-Sent Events) tại /stream/movie & /stream/tv kèm header x-vyla-key.
+ * - Hỗ trợ Progressive boot: phát link H.264 trước, hoãn HEVC trên Android TV 7 (1GB RAM).
+ * - Fallback HTML/JS/Packer/AES cho domain mirror tĩnh hoặc iframe.
  * - Phát hiện HLS, M3U8, MP4, MPD, TS và file đổi đuôi (.png/.jpg/.webp/.txt).
  */
 class NhdApiExtractor : ExtractorApi() {
@@ -21,9 +32,258 @@ class NhdApiExtractor : ExtractorApi() {
     override val mainUrl = "https://nhdapi.com"
     override val requiresReferer = true
 
+    private val mapper = jacksonObjectMapper()
+
+    data class SseResult(val foundAny: Boolean, val apiKeyRequired: Boolean)
+
+    private data class SseEntry(
+        val url: String,
+        val quality: String,
+        val type: String,
+        val isM3u8: Boolean?,
+        val lang: String
+    )
+
     companion object {
         @Volatile
         var appContext: Context? = null
+    }
+
+    suspend fun resolveViaSseStream(
+        tmdbId: String,
+        isTv: Boolean,
+        season: Int?,
+        episode: Int?,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): SseResult = withContext(Dispatchers.IO) {
+        val base = PluginPrefs.baseUrl.trimEnd('/')
+        val sseUrl = NhdApiConfig.streamApiUrl(tmdbId, isTv, season, episode)
+        val playerRef = NhdApiConfig.playerRefererUrl(tmdbId, isTv, season, episode)
+        val subKey = PluginPrefs.nhdSubscriberKey.trim()
+
+        val sseClient = CloudflareHelper.safeClient.newBuilder()
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build()
+
+        // Gửi đầy đủ Sec-Fetch same-origin headers để truy cập SSE /stream/* không cần API key như trình duyệt
+        val rb = Request.Builder()
+            .url(sseUrl)
+            .get()
+            .header("Accept", "text/event-stream")
+            .header("Cache-Control", "no-cache")
+            .header("User-Agent", CloudflareHelper.defaultUserAgent)
+            .header("Referer", playerRef)
+            .header("Origin", CloudflareHelper.normalizeOrigin(base).ifBlank { base })
+            .header("Sec-Fetch-Dest", "empty")
+            .header("Sec-Fetch-Mode", "cors")
+            .header("Sec-Fetch-Site", "same-origin")
+
+        if (subKey.isNotBlank()) {
+            rb.header("x-vyla-key", subKey)
+        }
+
+        val token = PluginPrefs.customTokenHeader.trim()
+        if (token.isNotBlank() && token.contains(":")) {
+            val idx = token.indexOf(":")
+            rb.header(token.substring(0, idx).trim(), token.substring(idx + 1).trim())
+        }
+
+        var foundAny = false
+        var apiKeyRequired = false
+        var sourceIndex = 0
+        var nonHevcCount = 0
+        var streamDone = false
+        val startedAt = System.currentTimeMillis()
+        val maxWaitMs = minOf(NhdApiConfig.SNIFF_TIMEOUT_MS, 20_000L)
+        val seenUrls = HashSet<String>()
+        val deferredHevc = ArrayList<ExtractorLink>()
+
+        try {
+            sseClient.newCall(rb.build()).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val errBody = resp.body?.string().orEmpty().take(500)
+                    val errJson = runCatching { mapper.readTree(errBody) }.getOrNull()
+                    val codeTag = errJson?.path("code")?.asText("").orEmpty()
+                    val errMsg = errJson?.path("error")?.asText("").orEmpty().ifBlank { errBody.ifBlank { "HTTP ${resp.code}" } }
+                    if (codeTag == "api-key-required" || resp.code == 401) {
+                        apiKeyRequired = true
+                        NhdApiLogger.reportError(
+                            "LOAD_LINK",
+                            "NHDAPI yêu cầu x-vyla-key (VYLA-AF-XXXX-XXXX). Hãy nhập trong Cài đặt plugin hoặc NhdApiConfig.NHD_SUBSCRIBER_KEY. ($errMsg)"
+                        )
+                    } else {
+                        NhdApiLogger.stage("LOAD_LINK", "SSE HTTP ${resp.code}: $errMsg url=$sseUrl")
+                    }
+                    return@withContext SseResult(false, apiKeyRequired)
+                }
+
+                val body = resp.body ?: return@withContext SseResult(false, false)
+                NhdApiLogger.stage("LOAD_LINK", "SSE connected HTTP ${resp.code} url=$sseUrl")
+
+                BufferedReader(InputStreamReader(body.byteStream(), StandardCharsets.UTF_8)).use { reader ->
+                    val dataBuf = StringBuilder()
+
+                    while (true) {
+                        val line = reader.readLine()
+                        if (line != null && line.isNotEmpty()) {
+                            if (line.startsWith("data:")) {
+                                if (dataBuf.isNotEmpty()) dataBuf.append('\n')
+                                dataBuf.append(line.substring(5).trimStart())
+                            }
+                            continue
+                        }
+
+                        if (dataBuf.isNotEmpty()) {
+                            val payload = dataBuf.toString().trim()
+                            dataBuf.setLength(0)
+                            val event = if (payload.isNotEmpty()) runCatching { mapper.readTree(payload) }.getOrNull() else null
+                            if (event != null) when (event.path("type").asText("")) {
+                                "meta" -> {
+                                    val subs = event.path("subtitles")
+                                    if (subs.isArray) {
+                                        var subIdx = 0
+                                        for (t in subs) {
+                                            val subUrl = t.path("file").asText("").ifBlank { t.path("url").asText("") }.trim()
+                                            if (subUrl.isBlank()) continue
+                                            subIdx++
+                                            val label = t.path("label").asText("").ifBlank { t.path("lang").asText("Server #$subIdx") }
+                                            subtitleCallback(newSubtitleFile(label, subUrl))
+                                        }
+                                        if (subIdx > 0) NhdApiLogger.stage("SUBTITLE", "NHD SSE meta trả $subIdx phụ đề server")
+                                    }
+                                }
+                                "source" -> {
+                                    val raw = event.path("source")
+                                    if (!raw.isMissingNode && raw.isObject) {
+                                        val providerLabel = raw.path("label").asText("").ifBlank { raw.path("source").asText("NHD Server") }
+                                        val isHevc = raw.path("hevc").asBoolean(false)
+                                        val langTag = raw.path("language").asText("").trim()
+                                        val rawType = raw.path("type").asText("")
+                                        val rawIsM3u8 = if (raw.has("isM3U8")) raw.path("isM3U8").asBoolean(false) else null
+
+                                        val rawHeaders = LinkedHashMap<String, String>()
+                                        val hdrNode = raw.path("headers")
+                                        if (hdrNode.isObject) {
+                                            val fields = hdrNode.fields()
+                                            while (fields.hasNext()) {
+                                                val e = fields.next()
+                                                val v = e.value.asText("").trim()
+                                                if (v.isNotBlank()) rawHeaders[e.key] = v
+                                            }
+                                        }
+
+                                        val entries = ArrayList<SseEntry>()
+                                        fun normalizeStreamUrl(u: String): String? {
+                                            val t = u.trim()
+                                            return when {
+                                                t.startsWith("http") -> t
+                                                t.startsWith("/") -> "$base$t"
+                                                else -> null
+                                            }
+                                        }
+                                        normalizeStreamUrl(raw.path("url").asText(""))?.let {
+                                            entries.add(SseEntry(it, raw.path("quality").asText(""), rawType, rawIsM3u8, langTag))
+                                        }
+                                        val allUrls = raw.path("allUrls")
+                                        if (allUrls.isArray) {
+                                            for (u in allUrls) {
+                                                val uUrl = normalizeStreamUrl(u.path("url").asText("")) ?: continue
+                                                val uIsM3u8 = if (u.has("isM3U8")) u.path("isM3U8").asBoolean(false) else rawIsM3u8
+                                                entries.add(SseEntry(
+                                                    uUrl,
+                                                    u.path("quality").asText("").ifBlank { raw.path("quality").asText("") },
+                                                    u.path("type").asText("").ifBlank { rawType },
+                                                    uIsM3u8,
+                                                    u.path("language").asText("").ifBlank { langTag }
+                                                ))
+                                            }
+                                        }
+
+                                        for (entry in entries) {
+                                            if (!seenUrls.add(entry.url)) continue
+                                            sourceIndex++
+                                            val declared = entry.type.lowercase()
+                                            val disguised = NhdApiLocalProxy.isDisguisedUrl(entry.url)
+                                            val lowerUrl = entry.url.lowercase()
+                                            val linkType = when {
+                                                declared == "dash" || lowerUrl.contains(".mpd") -> ExtractorLinkType.DASH
+                                                disguised -> ExtractorLinkType.M3U8
+                                                declared == "mp4" || declared == "file" || declared == "progressive" ->
+                                                    if (lowerUrl.contains(".m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+                                                declared.contains("hls") || declared.contains("m3u8") || declared.contains("mpegurl") || entry.isM3u8 == true || lowerUrl.contains(".m3u8") ->
+                                                    ExtractorLinkType.M3U8
+                                                else -> NhdApiLocalProxy.detectLinkType(entry.url)
+                                            }
+
+                                            val mergedHeaders = CloudflareHelper.buildHeaders(playerRef, entry.url, rawHeaders)
+                                                .filterKeys { !it.equals("Accept", ignoreCase = true) }
+                                            val finalUrl = if (disguised) {
+                                                NhdApiLocalProxy.wrapUrl(entry.url, mergedHeaders, "application/vnd.apple.mpegurl")
+                                            } else {
+                                                entry.url
+                                            }
+                                            val hostTag = runCatching { URI(entry.url).host?.substringBefore(".")?.uppercase() }.getOrNull() ?: "CDN"
+                                            val extTag = when {
+                                                disguised -> "Proxy"
+                                                linkType == ExtractorLinkType.M3U8 -> "HLS"
+                                                linkType == ExtractorLinkType.DASH -> "DASH"
+                                                else -> "MP4"
+                                            }
+                                            val qVal = guessQuality(entry.quality.ifBlank { entry.url })
+                                            val qLabel = entry.quality.ifBlank { qualityLabel(qVal) }
+                                            val hevcTag = if (isHevc) " HEVC" else ""
+                                            val langSuffix = if (entry.lang.isNotBlank()) " (${entry.lang})" else ""
+                                            val displayName = "$providerLabel [$hostTag · $extTag] $qLabel$hevcTag$langSuffix"
+
+                                            val link = newExtractorLink(
+                                                source = providerLabel,
+                                                name = displayName,
+                                                url = finalUrl,
+                                                type = linkType
+                                            ) {
+                                                this.referer = mergedHeaders["Referer"] ?: playerRef
+                                                this.headers = mergedHeaders
+                                                this.quality = qVal
+                                            }
+
+                                            if (PluginPrefs.lowRamTvMode && (isHevc || qVal >= Qualities.P2160.value)) {
+                                                deferredHevc.add(link)
+                                            } else {
+                                                nonHevcCount++
+                                                foundAny = true
+                                                callback(link)
+                                            }
+                                            NhdApiLogger.stage("LOAD_LINK", "SSE Server #$sourceIndex: $displayName")
+                                        }
+                                    }
+                                }
+                                "done" -> {
+                                    streamDone = true
+                                    val total = event.path("total").asInt(sourceIndex)
+                                    NhdApiLogger.stage("LOAD_LINK", "SSE done total=$total emitted=$sourceIndex")
+                                }
+                            }
+                        }
+
+                        val elapsed = System.currentTimeMillis() - startedAt
+                        if (line == null || streamDone || elapsed >= maxWaitMs || (nonHevcCount >= 12 && elapsed >= 6_000L)) break
+                    }
+                }
+            }
+
+            if (deferredHevc.isNotEmpty()) {
+                deferredHevc.forEach {
+                    foundAny = true
+                    callback(it)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            NhdApiLogger.stage("ERROR", "SSE lỗi $sseUrl", e)
+        }
+        SseResult(foundAny, apiKeyRequired)
     }
 
     override suspend fun getUrl(
