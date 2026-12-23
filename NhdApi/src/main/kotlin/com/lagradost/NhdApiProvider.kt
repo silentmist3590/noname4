@@ -29,7 +29,7 @@ class NhdApiProvider : MainAPI() {
         set(value) { PluginPrefs.baseUrl = value }
 
     override var name = "NhdApi"
-    override var lang = "vi"
+    override var lang = "en"
     override val hasMainPage = true
     override val hasQuickSearch = true
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.Anime, TvType.Others)
