@@ -81,4 +81,22 @@ object NhdApiConfig {
             "$base/movie?id=$id$keyParam"
         }
     }
+
+    fun streamApiUrl(id: String, isTv: Boolean, season: Int?, episode: Int?): String {
+        val base = PluginPrefs.baseUrl
+        return if (isTv) {
+            "$base/stream/tv?id=$id&season=${season ?: 1}&episode=${episode ?: 1}"
+        } else {
+            "$base/stream/movie?id=$id"
+        }
+    }
+
+    fun playerRefererUrl(id: String, isTv: Boolean, season: Int?, episode: Int?): String {
+        val base = PluginPrefs.baseUrl
+        return if (isTv) {
+            "$base/player/tv/$id/${season ?: 1}/${episode ?: 1}"
+        } else {
+            "$base/player/movie/$id"
+        }
+    }
 }
