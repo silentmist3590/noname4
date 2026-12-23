@@ -249,30 +249,24 @@ class NhdApiProvider : MainAPI() {
         var foundAny = false
         val extractor = NhdApiExtractor()
 
-        // 1) Tải song song & emit phụ đề TRƯỚC khi mở SSE (đúng luồng VidupProvider):
-        // - An toàn luồng tuyệt đối cho subtitleCallback
-        // - Toàn bộ phụ đề đã có sẵn trước khi Server #1 phát!
-        // - Tách timeout 4s riêng cho NHD Player để nếu /stream/subtitles chậm vẫn lấy được OpenSub/SubDL/Wyzie
+        // 1) Tải song song TẤT CẢ nguồn phụ đề (cancellable OkHttp, tối đa 6s) TRƯỚC khi mở SSE:
+        // - Khi 1 nguồn chậm/timeout (như OpenSub v1 / Wyzie), socket bị hủy ngay & các nguồn khác VẪN ĐƯỢC EMIT!
+        // - Không bao giờ chặn SSE video 40-50s nữa.
         NhdApiLogger.stage("SUBTITLE", "Bắt đầu tải phụ đề (tmdb=${target.id} imdb=${imdbId ?: "NONE"} isTv=${target.isTv})")
         val preSubQueue = java.util.Collections.synchronizedList(ArrayList<SubtitleFile>())
-        withTimeoutOrNull(9_000L) {
-            val nhdPlayerSubs = withTimeoutOrNull(4_000L) {
-                NhdApiSubtitles.fetchNhdPlayerSubtitles(target.id, target.isTv, target.season, target.episode)
-            }.orEmpty()
-            NhdApiSubtitles.loadBestSubtitles(
-                tmdbId = target.id,
-                imdbId = imdbId,
-                season = target.season,
-                episode = target.episode,
-                serverSubs = emptyList(),
-                nhdPlayerSubs = nhdPlayerSubs,
-                emitImmediate = { preSubQueue.add(it) },
-                subtitleCallback = { preSubQueue.add(it) }
-            )
-        }
+        NhdApiSubtitles.loadBestSubtitles(
+            tmdbId = target.id,
+            imdbId = imdbId,
+            season = target.season,
+            episode = target.episode,
+            serverSubs = emptyList(),
+            nhdPlayerSubs = emptyList(),
+            emitImmediate = { preSubQueue.add(it) },
+            subtitleCallback = { preSubQueue.add(it) }
+        )
         preSubQueue.forEach { emitSubSafe(it) }
         if (preSubQueue.isEmpty()) {
-            NhdApiLogger.stage("SUBTITLE", "CẢNH BÁO: không thu được phụ đề nào trong 9s (imdb=${imdbId ?: "NONE"})")
+            NhdApiLogger.stage("SUBTITLE", "CẢNH BÁO: không thu được phụ đề nào trong 6s (imdb=${imdbId ?: "NONE"})")
         }
 
         // 2) Tải luồng video SSE (giới hạn 30s)
