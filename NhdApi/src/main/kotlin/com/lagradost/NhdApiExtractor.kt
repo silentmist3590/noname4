@@ -186,7 +186,7 @@ class NhdApiExtractor : ExtractorApi() {
                                         for (t in subs) {
                                             val rawSubUrl = t.path("file").asText("").ifBlank { t.path("url").asText("") }.trim()
                                             if (!rawSubUrl.startsWith("http")) continue
-                                            val subUrl = NhdApiSubtitles.appendSubExtFragment(rawSubUrl, t.path("type").asText("vtt"))
+                                            val subUrl = NhdApiSubtitles.appendSubExtFragment(rawSubUrl, t.path("type").asText("vtt"), t.path("source").asText(""))
                                             subIdx++
                                             val label = t.path("label").asText("").ifBlank { t.path("lang").asText("Server #$subIdx") }
                                             subtitleCallback(newSubtitleFile(label, subUrl))
