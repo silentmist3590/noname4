@@ -9,12 +9,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import java.io.BufferedReader
 import java.io.ByteArrayInputStream
+import java.io.IOException
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.InetAddress
@@ -26,26 +32,51 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipInputStream
+import kotlin.coroutines.resume
 
 /**
  * Bộ tải phụ đề nâng cấp kết hợp tài liệu https://nhdapi.com/#api + cơ chế của VidupProvider:
- * 1) Gắn fragment đuôi file (#file.srt / #file.vtt) qua appendSubExtFragment() để CloudStream 4.5.2 nhận diện đúng sub.
- * 2) Proxy loopback giải nén file .zip SubDL theo yêu cầu (SubdlLoopbackProxy), giữ RAM siêu nhẹ cho Android TV 7.
- * 3) OpenSub REST gửi đủ User-Agent + X-User-Agent: trailers.to-UA, trimStart('0') IMDb, rewrite /subencoding-utf8/.
- * 4) SubDL đọc đúng field "language" (fallback "lang"), ưu tiên bản không Hearing Impaired.
- * 5) Chạy song song các nguồn trên Dispatchers.IO và phát phụ đề NHD Player ngay khi có.
+ * 1) Mọi lời gọi OkHttp đều dùng suspendCancellableCoroutine để hủy socket NGAY khi hết timeout (không bao giờ treo SSE video).
+ * 2) Gắn fragment đuôi file (#file.srt / #file.vtt) qua appendSubExtFragment(), sửa lỗi nhdapi gắn sai "type":"vtt" cho subs5.strem.io (SRT).
+ * 3) Proxy loopback giải nén file .zip SubDL theo yêu cầu (SubdlLoopbackProxy), giữ RAM siêu nhẹ cho Android TV 7.
+ * 4) OpenSub REST gửi đủ User-Agent + X-User-Agent: trailers.to-UA, trimStart('0') IMDb, rewrite /subencoding-utf8/.
+ * 5) SubDL đọc đúng field "language" (fallback "lang"), ưu tiên bản không Hearing Impaired.
  */
 object NhdApiSubtitles {
     private val mapper = jacksonObjectMapper()
     private const val REST_OS_UA = "trailers.to-UA"
     private val subClient by lazy {
         CloudflareHelper.safeClient.newBuilder()
-            .connectTimeout(6, TimeUnit.SECONDS)
-            .readTimeout(8, TimeUnit.SECONDS)
-            .callTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(6, TimeUnit.SECONDS)
             .followRedirects(true)
             .build()
     }
+
+    /**
+     * Thực thi HTTP call bất đồng bộ có hủy socket thật sự khi coroutine timeout/cancel.
+     */
+    private suspend fun executeCancellable(req: Request): Pair<Int, String> =
+        suspendCancellableCoroutine { cont ->
+            val call = subClient.newCall(req)
+            cont.invokeOnCancellation {
+                try { call.cancel() } catch (_: Throwable) { }
+            }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resume(-1 to (e.message ?: "IOException"))
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        val code = resp.code
+                        val body = try { resp.body?.string().orEmpty() } catch (_: Throwable) { "" }
+                        if (cont.isActive) cont.resume(code to body)
+                    }
+                }
+            })
+        }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     data class SubCandidate(val lang: String, val label: String, val url: String, val source: String, val tier: String)
@@ -307,34 +338,33 @@ object NhdApiSubtitles {
                 .header("Accept", "application/json")
                 .build()
 
-            subClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    NhdApiLogger.stage("SUBTITLE", "NHD /stream/subtitles HTTP ${resp.code}")
-                    return@withContext emptyList()
+            val (code, bodyText) = executeCancellable(req)
+            if (code !in 200..299) {
+                NhdApiLogger.stage("SUBTITLE", "NHD /stream/subtitles HTTP $code")
+                return@withContext emptyList()
+            }
+            val root = mapper.readTree(bodyText)
+            if (!root.isArray) return@withContext emptyList()
+            val out = ArrayList<SubCandidate>()
+            for (item in root) {
+                val rawUrl = item.path("file").asText("").ifBlank { item.path("url").asText("") }
+                if (!rawUrl.startsWith("http")) continue
+                val fmt = item.path("type").asText("vtt")
+                val label = item.path("label").asText("").ifBlank { item.path("lang").asText("NHD") }
+                val sourceTag = item.path("source").asText("nhd")
+                val lang = detectLang(label, item.path("lang").asText(""))
+                if (lang.isNotBlank()) {
+                    out.add(SubCandidate(lang, "$label [$sourceTag]", appendSubExtFragment(rawUrl, fmt, sourceTag), "NHD-$sourceTag", "server"))
                 }
-                val root = mapper.readTree(resp.body?.string().orEmpty())
-                if (!root.isArray) return@withContext emptyList()
-                val out = ArrayList<SubCandidate>()
-                for (item in root) {
-                    val rawUrl = item.path("file").asText("").ifBlank { item.path("url").asText("") }
-                    if (!rawUrl.startsWith("http")) continue
-                    val fmt = item.path("type").asText("vtt")
-                    val label = item.path("label").asText("").ifBlank { item.path("lang").asText("NHD") }
-                    val sourceTag = item.path("source").asText("nhd")
-                    val lang = detectLang(label, item.path("lang").asText(""))
-                    if (lang.isNotBlank()) {
-                        out.add(SubCandidate(lang, "$label [$sourceTag]", appendSubExtFragment(rawUrl, fmt, sourceTag), "NHD-$sourceTag", "server"))
-                    }
-                }
-                val viCount = out.count { it.lang == "vi" }
-                val enCount = out.count { it.lang == "en" }
-                NhdApiLogger.stage("SUBTITLE", "NHD player subs HTTP ${resp.code}: total=${root.size()} vi=$viCount en=$enCount")
-                out.sortedBy { s ->
-                    when {
-                        s.url.contains("cache.vdrk.site") -> 0
-                        s.source.contains("v1") || s.source.contains("v2") -> 1
-                        else -> 2
-                    }
+            }
+            val viCount = out.count { it.lang == "vi" }
+            val enCount = out.count { it.lang == "en" }
+            NhdApiLogger.stage("SUBTITLE", "NHD player subs HTTP $code: total=${root.size()} vi=$viCount en=$enCount")
+            out.sortedBy { s ->
+                when {
+                    s.url.contains("cache.vdrk.site") -> 0
+                    s.source.contains("v1") || s.source.contains("v2") -> 1
+                    else -> 2
                 }
             }
         }.onFailure {
@@ -354,14 +384,67 @@ object NhdApiSubtitles {
     ) = withContext(Dispatchers.IO) {
         val seen = HashSet<String>()
         val emit = emitImmediate ?: { sf: SubtitleFile -> subtitleCallback(sf) }
+        val isTv = season != null && episode != null
+
+        // Thu kết quả độc lập từng nguồn (nếu 1 nguồn timeout thì các nguồn còn lại VẪN ĐƯỢC EMIT!)
+        val collectedNhd = java.util.Collections.synchronizedList(ArrayList<SubCandidate>())
+        if (nhdPlayerSubs.isNotEmpty()) collectedNhd.addAll(nhdPlayerSubs)
+        val collectedExt = java.util.Collections.synchronizedList(ArrayList<SubCandidate>())
+
+        // Tối đa 6s tổng thể, hủy socket OkHttp ngay khi hết giờ -> KHÔNG BAO GIỜ chặn SSE video!
+        withTimeoutOrNull(6_000L) {
+            coroutineScope {
+                val jobs = mutableListOf(
+                    async {
+                        if (collectedNhd.isEmpty() && !tmdbId.isNullOrBlank()) {
+                            val list = withTimeoutOrNull(5_500L) {
+                                fetchNhdPlayerSubtitles(tmdbId, isTv, season, episode)
+                            }.orEmpty()
+                            if (list.isNotEmpty()) collectedNhd.addAll(list)
+                        }
+                    },
+                    async {
+                        withTimeoutOrNull(5_000L) { fetchOpenSubStremio(imdbId, season, episode) }?.let { collectedExt.addAll(it) }
+                    },
+                    async {
+                        withTimeoutOrNull(5_000L) { fetchOpenSubRestLegacy(imdbId, season, episode) }?.let { collectedExt.addAll(it) }
+                    },
+                    async {
+                        if (PluginPrefs.wyzieApiKey.isNotBlank()) {
+                            withTimeoutOrNull(5_000L) {
+                                fetchWyzie(tmdbId, imdbId, season, episode, PluginPrefs.wyzieApiKey, "apikey")
+                            }?.let { collectedExt.addAll(it) }
+                        } else {
+                            withTimeoutOrNull(3_500L) { fetchWyzie(tmdbId, imdbId, season, episode, "", "public") }?.let { collectedExt.addAll(it) }
+                        }
+                    },
+                    async {
+                        if (PluginPrefs.subdlApiKey.isNotBlank()) {
+                            withTimeoutOrNull(5_000L) {
+                                fetchSubDl(tmdbId, imdbId, isTv, season, episode, PluginPrefs.subdlApiKey)
+                            }?.let { collectedExt.addAll(it) }
+                        }
+                    },
+                    async {
+                        if (PluginPrefs.openSubApiKey.isNotBlank()) {
+                            withTimeoutOrNull(5_000L) {
+                                fetchOpenSubOfficial(tmdbId, imdbId, season, episode, PluginPrefs.openSubApiKey, PluginPrefs.openSubBearerToken)
+                            }?.let { collectedExt.addAll(it) }
+                        }
+                    }
+                )
+                jobs.awaitAll()
+            }
+        }
 
         // 1) NHD Player subs (ưu tiên bản .vtt thật từ cache.vdrk.site rồi đến #file.srt từ subs5.strem.io)
-        val nhdVi = nhdPlayerSubs.filter { it.lang == "vi" && seen.add(it.url.lowercase()) }
+        val nhdSnapshot = ArrayList(collectedNhd)
+        val nhdVi = nhdSnapshot.filter { it.lang == "vi" && seen.add(it.url.lowercase()) }
             .take(NhdApiConfig.MAX_SUBS_VI)
         if (nhdVi.isNotEmpty()) {
             nhdVi.forEach { emit(newSubtitleFile("Vietnamese (NHD)", it.url)) }
         } else {
-            val nhdEn = nhdPlayerSubs.filter { it.lang == "en" && seen.add(it.url.lowercase()) }
+            val nhdEn = nhdSnapshot.filter { it.lang == "en" && seen.add(it.url.lowercase()) }
                 .take(NhdApiConfig.MAX_SUBS_EN_FALLBACK)
             nhdEn.forEach { emit(newSubtitleFile("English (NHD)", it.url)) }
         }
@@ -373,33 +456,8 @@ object NhdApiSubtitles {
             }
         }
 
-        // 2) Chạy song song toàn bộ nguồn phụ đề ngoài (Public trước, API Key sau)
-        val isTv = season != null && episode != null
-        val pool = coroutineScope {
-            val tasks = listOf(
-                async { fetchWyzie(tmdbId, imdbId, season, episode, "", "public") },
-                async { fetchOpenSubStremio(imdbId, season, episode) },
-                async { fetchOpenSubRestLegacy(imdbId, season, episode) },
-                async {
-                    if (PluginPrefs.wyzieApiKey.isNotBlank()) {
-                        fetchWyzie(tmdbId, imdbId, season, episode, PluginPrefs.wyzieApiKey, "apikey")
-                    } else emptyList()
-                },
-                async {
-                    if (PluginPrefs.openSubApiKey.isNotBlank()) {
-                        fetchOpenSubOfficial(tmdbId, imdbId, season, episode, PluginPrefs.openSubApiKey, PluginPrefs.openSubBearerToken)
-                    } else emptyList()
-                },
-                async {
-                    if (PluginPrefs.subdlApiKey.isNotBlank()) {
-                        fetchSubDl(tmdbId, imdbId, isTv, season, episode, PluginPrefs.subdlApiKey)
-                    } else emptyList()
-                }
-            )
-            tasks.awaitAll().flatten()
-        }
-
-        val deduped = pool.filter { it.url.startsWith("http") && seen.add(it.url.lowercase()) }
+        // 2) Nguồn phụ đề ngoài (Public trước, API Key sau)
+        val deduped = ArrayList(collectedExt).filter { it.url.startsWith("http") && seen.add(it.url.lowercase()) }
         val viPicked = deduped.filter { it.lang == "vi" }
             .sortedBy { if (it.tier == "public") 0 else 1 }
             .take(NhdApiConfig.MAX_SUBS_VI)
@@ -417,37 +475,36 @@ object NhdApiSubtitles {
         NhdApiLogger.stage("SUBTITLE", "Nguồn ngoài không có VI -> fallback ${enPicked.size} sub EN: ${enPicked.joinToString { it.source + ":" + it.tier }}")
     }
 
-    private fun fetchWyzie(tmdbId: String?, imdbId: String?, season: Int?, episode: Int?, apiKey: String, tier: String): List<SubCandidate> = runCatching {
+    private suspend fun fetchWyzie(tmdbId: String?, imdbId: String?, season: Int?, episode: Int?, apiKey: String, tier: String): List<SubCandidate> = runCatching {
         val id = imdbId?.takeIf { it.startsWith("tt") } ?: tmdbId ?: return emptyList()
         val base = if (apiKey.isNotBlank()) NhdApiConfig.WYZIE_KEY_API else NhdApiConfig.WYZIE_PUBLIC_API
         val sb = StringBuilder("$base?id=${URLEncoder.encode(id, "UTF-8")}&language=vi,en&format=srt,vtt&limit=10")
         if (season != null && episode != null) sb.append("&season=$season&episode=$episode")
         if (apiKey.isNotBlank()) sb.append("&key=${URLEncoder.encode(apiKey, "UTF-8")}")
         val req = Request.Builder().url(sb.toString()).header("User-Agent", CloudflareHelper.defaultUserAgent).build()
-        subClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                NhdApiLogger.stage("SUBTITLE", "Wyzie ($tier) HTTP ${resp.code}")
-                return emptyList()
-            }
-            val root = mapper.readTree(resp.body?.string().orEmpty())
-            val out = ArrayList<SubCandidate>()
-            if (root.isArray) {
-                for (item in root) {
-                    val u = item.path("url").asText("")
-                    val l = item.path("language").asText("").lowercase()
-                    val fmt = item.path("format").asText("srt")
-                    val lang = when { l.startsWith("vi") -> "vi"; l.startsWith("en") -> "en"; else -> "" }
-                    if (u.startsWith("http") && lang.isNotBlank()) {
-                        out.add(SubCandidate(lang, item.path("display").asText("Wyzie"), appendSubExtFragment(u, fmt), "Wyzie", tier))
-                    }
+        val (code, bodyText) = executeCancellable(req)
+        if (code !in 200..299) {
+            NhdApiLogger.stage("SUBTITLE", "Wyzie ($tier) HTTP $code")
+            return emptyList()
+        }
+        val root = mapper.readTree(bodyText)
+        val out = ArrayList<SubCandidate>()
+        if (root.isArray) {
+            for (item in root) {
+                val u = item.path("url").asText("")
+                val l = item.path("language").asText("").lowercase()
+                val fmt = item.path("format").asText("srt")
+                val lang = when { l.startsWith("vi") -> "vi"; l.startsWith("en") -> "en"; else -> "" }
+                if (u.startsWith("http") && lang.isNotBlank()) {
+                    out.add(SubCandidate(lang, item.path("display").asText("Wyzie"), appendSubExtFragment(u, fmt), "Wyzie", tier))
                 }
             }
-            NhdApiLogger.stage("SUBTITLE", "Wyzie ($tier) trả ${out.size} sub (vi=${out.count { it.lang == "vi" }} en=${out.count { it.lang == "en" }})")
-            out
         }
+        NhdApiLogger.stage("SUBTITLE", "Wyzie ($tier) trả ${out.size} sub (vi=${out.count { it.lang == "vi" }} en=${out.count { it.lang == "en" }})")
+        out
     }.onFailure { NhdApiLogger.stage("SUBTITLE", "Wyzie ($tier) lỗi", it) }.getOrDefault(emptyList())
 
-    private fun fetchOpenSubStremio(imdbId: String?, season: Int?, episode: Int?): List<SubCandidate> = runCatching {
+    private suspend fun fetchOpenSubStremio(imdbId: String?, season: Int?, episode: Int?): List<SubCandidate> = runCatching {
         val imdb = imdbId?.takeIf { it.startsWith("tt") } ?: return emptyList()
         val url = if (season != null && episode != null) {
             "${NhdApiConfig.OPENSUBS_STREMIO_PUBLIC}/series/$imdb:$season:$episode.json"
@@ -455,81 +512,86 @@ object NhdApiSubtitles {
             "${NhdApiConfig.OPENSUBS_STREMIO_PUBLIC}/movie/$imdb.json"
         }
         val req = Request.Builder().url(url).header("User-Agent", CloudflareHelper.defaultUserAgent).build()
-        subClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                NhdApiLogger.stage("SUBTITLE", "OpenSub v3 HTTP ${resp.code}")
-                return emptyList()
-            }
-            val text = resp.body?.string().orEmpty().trim()
-            if (!text.startsWith("{")) return emptyList()
-            val subs = mapper.readTree(text).path("subtitles")
-            val viList = ArrayList<SubCandidate>()
-            val enList = ArrayList<SubCandidate>()
-            if (subs.isArray) {
-                for (node in subs) {
-                    val u = node.path("url").asText("").trim()
-                    if (!u.startsWith("http")) continue
-                    val c = node.path("lang").asText("").lowercase()
-                    val rel = node.path("releaseGroup").asText("").ifBlank { node.path("movieReleaseName").asText("") }.trim()
-                    val finalUrl = appendSubExtFragment(u, "srt")
-                    when {
-                        (c == "vie" || c.startsWith("vi")) && viList.size < 5 -> viList.add(SubCandidate("vi", rel.ifBlank { "OpenSub v3" }, finalUrl, "OpenSub", "public"))
-                        (c == "eng" || c.startsWith("en")) && enList.size < 5 -> enList.add(SubCandidate("en", rel.ifBlank { "OpenSub v3" }, finalUrl, "OpenSub", "public"))
-                    }
+        val (code, bodyText) = executeCancellable(req)
+        if (code !in 200..299) {
+            NhdApiLogger.stage("SUBTITLE", "OpenSub v3 HTTP $code")
+            return emptyList()
+        }
+        val text = bodyText.trim()
+        if (!text.startsWith("{")) return emptyList()
+        val subs = mapper.readTree(text).path("subtitles")
+        val viList = ArrayList<SubCandidate>()
+        val enList = ArrayList<SubCandidate>()
+        if (subs.isArray) {
+            for (node in subs) {
+                val u = node.path("url").asText("").trim()
+                if (!u.startsWith("http")) continue
+                val c = node.path("lang").asText("").lowercase()
+                val rel = node.path("releaseGroup").asText("").ifBlank { node.path("movieReleaseName").asText("") }.trim()
+                val finalUrl = appendSubExtFragment(u, "srt", "opensub")
+                when {
+                    (c == "vie" || c.startsWith("vi")) && viList.size < 5 -> viList.add(SubCandidate("vi", rel.ifBlank { "OpenSub v3" }, finalUrl, "OpenSub", "public"))
+                    (c == "eng" || c.startsWith("en")) && enList.size < 5 -> enList.add(SubCandidate("en", rel.ifBlank { "OpenSub v3" }, finalUrl, "OpenSub", "public"))
                 }
             }
-            NhdApiLogger.stage("SUBTITLE", "OpenSub v3 (public) vi=${viList.size} en=${enList.size}")
-            viList + enList
         }
+        NhdApiLogger.stage("SUBTITLE", "OpenSub v3 (public) vi=${viList.size} en=${enList.size}")
+        viList + enList
     }.onFailure { NhdApiLogger.stage("SUBTITLE", "OpenSub v3 lỗi", it) }.getOrDefault(emptyList())
 
-    private fun fetchOpenSubRestLegacy(imdbId: String?, season: Int?, episode: Int?): List<SubCandidate> = runCatching {
+    private suspend fun fetchOpenSubRestLegacy(imdbId: String?, season: Int?, episode: Int?): List<SubCandidate> = runCatching {
         val rawNum = imdbId?.removePrefix("tt") ?: return emptyList()
         val cleanId = rawNum.trimStart('0').ifEmpty { rawNum }
         if (!cleanId.all(Char::isDigit)) return emptyList()
         val out = ArrayList<SubCandidate>()
-        for ((iso3, iso2) in listOf("vie" to "vi", "eng" to "en")) {
-            val url = if (season != null && episode != null) {
-                "${NhdApiConfig.OPENSUBS_REST_LEGACY}/episode-$episode/imdbid-$cleanId/season-$season/sublanguageid-$iso3"
-            } else {
-                "${NhdApiConfig.OPENSUBS_REST_LEGACY}/imdbid-$cleanId/sublanguageid-$iso3"
-            }
-            val req = Request.Builder().url(url)
-                .header("User-Agent", REST_OS_UA)
-                .header("X-User-Agent", REST_OS_UA)
-                .build()
-            subClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    NhdApiLogger.stage("SUBTITLE", "OpenSub REST ($iso3) HTTP ${resp.code}")
-                    return@use
-                }
-                val text = resp.body?.string().orEmpty().trim()
-                if (!text.startsWith("[")) return@use
-                val arr = mapper.readTree(text)
-                if (arr.isArray) {
-                    val items = ArrayList<JsonNode>()
-                    for (node in arr) items.add(node)
-                    items.sortedBy { n ->
-                        when (n.path("SubFormat").asText("").lowercase()) { "srt", "vtt" -> 0; else -> 1 }
-                    }.take(5).forEach { node ->
-                        val rawLink = node.path("SubDownloadLink").asText("").trim()
-                        if (!rawLink.startsWith("http")) return@forEach
-                        val directLink = rawLink
-                            .replace("/filead/", "/subencoding-utf8/filead/")
-                            .replace("/file/", "/subencoding-utf8/file/")
-                            .removeSuffix(".gz")
-                        val fmt = node.path("SubFormat").asText("srt")
-                        val rel = node.path("MovieReleaseName").asText("OpenSub REST").trim()
-                        out.add(SubCandidate(iso2, rel, appendSubExtFragment(directLink, fmt), "OpenSubRest", "public"))
+        coroutineScope {
+            val pairResults = listOf("vie" to "vi", "eng" to "en").map { (iso3, iso2) ->
+                async {
+                    val url = if (season != null && episode != null) {
+                        "${NhdApiConfig.OPENSUBS_REST_LEGACY}/episode-$episode/imdbid-$cleanId/season-$season/sublanguageid-$iso3"
+                    } else {
+                        "${NhdApiConfig.OPENSUBS_REST_LEGACY}/imdbid-$cleanId/sublanguageid-$iso3"
                     }
+                    val req = Request.Builder().url(url)
+                        .header("User-Agent", REST_OS_UA)
+                        .header("X-User-Agent", REST_OS_UA)
+                        .build()
+                    val (code, bodyText) = executeCancellable(req)
+                    if (code !in 200..299) {
+                        NhdApiLogger.stage("SUBTITLE", "OpenSub REST ($iso3) HTTP $code")
+                        return@async emptyList<SubCandidate>()
+                    }
+                    val text = bodyText.trim()
+                    if (!text.startsWith("[")) return@async emptyList<SubCandidate>()
+                    val arr = mapper.readTree(text)
+                    val langOut = ArrayList<SubCandidate>()
+                    if (arr.isArray) {
+                        val items = ArrayList<JsonNode>()
+                        for (node in arr) items.add(node)
+                        items.sortedBy { n ->
+                            when (n.path("SubFormat").asText("").lowercase()) { "srt", "vtt" -> 0; else -> 1 }
+                        }.take(5).forEach { node ->
+                            val rawLink = node.path("SubDownloadLink").asText("").trim()
+                            if (!rawLink.startsWith("http")) return@forEach
+                            val directLink = rawLink
+                                .replace("/filead/", "/subencoding-utf8/filead/")
+                                .replace("/file/", "/subencoding-utf8/file/")
+                                .removeSuffix(".gz")
+                            val fmt = node.path("SubFormat").asText("srt")
+                            val rel = node.path("MovieReleaseName").asText("OpenSub REST").trim()
+                            langOut.add(SubCandidate(iso2, rel, appendSubExtFragment(directLink, fmt, "opensub"), "OpenSubRest", "public"))
+                        }
+                    }
+                    langOut
                 }
-            }
+            }.awaitAll().flatten()
+            out.addAll(pairResults)
         }
         NhdApiLogger.stage("SUBTITLE", "OpenSub REST trả ${out.size} sub (vi=${out.count { it.lang == "vi" }} en=${out.count { it.lang == "en" }})")
         out
     }.onFailure { NhdApiLogger.stage("SUBTITLE", "OpenSub REST lỗi", it) }.getOrDefault(emptyList())
 
-    private fun fetchOpenSubOfficial(tmdbId: String?, imdbId: String?, season: Int?, episode: Int?, apiKey: String, bearer: String): List<SubCandidate> = runCatching {
+    private suspend fun fetchOpenSubOfficial(tmdbId: String?, imdbId: String?, season: Int?, episode: Int?, apiKey: String, bearer: String): List<SubCandidate> = runCatching {
         val sb = StringBuilder("${NhdApiConfig.OPENSUBS_API}?languages=vi,en")
         when {
             !imdbId.isNullOrBlank() -> sb.append("&imdb_id=${imdbId.removePrefix("tt")}")
@@ -542,47 +604,56 @@ object NhdApiSubtitles {
             .header("User-Agent", NhdApiConfig.OPENSUBTITLES_USER_AGENT)
             .header("Accept", "application/json")
         if (bearer.isNotBlank()) rb.header("Authorization", "Bearer $bearer")
-        subClient.newCall(rb.build()).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                NhdApiLogger.stage("SUBTITLE", "OpenSub v1 HTTP ${resp.code}")
-                return emptyList()
-            }
-            val data = mapper.readTree(resp.body?.string().orEmpty()).path("data")
-            val out = ArrayList<SubCandidate>()
-            if (data.isArray) {
-                for (item in data.take(6)) {
-                    val attr = item.path("attributes")
-                    val c = attr.path("language").asText("").lowercase()
-                    val lang = when { c.startsWith("vi") -> "vi"; c.startsWith("en") -> "en"; else -> "" }
-                    val fileId = attr.path("files").firstOrNull()?.path("file_id")?.asLong(0L) ?: 0L
-                    if (lang.isNotBlank() && fileId > 0L) {
-                        resolveOpenSubDownloadUrl(fileId, apiKey, bearer)?.let { dl ->
-                            out.add(SubCandidate(lang, attr.path("release").asText("OpenSub v1"), appendSubExtFragment(dl, "srt"), "OpenSub", "apikey"))
-                        }
-                    }
+        val (code, bodyText) = executeCancellable(rb.build())
+        if (code !in 200..299) {
+            NhdApiLogger.stage("SUBTITLE", "OpenSub v1 HTTP $code")
+            return emptyList()
+        }
+        val data = mapper.readTree(bodyText).path("data")
+        val candidates = ArrayList<Triple<String, String, Long>>()
+        if (data.isArray) {
+            for (item in data) {
+                val attr = item.path("attributes")
+                val c = attr.path("language").asText("").lowercase()
+                val lang = when { c.startsWith("vi") -> "vi"; c.startsWith("en") -> "en"; else -> "" }
+                val fileId = attr.path("files").firstOrNull()?.path("file_id")?.asLong(0L) ?: 0L
+                if (lang.isNotBlank() && fileId > 0L) {
+                    candidates.add(Triple(lang, attr.path("release").asText("OpenSub v1"), fileId))
                 }
             }
-            NhdApiLogger.stage("SUBTITLE", "OpenSub v1 (apikey) trả ${out.size} sub")
-            out
         }
+        // Giới hạn tối đa 2 file (ưu tiên VI) để tránh gọi tuần tự kéo dài 40-50s như log trước
+        val viPicked = candidates.filter { it.first == "vi" }.take(2)
+        val targets = if (viPicked.isNotEmpty()) viPicked else candidates.filter { it.first == "en" }.take(2)
+        val out = ArrayList<SubCandidate>()
+        coroutineScope {
+            targets.map { (lang, rel, fileId) ->
+                async {
+                    resolveOpenSubDownloadUrl(fileId, apiKey, bearer)?.let { dl ->
+                        SubCandidate(lang, rel, appendSubExtFragment(dl, "srt", "opensub"), "OpenSub", "apikey")
+                    }
+                }
+            }.awaitAll().filterNotNull().let { out.addAll(it) }
+        }
+        NhdApiLogger.stage("SUBTITLE", "OpenSub v1 (apikey) trả ${out.size} sub")
+        out
     }.onFailure { NhdApiLogger.stage("SUBTITLE", "OpenSub v1 lỗi", it) }.getOrDefault(emptyList())
 
-    private fun resolveOpenSubDownloadUrl(fileId: Long, apiKey: String, bearer: String): String? = runCatching {
+    private suspend fun resolveOpenSubDownloadUrl(fileId: Long, apiKey: String, bearer: String): String? = runCatching {
         val body = """{"file_id":$fileId,"sub_format":"srt"}""".toRequestBody("application/json; charset=utf-8".toMediaType())
         val rb = Request.Builder().url(NhdApiConfig.OPENSUBS_DL_API).post(body)
             .header("Api-Key", apiKey)
             .header("User-Agent", NhdApiConfig.OPENSUBTITLES_USER_AGENT)
         if (bearer.isNotBlank()) rb.header("Authorization", "Bearer $bearer")
-        subClient.newCall(rb.build()).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                NhdApiLogger.stage("SUBTITLE", "OpenSub v1 download HTTP ${resp.code}")
-                return null
-            }
-            mapper.readTree(resp.body?.string().orEmpty()).path("link").asText("").takeIf { it.isNotBlank() }
+        val (code, bodyText) = executeCancellable(rb.build())
+        if (code !in 200..299) {
+            NhdApiLogger.stage("SUBTITLE", "OpenSub v1 download HTTP $code")
+            return null
         }
+        mapper.readTree(bodyText).path("link").asText("").takeIf { it.isNotBlank() }
     }.getOrNull()
 
-    private fun fetchSubDl(tmdbId: String?, imdbId: String?, isTv: Boolean, season: Int?, episode: Int?, apiKey: String): List<SubCandidate> = runCatching {
+    private suspend fun fetchSubDl(tmdbId: String?, imdbId: String?, isTv: Boolean, season: Int?, episode: Int?, apiKey: String): List<SubCandidate> = runCatching {
         val encKey = URLEncoder.encode(apiKey, "UTF-8")
         val idParam = when {
             !imdbId.isNullOrBlank() && imdbId.startsWith("tt") -> "imdb_id=${URLEncoder.encode(imdbId, "UTF-8")}"
@@ -598,58 +669,56 @@ object NhdApiSubtitles {
             .header("User-Agent", CloudflareHelper.defaultUserAgent)
             .header("Accept", "application/json")
             .build()
-        subClient.newCall(req).execute().use { resp ->
-            val bodyText = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                NhdApiLogger.stage("SUBTITLE", "SubDL HTTP ${resp.code}: ${bodyText.take(120)}")
-                return emptyList()
-            }
-            val json = mapper.readTree(bodyText)
-            if (!json.path("status").asBoolean(false)) {
-                NhdApiLogger.stage("SUBTITLE", "SubDL status=false: ${json.path("error").asText()}")
-                return emptyList()
-            }
-            val subs = json.path("subtitles")
-            if (!subs.isArray) return emptyList()
-
-            val viItems = ArrayList<JsonNode>()
-            val enItems = ArrayList<JsonNode>()
-            for (item in subs) {
-                // SubDL API v1 dùng field "language" (fallback "lang" nếu có)
-                val l = item.path("language").asText("").ifBlank { item.path("lang").asText("") }.lowercase()
-                when {
-                    l.contains("vietnam") || l == "vi" || l == "vie" -> viItems.add(item)
-                    l.contains("english") || l == "en" || l == "eng" -> enItems.add(item)
-                }
-            }
-
-            // Ưu tiên bản không Hearing Impaired (hi == false)
-            val sortedVi = viItems.sortedBy { if (it.path("hi").asBoolean(false)) 1 else 0 }.take(5)
-            val sortedEn = enItems.sortedBy { if (it.path("hi").asBoolean(false)) 1 else 0 }.take(5)
-            val out = ArrayList<SubCandidate>()
-            var proxiedCount = 0
-
-            for ((langCode, list) in listOf("vi" to sortedVi, "en" to sortedEn)) {
-                for (item in list) {
-                    val rawPath = item.path("url").asText("").trim()
-                    if (rawPath.isBlank()) continue
-                    val fullUrl = when {
-                        rawPath.startsWith("http", ignoreCase = true) -> rawPath
-                        rawPath.startsWith("/") -> "${NhdApiConfig.SUBDL_DL}$rawPath"
-                        else -> "${NhdApiConfig.SUBDL_DL}/$rawPath"
-                    }
-                    val finalUrl = if (fullUrl.substringBefore("?").lowercase().endsWith(".zip") || !fullUrl.lowercase().contains(".srt") && !fullUrl.lowercase().contains(".vtt")) {
-                        proxiedCount++
-                        SubdlLoopbackProxy.register(fullUrl, isTv, season, episode, CloudflareHelper.defaultUserAgent) ?: continue
-                    } else {
-                        appendSubExtFragment(fullUrl, "srt")
-                    }
-                    val rel = item.path("release_name").asText("").ifBlank { item.path("name").asText("SubDL") }.trim()
-                    out.add(SubCandidate(langCode, rel, finalUrl, "SubDL", "apikey"))
-                }
-            }
-            NhdApiLogger.stage("SUBTITLE", "SubDL trả ${out.size} sub (vi=${out.count { it.lang == "vi" }} en=${out.count { it.lang == "en" }} proxyZip=$proxiedCount)")
-            out
+        val (code, bodyText) = executeCancellable(req)
+        if (code !in 200..299) {
+            NhdApiLogger.stage("SUBTITLE", "SubDL HTTP $code: ${bodyText.take(120)}")
+            return emptyList()
         }
+        val json = mapper.readTree(bodyText)
+        if (!json.path("status").asBoolean(false)) {
+            NhdApiLogger.stage("SUBTITLE", "SubDL status=false: ${json.path("error").asText()}")
+            return emptyList()
+        }
+        val subs = json.path("subtitles")
+        if (!subs.isArray) return emptyList()
+
+        val viItems = ArrayList<JsonNode>()
+        val enItems = ArrayList<JsonNode>()
+        for (item in subs) {
+            // SubDL API v1 dùng field "language" (fallback "lang" nếu có)
+            val l = item.path("language").asText("").ifBlank { item.path("lang").asText("") }.lowercase()
+            when {
+                l.contains("vietnam") || l == "vi" || l == "vie" -> viItems.add(item)
+                l.contains("english") || l == "en" || l == "eng" -> enItems.add(item)
+            }
+        }
+
+        // Ưu tiên bản không Hearing Impaired (hi == false)
+        val sortedVi = viItems.sortedBy { if (it.path("hi").asBoolean(false)) 1 else 0 }.take(5)
+        val sortedEn = enItems.sortedBy { if (it.path("hi").asBoolean(false)) 1 else 0 }.take(5)
+        val out = ArrayList<SubCandidate>()
+        var proxiedCount = 0
+
+        for ((langCode, list) in listOf("vi" to sortedVi, "en" to sortedEn)) {
+            for (item in list) {
+                val rawPath = item.path("url").asText("").trim()
+                if (rawPath.isBlank()) continue
+                val fullUrl = when {
+                    rawPath.startsWith("http", ignoreCase = true) -> rawPath
+                    rawPath.startsWith("/") -> "${NhdApiConfig.SUBDL_DL}$rawPath"
+                    else -> "${NhdApiConfig.SUBDL_DL}/$rawPath"
+                }
+                val finalUrl = if (fullUrl.substringBefore("?").lowercase().endsWith(".zip") || !fullUrl.lowercase().contains(".srt") && !fullUrl.lowercase().contains(".vtt")) {
+                    proxiedCount++
+                    SubdlLoopbackProxy.register(fullUrl, isTv, season, episode, CloudflareHelper.defaultUserAgent) ?: continue
+                } else {
+                    appendSubExtFragment(fullUrl, "srt")
+                }
+                val rel = item.path("release_name").asText("").ifBlank { item.path("name").asText("SubDL") }.trim()
+                out.add(SubCandidate(langCode, rel, finalUrl, "SubDL", "apikey"))
+            }
+        }
+        NhdApiLogger.stage("SUBTITLE", "SubDL trả ${out.size} sub (vi=${out.count { it.lang == "vi" }} en=${out.count { it.lang == "en" }} proxyZip=$proxiedCount)")
+        out
     }.onFailure { NhdApiLogger.stage("SUBTITLE", "SubDL lỗi", it) }.getOrDefault(emptyList())
 }
