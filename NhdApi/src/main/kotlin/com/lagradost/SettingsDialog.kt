@@ -29,7 +29,7 @@ object SettingsDialog {
         val etTmdbBase = addField("TMDB API Base (hỗ trợ Cloudflare Worker proxy)", PluginPrefs.tmdbApiBase, "https://api.themoviedb.org/3")
         val etTmdbKey = addField("TMDB API Key (v3)", PluginPrefs.tmdbApiKey, "Nhập TMDB API key")
         val etTmdbToken = addField("TMDB Read Token (v4, tùy chọn)", PluginPrefs.tmdbReadToken, "eyJ...")
-        val etNhdKey = addField("NHDAPI Key (tùy chọn xóa quảng cáo)", PluginPrefs.nhdSubscriberKey, "subscriber key")
+        val etNhdKey = addField("NHDAPI Key (tùy chọn x-vyla-key)", PluginPrefs.nhdSubscriberKey, "Để trống (tự dùng chế độ không cần key)")
         val etWyzieKey = addField("Wyzie Sub API Key", PluginPrefs.wyzieApiKey, "để trống dùng Public")
         val etOpenSubKey = addField("OpenSubtitles v1 API Key", PluginPrefs.openSubApiKey, "Api-Key")
         val etOpenSubBearer = addField("OpenSubtitles Bearer Token (tùy chọn)", PluginPrefs.openSubBearerToken, "JWT token")
