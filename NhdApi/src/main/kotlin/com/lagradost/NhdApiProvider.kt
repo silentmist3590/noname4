@@ -8,9 +8,12 @@ import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
 import com.lagradost.cloudstream3.utils.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Request
 import java.net.URLEncoder
 
@@ -231,20 +234,30 @@ class NhdApiProvider : MainAPI() {
             "NHD Play - Query Mirror" to NhdApiConfig.queryFallbackUrl(target.id, target.isTv, target.season, target.episode)
         )
 
-        val collectedServerSubs = ArrayList<SubtitleFile>()
+        val collectedServerSubs = java.util.Collections.synchronizedList(ArrayList<SubtitleFile>())
         var foundAny = false
         val extractor = NhdApiExtractor()
 
-        // 1) Gọi trực tiếp NHD Stream API (SSE) trước — đúng cơ chế thật của nhdapi.com
-        val sseResult = extractor.resolveViaSseStream(
-            tmdbId = target.id,
-            isTv = target.isTv,
-            season = target.season,
-            episode = target.episode,
-            subtitleCallback = { collectedServerSubs.add(it) }
-        ) { link ->
-            foundAny = true
-            callback(link)
+        // Chạy song song: (1) SSE stream server (giới hạn cứng 30s) và (2) API phụ đề chính thức nhdapi.com/stream/subtitles/*
+        val (sseResult, nhdPlayerSubs) = coroutineScope {
+            val subsDeferred = async {
+                withTimeoutOrNull(10_000L) {
+                    NhdApiSubtitles.fetchNhdPlayerSubtitles(target.id, target.isTv, target.season, target.episode)
+                }.orEmpty()
+            }
+            val sseDeferred = async {
+                extractor.resolveViaSseStream(
+                    tmdbId = target.id,
+                    isTv = target.isTv,
+                    season = target.season,
+                    episode = target.episode,
+                    subtitleCallback = { collectedServerSubs.add(it) }
+                ) { link ->
+                    foundAny = true
+                    callback(link)
+                }
+            }
+            sseDeferred.await() to subsDeferred.await()
         }
 
         // 2) Chỉ fallback quét HTML/iframe tĩnh khi không phải lỗi thiếu API key và chưa tìm thấy link
@@ -278,14 +291,17 @@ class NhdApiProvider : MainAPI() {
             }
         }
 
-        NhdApiSubtitles.loadBestSubtitles(
-            tmdbId = target.id,
-            imdbId = imdbId,
-            season = target.season,
-            episode = target.episode,
-            serverSubs = collectedServerSubs,
-            subtitleCallback = subtitleCallback
-        )
+        withTimeoutOrNull(12_000L) {
+            NhdApiSubtitles.loadBestSubtitles(
+                tmdbId = target.id,
+                imdbId = imdbId,
+                season = target.season,
+                episode = target.episode,
+                serverSubs = ArrayList(collectedServerSubs),
+                nhdPlayerSubs = nhdPlayerSubs,
+                subtitleCallback = subtitleCallback
+            )
+        }
         return foundAny
     }
 }
