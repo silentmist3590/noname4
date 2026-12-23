@@ -7,8 +7,10 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
 import com.lagradost.cloudstream3.utils.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import okhttp3.Request
 import java.net.URLEncoder
 
@@ -69,21 +71,23 @@ class NhdApiProvider : MainAPI() {
         return "${PluginPrefs.tmdbApiBase}/$clean${sep}${keyPart}language=${NhdApiConfig.TMDB_LANG}$extra"
     }
 
-    private fun tmdbGet(url: String): String? = runCatching {
-        val rb = Request.Builder().url(url)
-            .header("User-Agent", CloudflareHelper.defaultUserAgent)
-            .header("Accept", "application/json")
-        if (PluginPrefs.tmdbReadToken.isNotBlank()) {
-            rb.header("Authorization", "Bearer ${PluginPrefs.tmdbReadToken}")
-        }
-        CloudflareHelper.safeClient.newCall(rb.build()).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                NhdApiLogger.e("TMDB", "HTTP ${resp.code} url=$url")
-                return null
+    private suspend fun tmdbGet(url: String): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val rb = Request.Builder().url(url)
+                .header("User-Agent", CloudflareHelper.defaultUserAgent)
+                .header("Accept", "application/json")
+            if (PluginPrefs.tmdbReadToken.isNotBlank()) {
+                rb.header("Authorization", "Bearer ${PluginPrefs.tmdbReadToken}")
             }
-            resp.body?.string()
-        }
-    }.onFailure { NhdApiLogger.e("TMDB", "Exception url=$url", it) }.getOrNull()
+            CloudflareHelper.safeClient.newCall(rb.build()).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    NhdApiLogger.e("TMDB", "HTTP ${resp.code} url=$url")
+                    return@withContext null
+                }
+                resp.body?.string()
+            }
+        }.onFailure { NhdApiLogger.e("TMDB", "Exception url=$url", it) }.getOrNull()
+    }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         try {
@@ -108,14 +112,27 @@ class NhdApiProvider : MainAPI() {
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        val q = URLEncoder.encode(query.trim(), "UTF-8")
-        val raw = reqSemaphore.withPermit { tmdbGet(tmdbUrl("search/multi", "&query=$q&include_adult=true")) }
-            ?: return emptyList()
-        val res = runCatching { mapper.readValue(raw, TmdbPage::class.java) }.getOrNull() ?: return emptyList()
-        return res.results.orEmpty()
-            .filter { it.mediaType == "movie" || it.mediaType == "tv" }
-            .mapNotNull { it.toSearch(null) }
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        return try {
+            val q = URLEncoder.encode(trimmed, "UTF-8")
+            val raw = reqSemaphore.withPermit { tmdbGet(tmdbUrl("search/multi", "&query=$q&include_adult=true")) }
+                ?: return emptyList()
+            val res = runCatching { mapper.readValue(raw, TmdbPage::class.java) }.getOrNull() ?: return emptyList()
+            val items = res.results.orEmpty()
+                .filter { it.mediaType == "movie" || it.mediaType == "tv" }
+                .mapNotNull { it.toSearch(null) }
+            NhdApiLogger.stage("LOAD_HOME", "Search='$trimmed' items=${items.size}")
+            items
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            NhdApiLogger.reportError("Search", "Tìm kiếm '$trimmed' thất bại", e)
+            emptyList()
+        }
     }
+
+    override suspend fun quickSearch(query: String): List<SearchResponse>? = search(query)
 
     private fun TmdbItem.toSearch(forced: String?): SearchResponse? {
         val tmdbId = id ?: return null
@@ -131,11 +148,20 @@ class NhdApiProvider : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse? {
         try {
-            val target = NhdApiConfig.parseTarget(url) ?: return null
+            val target = NhdApiConfig.parseTarget(url)
+            if (target == null) {
+                NhdApiLogger.reportError("Load", "Không nhận diện được URL phim: $url")
+                return null
+            }
             val kind = if (target.isTv) "tv" else "movie"
             val raw = reqSemaphore.withPermit {
                 tmdbGet(tmdbUrl("$kind/${target.id}", "&append_to_response=external_ids"))
-            } ?: return null
+                    ?: tmdbGet(tmdbUrl("$kind/${target.id}"))
+            }
+            if (raw.isNullOrBlank()) {
+                NhdApiLogger.reportError("Load", "TMDB không trả dữ liệu cho $kind/${target.id} (base=${PluginPrefs.tmdbApiBase})")
+                return null
+            }
 
             val root = mapper.readTree(raw)
             val title = root.path("title").asText("").ifBlank { root.path("name").asText("TMDB #${target.id}") }
@@ -170,7 +196,7 @@ class NhdApiProvider : MainAPI() {
                     this.backgroundPosterUrl = backdrop
                     this.plot = plot
                     this.year = year
-                    addImdbId(imdbId)
+                    if (!imdbId.isNullOrBlank()) addImdbId(imdbId)
                 }
             }
 
@@ -179,7 +205,7 @@ class NhdApiProvider : MainAPI() {
                 this.backgroundPosterUrl = backdrop
                 this.plot = plot
                 this.year = year
-                addImdbId(imdbId)
+                if (!imdbId.isNullOrBlank()) addImdbId(imdbId)
             }
         } catch (e: CancellationException) {
             throw e
