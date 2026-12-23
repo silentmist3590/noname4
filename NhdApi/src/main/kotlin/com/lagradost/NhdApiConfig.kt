@@ -8,10 +8,10 @@ import java.net.URLEncoder
  */
 object NhdApiConfig {
     // ===== ĐIỀN API KEY CỦA BẠN VÀO ĐÂY (HOẶC TRONG SETTINGS TRÊN TV) =====
-    const val OPENSUBTITLES_API_KEY = ""
+    const val OPENSUBTITLES_API_KEY = "OHFlEutMFovpvfcNEgdZ34pPIB2IptP6"
     const val OPENSUBTITLES_BEARER_TOKEN = ""
-    const val SUBDL_API_KEY = ""
-    const val WYZIE_API_KEY = ""
+    const val SUBDL_API_KEY = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"
+    const val WYZIE_API_KEY = "wyzie-nqcqvfbyn1usfhn97uzkidw4rzqmvxwh"
     const val OPENSUBTITLES_USER_AGENT = "Noname4-CloudStream/2.0"
 
     // ===== CẤU HÌNH DỰ PHÒNG PASSPHRASE (TÙY CHỌN) =====
@@ -24,7 +24,7 @@ object NhdApiConfig {
     const val SITE = "https://nhdapi.com"
     const val NHD_SUBSCRIBER_KEY = ""
     const val TMDB_API = "https://api.themoviedb.org/3"
-    const val TMDB_KEY = ""
+    const val TMDB_KEY = "c3d997893bf55c01f39f821b53781547"
     const val TMDB_READ_TOKEN = ""
     const val TMDB_LANG = "vi-VN"
 
