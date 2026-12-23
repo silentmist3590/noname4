@@ -238,47 +238,62 @@ class NhdApiProvider : MainAPI() {
         val seenSubUrls = HashSet<String>()
         val subLock = Any()
         fun emitSubSafe(sf: SubtitleFile) {
-            val key = sf.url.lowercase()
-            val shouldEmit = synchronized(subLock) { seenSubUrls.add(key) }
-            if (shouldEmit) {
-                NhdApiLogger.stage("SUBTITLE", "Emit ${sf.lang} -> ${sf.url}")
-                subtitleCallback(sf)
+            try {
+                val key = sf.url.lowercase()
+                val shouldEmit = synchronized(subLock) { seenSubUrls.add(key) }
+                if (shouldEmit) {
+                    NhdApiLogger.stage("SUBTITLE", "Emit ${sf.lang} -> ${sf.url}")
+                    subtitleCallback(sf)
+                }
+            } catch (t: Throwable) {
+                NhdApiLogger.stage("SUBTITLE", "emitSubSafe lỗi", t)
             }
         }
 
         var foundAny = false
         val extractor = NhdApiExtractor()
 
-        // 1) Tải song song TẤT CẢ nguồn phụ đề (cancellable OkHttp, tối đa 6s) TRƯỚC khi mở SSE:
-        // - Khi 1 nguồn chậm/timeout (như OpenSub v1 / Wyzie), socket bị hủy ngay & các nguồn khác VẪN ĐƯỢC EMIT!
-        // - Không bao giờ chặn SSE video 40-50s nữa.
+        // 1) Tải song song TẤT CẢ nguồn phụ đề (cancellable OkHttp, tối đa 5s, dùng SubtitleFile trực tiếp tránh NoSuchMethodError)
         NhdApiLogger.stage("SUBTITLE", "Bắt đầu tải phụ đề (tmdb=${target.id} imdb=${imdbId ?: "NONE"} isTv=${target.isTv})")
         val preSubQueue = java.util.Collections.synchronizedList(ArrayList<SubtitleFile>())
-        NhdApiSubtitles.loadBestSubtitles(
-            tmdbId = target.id,
-            imdbId = imdbId,
-            season = target.season,
-            episode = target.episode,
-            serverSubs = emptyList(),
-            nhdPlayerSubs = emptyList(),
-            emitImmediate = { preSubQueue.add(it) },
-            subtitleCallback = { preSubQueue.add(it) }
-        )
-        preSubQueue.forEach { emitSubSafe(it) }
+        try {
+            NhdApiSubtitles.loadBestSubtitles(
+                tmdbId = target.id,
+                imdbId = imdbId,
+                season = target.season,
+                episode = target.episode,
+                serverSubs = emptyList(),
+                nhdPlayerSubs = emptyList(),
+                emitImmediate = { preSubQueue.add(it) },
+                subtitleCallback = { preSubQueue.add(it) }
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            NhdApiLogger.stage("SUBTITLE", "loadBestSubtitles lỗi (bỏ qua để vẫn load video)", t)
+        }
+        synchronized(preSubQueue) { ArrayList(preSubQueue) }.forEach { emitSubSafe(it) }
         if (preSubQueue.isEmpty()) {
-            NhdApiLogger.stage("SUBTITLE", "CẢNH BÁO: không thu được phụ đề nào trong 6s (imdb=${imdbId ?: "NONE"})")
+            NhdApiLogger.stage("SUBTITLE", "CẢNH BÁO: không thu được phụ đề nào trong 5s (imdb=${imdbId ?: "NONE"})")
         }
 
         // 2) Tải luồng video SSE (giới hạn 30s)
-        val sseResult = extractor.resolveViaSseStream(
-            tmdbId = target.id,
-            isTv = target.isTv,
-            season = target.season,
-            episode = target.episode,
-            subtitleCallback = { collectedServerSubs.add(it) }
-        ) { link ->
-            foundAny = true
-            callback(link)
+        val sseResult = try {
+            extractor.resolveViaSseStream(
+                tmdbId = target.id,
+                isTv = target.isTv,
+                season = target.season,
+                episode = target.episode,
+                subtitleCallback = { collectedServerSubs.add(it) }
+            ) { link ->
+                foundAny = true
+                callback(link)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            NhdApiLogger.stage("ERROR", "resolveViaSseStream lỗi", t)
+            NhdApiExtractor.SseResult(false, false)
         }
 
         // 3) Chỉ fallback quét HTML/iframe tĩnh khi không phải lỗi thiếu API key và chưa tìm thấy link
@@ -313,10 +328,10 @@ class NhdApiProvider : MainAPI() {
         }
 
         // 4) Emit thêm phụ đề server phát hiện từ SSE meta / iframe (nếu có)
-        ArrayList(collectedServerSubs).take(6).forEach { s ->
+        synchronized(collectedServerSubs) { ArrayList(collectedServerSubs) }.take(6).forEach { s ->
             val fixed = NhdApiSubtitles.appendSubExtFragment(s.url, "srt")
             if (fixed.startsWith("http")) {
-                emitSubSafe(newSubtitleFile(s.lang, fixed))
+                emitSubSafe(NhdApiSubtitles.makeSubtitleFile(s.lang, fixed))
             }
         }
         return foundAny
