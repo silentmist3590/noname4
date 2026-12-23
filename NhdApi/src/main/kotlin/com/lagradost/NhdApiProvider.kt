@@ -240,45 +240,54 @@ class NhdApiProvider : MainAPI() {
         fun emitSubSafe(sf: SubtitleFile) {
             val key = sf.url.lowercase()
             val shouldEmit = synchronized(subLock) { seenSubUrls.add(key) }
-            if (shouldEmit) subtitleCallback(sf)
+            if (shouldEmit) {
+                NhdApiLogger.stage("SUBTITLE", "Emit ${sf.lang} -> ${sf.url}")
+                subtitleCallback(sf)
+            }
         }
 
         var foundAny = false
         val extractor = NhdApiExtractor()
 
-        // Chạy song song: (1) SSE stream server (30s max) và (2) Phụ đề NHD Player (emit ngay khi có!)
-        val (sseResult, nhdPlayerSubs) = coroutineScope {
-            val subsDeferred = async {
-                val list = withTimeoutOrNull(10_000L) {
-                    NhdApiSubtitles.fetchNhdPlayerSubtitles(target.id, target.isTv, target.season, target.episode)
-                }.orEmpty()
-                val vi = list.filter { it.lang == "vi" }.take(NhdApiConfig.MAX_SUBS_VI)
-                val toEmit = if (vi.isNotEmpty()) vi else list.filter { it.lang == "en" }.take(NhdApiConfig.MAX_SUBS_EN_FALLBACK)
-                toEmit.forEach { cand ->
-                    val prefix = if (cand.lang == "vi") "Vietnamese" else "English"
-                    emitSubSafe(newSubtitleFile("$prefix • ${cand.label}", cand.url))
-                }
-                if (toEmit.isNotEmpty()) {
-                    NhdApiLogger.stage("SUBTITLE", "Emit ngay ${toEmit.size} phụ đề từ NHD Player")
-                }
-                list
-            }
-            val sseDeferred = async {
-                extractor.resolveViaSseStream(
-                    tmdbId = target.id,
-                    isTv = target.isTv,
-                    season = target.season,
-                    episode = target.episode,
-                    subtitleCallback = { collectedServerSubs.add(it) }
-                ) { link ->
-                    foundAny = true
-                    callback(link)
-                }
-            }
-            sseDeferred.await() to subsDeferred.await()
+        // 1) Tải song song & emit phụ đề TRƯỚC khi mở SSE (đúng luồng VidupProvider):
+        // - An toàn luồng tuyệt đối cho subtitleCallback
+        // - Toàn bộ phụ đề đã có sẵn trước khi Server #1 phát!
+        // - Tách timeout 4s riêng cho NHD Player để nếu /stream/subtitles chậm vẫn lấy được OpenSub/SubDL/Wyzie
+        NhdApiLogger.stage("SUBTITLE", "Bắt đầu tải phụ đề (tmdb=${target.id} imdb=${imdbId ?: "NONE"} isTv=${target.isTv})")
+        val preSubQueue = java.util.Collections.synchronizedList(ArrayList<SubtitleFile>())
+        withTimeoutOrNull(9_000L) {
+            val nhdPlayerSubs = withTimeoutOrNull(4_000L) {
+                NhdApiSubtitles.fetchNhdPlayerSubtitles(target.id, target.isTv, target.season, target.episode)
+            }.orEmpty()
+            NhdApiSubtitles.loadBestSubtitles(
+                tmdbId = target.id,
+                imdbId = imdbId,
+                season = target.season,
+                episode = target.episode,
+                serverSubs = emptyList(),
+                nhdPlayerSubs = nhdPlayerSubs,
+                emitImmediate = { preSubQueue.add(it) },
+                subtitleCallback = { preSubQueue.add(it) }
+            )
+        }
+        preSubQueue.forEach { emitSubSafe(it) }
+        if (preSubQueue.isEmpty()) {
+            NhdApiLogger.stage("SUBTITLE", "CẢNH BÁO: không thu được phụ đề nào trong 9s (imdb=${imdbId ?: "NONE"})")
         }
 
-        // 2) Chỉ fallback quét HTML/iframe tĩnh khi không phải lỗi thiếu API key và chưa tìm thấy link
+        // 2) Tải luồng video SSE (giới hạn 30s)
+        val sseResult = extractor.resolveViaSseStream(
+            tmdbId = target.id,
+            isTv = target.isTv,
+            season = target.season,
+            episode = target.episode,
+            subtitleCallback = { collectedServerSubs.add(it) }
+        ) { link ->
+            foundAny = true
+            callback(link)
+        }
+
+        // 3) Chỉ fallback quét HTML/iframe tĩnh khi không phải lỗi thiếu API key và chưa tìm thấy link
         if (!foundAny && !sseResult.apiKeyRequired) {
             for ((label, targetUrl) in candidates) {
                 try {
@@ -309,18 +318,12 @@ class NhdApiProvider : MainAPI() {
             }
         }
 
-        // 3) Chạy song song nguồn phụ đề ngoài (Wyzie / OpenSub v3 / OpenSub REST / OpenSub v1 / SubDL + Loopback unzip)
-        withTimeoutOrNull(10_000L) {
-            NhdApiSubtitles.loadBestSubtitles(
-                tmdbId = target.id,
-                imdbId = imdbId,
-                season = target.season,
-                episode = target.episode,
-                serverSubs = ArrayList(collectedServerSubs),
-                nhdPlayerSubs = nhdPlayerSubs,
-                emitImmediate = { emitSubSafe(it) },
-                subtitleCallback = subtitleCallback
-            )
+        // 4) Emit thêm phụ đề server phát hiện từ SSE meta / iframe (nếu có)
+        ArrayList(collectedServerSubs).take(6).forEach { s ->
+            val fixed = NhdApiSubtitles.appendSubExtFragment(s.url, "srt")
+            if (fixed.startsWith("http")) {
+                emitSubSafe(newSubtitleFile(s.lang, fixed))
+            }
         }
         return foundAny
     }
