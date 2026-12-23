@@ -4,7 +4,6 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.lagradost.cloudstream3.SubtitleFile
-import com.lagradost.cloudstream3.newSubtitleFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -80,6 +79,13 @@ object NhdApiSubtitles {
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     data class SubCandidate(val lang: String, val label: String, val url: String, val source: String, val tier: String)
+
+    /**
+     * Tạo SubtitleFile bằng constructor trực tiếp (giống VidupProvider) để tránh
+     * NoSuchMethodError giữa bản compile cloudstream3:pre-release và APK CloudStream 4.5.2!
+     */
+    @Suppress("DEPRECATION")
+    fun makeSubtitleFile(lang: String, url: String): SubtitleFile = SubtitleFile(lang, url)
 
     fun encodeSpaces(url: String): String = url.trim().replace(" ", "%20")
 
@@ -391,79 +397,84 @@ object NhdApiSubtitles {
         if (nhdPlayerSubs.isNotEmpty()) collectedNhd.addAll(nhdPlayerSubs)
         val collectedExt = java.util.Collections.synchronizedList(ArrayList<SubCandidate>())
 
-        // Tối đa 6s tổng thể, hủy socket OkHttp ngay khi hết giờ -> KHÔNG BAO GIỜ chặn SSE video!
-        withTimeoutOrNull(6_000L) {
-            coroutineScope {
-                val jobs = mutableListOf(
-                    async {
-                        if (collectedNhd.isEmpty() && !tmdbId.isNullOrBlank()) {
-                            val list = withTimeoutOrNull(5_500L) {
-                                fetchNhdPlayerSubtitles(tmdbId, isTv, season, episode)
-                            }.orEmpty()
-                            if (list.isNotEmpty()) collectedNhd.addAll(list)
+        // Tối đa 5s tổng thể, hủy socket OkHttp ngay khi hết giờ -> KHÔNG BAO GIỜ chặn SSE video!
+        try {
+            withTimeoutOrNull(5_000L) {
+                coroutineScope {
+                    val jobs = mutableListOf(
+                        async {
+                            if (collectedNhd.isEmpty() && !tmdbId.isNullOrBlank()) {
+                                val list = withTimeoutOrNull(4_500L) {
+                                    fetchNhdPlayerSubtitles(tmdbId, isTv, season, episode)
+                                }.orEmpty()
+                                if (list.isNotEmpty()) collectedNhd.addAll(list)
+                            }
+                        },
+                        async {
+                            withTimeoutOrNull(4_500L) { fetchOpenSubStremio(imdbId, season, episode) }?.let { collectedExt.addAll(it) }
+                        },
+                        async {
+                            withTimeoutOrNull(4_500L) { fetchOpenSubRestLegacy(imdbId, season, episode) }?.let { collectedExt.addAll(it) }
+                        },
+                        async {
+                            if (PluginPrefs.wyzieApiKey.isNotBlank()) {
+                                withTimeoutOrNull(4_500L) {
+                                    fetchWyzie(tmdbId, imdbId, season, episode, PluginPrefs.wyzieApiKey, "apikey")
+                                }?.let { collectedExt.addAll(it) }
+                            } else {
+                                withTimeoutOrNull(3_000L) { fetchWyzie(tmdbId, imdbId, season, episode, "", "public") }?.let { collectedExt.addAll(it) }
+                            }
+                        },
+                        async {
+                            if (PluginPrefs.subdlApiKey.isNotBlank()) {
+                                withTimeoutOrNull(4_500L) {
+                                    fetchSubDl(tmdbId, imdbId, isTv, season, episode, PluginPrefs.subdlApiKey)
+                                }?.let { collectedExt.addAll(it) }
+                            }
+                        },
+                        async {
+                            if (PluginPrefs.openSubApiKey.isNotBlank()) {
+                                withTimeoutOrNull(4_000L) {
+                                    fetchOpenSubOfficial(tmdbId, imdbId, season, episode, PluginPrefs.openSubApiKey, PluginPrefs.openSubBearerToken)
+                                }?.let { collectedExt.addAll(it) }
+                            }
                         }
-                    },
-                    async {
-                        withTimeoutOrNull(5_000L) { fetchOpenSubStremio(imdbId, season, episode) }?.let { collectedExt.addAll(it) }
-                    },
-                    async {
-                        withTimeoutOrNull(5_000L) { fetchOpenSubRestLegacy(imdbId, season, episode) }?.let { collectedExt.addAll(it) }
-                    },
-                    async {
-                        if (PluginPrefs.wyzieApiKey.isNotBlank()) {
-                            withTimeoutOrNull(5_000L) {
-                                fetchWyzie(tmdbId, imdbId, season, episode, PluginPrefs.wyzieApiKey, "apikey")
-                            }?.let { collectedExt.addAll(it) }
-                        } else {
-                            withTimeoutOrNull(3_500L) { fetchWyzie(tmdbId, imdbId, season, episode, "", "public") }?.let { collectedExt.addAll(it) }
-                        }
-                    },
-                    async {
-                        if (PluginPrefs.subdlApiKey.isNotBlank()) {
-                            withTimeoutOrNull(5_000L) {
-                                fetchSubDl(tmdbId, imdbId, isTv, season, episode, PluginPrefs.subdlApiKey)
-                            }?.let { collectedExt.addAll(it) }
-                        }
-                    },
-                    async {
-                        if (PluginPrefs.openSubApiKey.isNotBlank()) {
-                            withTimeoutOrNull(5_000L) {
-                                fetchOpenSubOfficial(tmdbId, imdbId, season, episode, PluginPrefs.openSubApiKey, PluginPrefs.openSubBearerToken)
-                            }?.let { collectedExt.addAll(it) }
-                        }
-                    }
-                )
-                jobs.awaitAll()
+                    )
+                    jobs.awaitAll()
+                }
             }
+        } catch (t: Throwable) {
+            NhdApiLogger.stage("SUBTITLE", "loadBestSubtitles fetch lỗi", t)
         }
 
         // 1) NHD Player subs (ưu tiên bản .vtt thật từ cache.vdrk.site rồi đến #file.srt từ subs5.strem.io)
-        val nhdSnapshot = ArrayList(collectedNhd)
+        val nhdSnapshot = synchronized(collectedNhd) { ArrayList(collectedNhd) }
         val nhdVi = nhdSnapshot.filter { it.lang == "vi" && seen.add(it.url.lowercase()) }
             .take(NhdApiConfig.MAX_SUBS_VI)
         if (nhdVi.isNotEmpty()) {
-            nhdVi.forEach { emit(newSubtitleFile("Vietnamese (NHD)", it.url)) }
+            nhdVi.forEach { emit(makeSubtitleFile("Vietnamese (NHD)", it.url)) }
         } else {
             val nhdEn = nhdSnapshot.filter { it.lang == "en" && seen.add(it.url.lowercase()) }
                 .take(NhdApiConfig.MAX_SUBS_EN_FALLBACK)
-            nhdEn.forEach { emit(newSubtitleFile("English (NHD)", it.url)) }
+            nhdEn.forEach { emit(makeSubtitleFile("English (NHD)", it.url)) }
         }
 
         serverSubs.take(6).forEach { s ->
             val fixed = appendSubExtFragment(s.url, "srt")
             if (fixed.startsWith("http") && seen.add(fixed.lowercase())) {
-                emit(newSubtitleFile(s.lang, fixed))
+                emit(makeSubtitleFile(s.lang, fixed))
             }
         }
 
         // 2) Nguồn phụ đề ngoài (Public trước, API Key sau)
-        val deduped = ArrayList(collectedExt).filter { it.url.startsWith("http") && seen.add(it.url.lowercase()) }
+        val extSnapshot = synchronized(collectedExt) { ArrayList(collectedExt) }
+        val deduped = extSnapshot.filter { it.url.startsWith("http") && seen.add(it.url.lowercase()) }
         val viPicked = deduped.filter { it.lang == "vi" }
             .sortedBy { if (it.tier == "public") 0 else 1 }
             .take(NhdApiConfig.MAX_SUBS_VI)
 
         if (viPicked.isNotEmpty()) {
-            viPicked.forEach { emit(newSubtitleFile("Vietnamese (${it.source})", it.url)) }
+            viPicked.forEach { emit(makeSubtitleFile("Vietnamese (${it.source})", it.url)) }
             NhdApiLogger.stage("SUBTITLE", "Chọn thêm ${viPicked.size} sub VI: ${viPicked.joinToString { it.source + ":" + it.tier }}")
             return@withContext
         }
@@ -471,7 +482,7 @@ object NhdApiSubtitles {
         val enPicked = deduped.filter { it.lang == "en" }
             .sortedBy { if (it.tier == "public") 0 else 1 }
             .take(NhdApiConfig.MAX_SUBS_EN_FALLBACK)
-        enPicked.forEach { emit(newSubtitleFile("English (${it.source})", it.url)) }
+        enPicked.forEach { emit(makeSubtitleFile("English (${it.source})", it.url)) }
         NhdApiLogger.stage("SUBTITLE", "Nguồn ngoài không có VI -> fallback ${enPicked.size} sub EN: ${enPicked.joinToString { it.source + ":" + it.tier }}")
     }
 
