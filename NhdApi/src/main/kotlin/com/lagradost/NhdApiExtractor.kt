@@ -3,7 +3,6 @@ package com.lagradost
 import android.content.Context
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.lagradost.cloudstream3.SubtitleFile
-import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.utils.ExtractorApi
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
@@ -189,7 +188,7 @@ class NhdApiExtractor : ExtractorApi() {
                                             val subUrl = NhdApiSubtitles.appendSubExtFragment(rawSubUrl, t.path("type").asText("vtt"), t.path("source").asText(""))
                                             subIdx++
                                             val label = t.path("label").asText("").ifBlank { t.path("lang").asText("Server #$subIdx") }
-                                            subtitleCallback(newSubtitleFile(label, subUrl))
+                                            subtitleCallback(NhdApiSubtitles.makeSubtitleFile(label, subUrl))
                                         }
                                         if (subIdx > 0) NhdApiLogger.stage("SUBTITLE", "NHD SSE meta trả $subIdx phụ đề server")
                                     }
@@ -360,7 +359,7 @@ class NhdApiExtractor : ExtractorApi() {
             .findAll(html).forEachIndexed { idx, m ->
                 val subUrl = m.groupValues[1].replace("\\/", "/")
                 val lang = if (subUrl.contains("vi", ignoreCase = true)) "Vietnamese (Server)" else "Server Sub #${idx + 1}"
-                subtitleCallback(newSubtitleFile(lang, subUrl))
+                subtitleCallback(NhdApiSubtitles.makeSubtitleFile(lang, subUrl))
             }
 
         val sorted = if (PluginPrefs.lowRamTvMode) {
