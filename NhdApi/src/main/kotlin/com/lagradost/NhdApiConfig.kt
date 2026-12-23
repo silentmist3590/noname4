@@ -24,7 +24,7 @@ object NhdApiConfig {
     const val SITE = "https://nhdapi.com"
     const val NHD_SUBSCRIBER_KEY = ""
     const val TMDB_API = "https://api.themoviedb.org/3"
-    const val TMDB_KEY = ""
+    const val TMDB_KEY = "c3d997893bf55c01f39f821b53781547"
     const val TMDB_READ_TOKEN = ""
     const val TMDB_LANG = "vi-VN"
  
