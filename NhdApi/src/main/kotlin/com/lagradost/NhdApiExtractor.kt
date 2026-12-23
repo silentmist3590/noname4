@@ -63,7 +63,15 @@ class NhdApiExtractor : ExtractorApi() {
         val subKey = PluginPrefs.nhdSubscriberKey.trim()
 
         val sseClient = CloudflareHelper.safeClient.newBuilder()
-            .readTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .callTimeout(NhdApiConfig.SERVER_LOAD_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .build()
+
+        val probeClient = CloudflareHelper.safeClient.newBuilder()
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(3, TimeUnit.SECONDS)
+            .callTimeout(3500, TimeUnit.MILLISECONDS)
+            .followRedirects(true)
             .build()
 
         // Gửi đầy đủ Sec-Fetch same-origin headers để truy cập SSE /stream/* không cần API key như trình duyệt
@@ -92,12 +100,44 @@ class NhdApiExtractor : ExtractorApi() {
         var foundAny = false
         var apiKeyRequired = false
         var sourceIndex = 0
-        var nonHevcCount = 0
+        var verifiedCount = 0
+        var skippedDead = 0
         var streamDone = false
         val startedAt = System.currentTimeMillis()
-        val maxWaitMs = minOf(NhdApiConfig.SNIFF_TIMEOUT_MS, 20_000L)
+        val maxWaitMs = NhdApiConfig.SERVER_LOAD_TIMEOUT_MS
         val seenUrls = HashSet<String>()
         val deferredHevc = ArrayList<ExtractorLink>()
+
+        fun probeHasVideo(url: String, headers: Map<String, String>, disguised: Boolean): Boolean {
+            return runCatching {
+                val prb = Request.Builder().url(url).get().header("Range", "bytes=0-127")
+                headers.forEach { (k, v) ->
+                    if (!k.equals("Accept", ignoreCase = true) && !k.equals("Range", ignoreCase = true)) {
+                        prb.header(k, v)
+                    }
+                }
+                probeClient.newCall(prb.build()).execute().use { r ->
+                    if (r.code !in 200..206) return@use false
+                    val ctype = r.header("Content-Type").orEmpty().lowercase()
+                    if (ctype.contains("text/html") || ctype.contains("application/json")) return@use false
+                    val buf = ByteArray(128)
+                    val n = r.body?.byteStream()?.read(buf) ?: 0
+                    if (n <= 0) return@use false
+                    val head = String(buf, 0, n, StandardCharsets.US_ASCII).trimStart()
+                    if (head.startsWith("<!doctype", true) || head.startsWith("<html", true)) return@use false
+                    if (disguised) return@use true
+                    ctype.contains("video/") ||
+                        ctype.contains("mpegurl") ||
+                        ctype.contains("m3u8") ||
+                        ctype.contains("dash") ||
+                        ctype.contains("octet-stream") ||
+                        head.startsWith("#EXTM3U") ||
+                        head.contains("<MPD", true) ||
+                        head.contains("ftyp") ||
+                        buf[0] == 0x47.toByte()
+                }
+            }.getOrDefault(false)
+        }
 
         try {
             sseClient.newCall(rb.build()).execute().use { resp ->
@@ -201,6 +241,7 @@ class NhdApiExtractor : ExtractorApi() {
                                         }
 
                                         for (entry in entries) {
+                                            if (System.currentTimeMillis() - startedAt >= maxWaitMs) break
                                             if (!seenUrls.add(entry.url)) continue
                                             sourceIndex++
                                             val declared = entry.type.lowercase()
@@ -218,6 +259,14 @@ class NhdApiExtractor : ExtractorApi() {
 
                                             val mergedHeaders = CloudflareHelper.buildHeaders(playerRef, entry.url, rawHeaders)
                                                 .filterKeys { !it.equals("Accept", ignoreCase = true) }
+
+                                            // Kiểm tra thực tế server có trả video thật (HTTP 200/206, không phải HTML lỗi) trước khi nạp
+                                            if (!probeHasVideo(entry.url, mergedHeaders, disguised)) {
+                                                skippedDead++
+                                                NhdApiLogger.i("LOAD_LINK", "Bỏ qua server không có video: $providerLabel")
+                                                continue
+                                            }
+
                                             val finalUrl = if (disguised) {
                                                 NhdApiLocalProxy.wrapUrl(entry.url, mergedHeaders, "application/vnd.apple.mpegurl")
                                             } else {
@@ -247,27 +296,28 @@ class NhdApiExtractor : ExtractorApi() {
                                                 this.quality = qVal
                                             }
 
+                                            verifiedCount++
                                             if (PluginPrefs.lowRamTvMode && (isHevc || qVal >= Qualities.P2160.value)) {
                                                 deferredHevc.add(link)
                                             } else {
-                                                nonHevcCount++
                                                 foundAny = true
                                                 callback(link)
                                             }
-                                            NhdApiLogger.stage("LOAD_LINK", "SSE Server #$sourceIndex: $displayName")
+                                            NhdApiLogger.stage("LOAD_LINK", "Server OK #$verifiedCount: $displayName")
+                                            if (verifiedCount >= 12) break
                                         }
                                     }
                                 }
                                 "done" -> {
                                     streamDone = true
                                     val total = event.path("total").asInt(sourceIndex)
-                                    NhdApiLogger.stage("LOAD_LINK", "SSE done total=$total emitted=$sourceIndex")
+                                    NhdApiLogger.stage("LOAD_LINK", "SSE done total=$total ok=$verifiedCount skipped=$skippedDead")
                                 }
                             }
                         }
 
                         val elapsed = System.currentTimeMillis() - startedAt
-                        if (line == null || streamDone || elapsed >= maxWaitMs || (nonHevcCount >= 12 && elapsed >= 6_000L)) break
+                        if (line == null || streamDone || elapsed >= maxWaitMs || verifiedCount >= 12) break
                     }
                 }
             }
