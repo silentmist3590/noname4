@@ -7,7 +7,7 @@ cloudstream {
     description = "NhdApi (https://nhdapi.com) - Phim lẻ, phim bộ với 9 hàng TMDB, nhiều server/chất lượng, proxy chống đổi đuôi, giải mã hash/passphrase và phụ đề Wyzie/OpenSubtitles/SubDL. Tối ưu Android TV 7 (1GB RAM)."
     authors = listOf("silentmist3590")
     status = 1
-    version = 6
+    version = 7
     tvTypes = listOf("Movie", "TvSeries", "Anime", "Others")
     iconUrl = "https://nhdapi.com/favicon.ico"
 }
