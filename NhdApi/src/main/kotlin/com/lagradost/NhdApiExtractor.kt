@@ -107,32 +107,111 @@ class NhdApiExtractor : ExtractorApi() {
         val seenUrls = HashSet<String>()
         val deferredHevc = ArrayList<ExtractorLink>()
 
-        fun probeHasVideo(url: String, headers: Map<String, String>, disguised: Boolean): Boolean {
+        val providerCounts = HashMap<String, Int>()
+
+        fun probeHasVideo(url: String, headers: Map<String, String>, disguised: Boolean, isHls: Boolean, label: String): Boolean {
             return runCatching {
-                val prb = Request.Builder().url(url).get().header("Range", "bytes=0-127")
+                val prb = Request.Builder().url(url).get()
+                if (!isHls) prb.header("Range", "bytes=0-127")
                 headers.forEach { (k, v) ->
                     if (!k.equals("Accept", ignoreCase = true) && !k.equals("Range", ignoreCase = true)) {
                         prb.header(k, v)
                     }
                 }
                 probeClient.newCall(prb.build()).execute().use { r ->
-                    if (r.code !in 200..206) return@use false
+                    if (r.code !in 200..206) {
+                        NhdApiLogger.i("LOAD_LINK", "Bỏ qua $label (HTTP ${r.code})")
+                        return@use false
+                    }
                     val ctype = r.header("Content-Type").orEmpty().lowercase()
-                    if (ctype.contains("text/html") || ctype.contains("application/json")) return@use false
-                    val buf = ByteArray(128)
-                    val n = r.body?.byteStream()?.read(buf) ?: 0
-                    if (n <= 0) return@use false
-                    val head = String(buf, 0, n, StandardCharsets.US_ASCII).trimStart()
-                    if (head.startsWith("<!doctype", true) || head.startsWith("<html", true)) return@use false
+                    if (ctype.contains("text/html") || ctype.contains("application/json")) {
+                        NhdApiLogger.i("LOAD_LINK", "Bỏ qua $label (Content-Type=$ctype)")
+                        return@use false
+                    }
+
+                    // Đọc tối đa 4KB nếu là HLS playlist, 128 byte nếu là MP4/binary
+                    val maxRead = if (isHls || ctype.contains("mpegurl") || ctype.contains("m3u8")) 4096 else 128
+                    val buf = ByteArray(maxRead)
+                    var totalRead = 0
+                    val stream = r.body?.byteStream() ?: return@use false
+                    while (totalRead < maxRead) {
+                        val n = stream.read(buf, totalRead, maxRead - totalRead)
+                        if (n <= 0) break
+                        totalRead += n
+                    }
+                    if (totalRead <= 0) return@use false
+
+                    val head = String(buf, 0, totalRead, StandardCharsets.US_ASCII).trimStart()
+                    if (head.startsWith("<!doctype", true) || head.startsWith("<html", true) || head.startsWith("{")) {
+                        NhdApiLogger.i("LOAD_LINK", "Bỏ qua $label (HTML/JSON lỗi)")
+                        return@use false
+                    }
+
+                    // Chặn lỗi 2008: file MKV/Matroska 4K Remux giả mạo video/mp4 (ví dụ HDHub/Streamrip 90GB!)
+                    val isMkv = totalRead >= 4 &&
+                        buf[0] == 0x1A.toByte() && buf[1] == 0x45.toByte() &&
+                        buf[2] == 0xDF.toByte() && buf[3] == 0xA3.toByte()
+                    val totalSize = r.header("Content-Range")?.substringAfter("/")?.toLongOrNull()
+                        ?: r.header("Content-Length")?.toLongOrNull()
+                        ?: -1L
+                    val maxBytes = if (PluginPrefs.lowRamTvMode) 8_000_000_000L else 15_000_000_000L
+                    if (totalSize > maxBytes) {
+                        val gb = totalSize / 1_000_000_000L
+                        NhdApiLogger.i("LOAD_LINK", "Bỏ qua $label (file quá lớn ${gb}GB -> tránh lỗi 2008/tràn RAM)")
+                        return@use false
+                    }
+                    if (isMkv && totalSize > 4_000_000_000L) {
+                        NhdApiLogger.i("LOAD_LINK", "Bỏ qua $label (MKV Remux nặng -> tránh lỗi 2008)")
+                        return@use false
+                    }
+                    if (!isHls && totalSize in 1L..500_000L && !head.startsWith("#EXTM3U") && !head.contains("<MPD", true)) {
+                        NhdApiLogger.i("LOAD_LINK", "Bỏ qua $label (file quá nhỏ ${totalSize}B)")
+                        return@use false
+                    }
+
+                    // Chặn lỗi 2004 trên HLS: master #EXTM3U trả 200 nhưng child playlist trả 403 media-token-invalid (Anthra, ChillFlix)!
+                    if (head.startsWith("#EXTM3U")) {
+                        val firstChild = head.lineSequence()
+                            .map { it.trim() }
+                            .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+                        if (!firstChild.isNullOrBlank()) {
+                            val childUrl = when {
+                                firstChild.startsWith("http", true) -> firstChild
+                                firstChild.startsWith("/") -> runCatching {
+                                    val u = URI(url)
+                                    "${u.scheme}://${u.authority}$firstChild"
+                                }.getOrDefault(firstChild)
+                                else -> url.substringBefore("?").substringBeforeLast("/") + "/" + firstChild
+                            }
+                            val cb = Request.Builder().url(childUrl).get().header("Range", "bytes=0-63")
+                            headers.forEach { (k, v) ->
+                                if (!k.equals("Accept", ignoreCase = true) && !k.equals("Range", ignoreCase = true)) {
+                                    cb.header(k, v)
+                                }
+                            }
+                            val childOk = runCatching {
+                                probeClient.newCall(cb.build()).execute().use { cr ->
+                                    val cct = cr.header("Content-Type").orEmpty().lowercase()
+                                    if (cr.code !in 200..206 || cct.contains("text/html") || cct.contains("application/json")) {
+                                        NhdApiLogger.i("LOAD_LINK", "Bỏ qua $label (HLS child HTTP ${cr.code} $cct -> tránh lỗi 2004)")
+                                        false
+                                    } else true
+                                }
+                            }.getOrDefault(false)
+                            if (!childOk) return@use false
+                        }
+                        return@use true
+                    }
+
                     if (disguised) return@use true
                     ctype.contains("video/") ||
                         ctype.contains("mpegurl") ||
                         ctype.contains("m3u8") ||
                         ctype.contains("dash") ||
                         ctype.contains("octet-stream") ||
-                        head.startsWith("#EXTM3U") ||
                         head.contains("<MPD", true) ||
                         head.contains("ftyp") ||
+                        isMkv ||
                         buf[0] == 0x47.toByte()
                 }
             }.getOrDefault(false)
@@ -197,6 +276,10 @@ class NhdApiExtractor : ExtractorApi() {
                                     val raw = event.path("source")
                                     if (!raw.isMissingNode && raw.isObject) {
                                         val providerLabel = raw.path("label").asText("").ifBlank { raw.path("source").asText("NHD Server") }
+                                        val baseProvider = providerLabel.substringBefore(" ").lowercase()
+                                        if ((providerCounts[baseProvider] ?: 0) >= 2) {
+                                            continue
+                                        }
                                         val isHevc = raw.path("hevc").asBoolean(false)
                                         val langTag = raw.path("language").asText("").trim()
                                         val rawType = raw.path("type").asText("")
@@ -242,6 +325,7 @@ class NhdApiExtractor : ExtractorApi() {
 
                                         for (entry in entries) {
                                             if (System.currentTimeMillis() - startedAt >= maxWaitMs) break
+                                            if ((providerCounts[baseProvider] ?: 0) >= 2) break
                                             if (!seenUrls.add(entry.url)) continue
                                             sourceIndex++
                                             val declared = entry.type.lowercase()
@@ -260,10 +344,10 @@ class NhdApiExtractor : ExtractorApi() {
                                             val mergedHeaders = CloudflareHelper.buildHeaders(playerRef, entry.url, rawHeaders)
                                                 .filterKeys { !it.equals("Accept", ignoreCase = true) }
 
-                                            // Kiểm tra thực tế server có trả video thật (HTTP 200/206, không phải HTML lỗi) trước khi nạp
-                                            if (!probeHasVideo(entry.url, mergedHeaders, disguised)) {
+                                            // Kiểm tra sâu: HTTP 200/206, chặn MKV/file >8-15GB (lỗi 2008), và kiểm tra child HLS playlist (lỗi 2004)
+                                            val isHls = linkType == ExtractorLinkType.M3U8
+                                            if (!probeHasVideo(entry.url, mergedHeaders, disguised, isHls, providerLabel)) {
                                                 skippedDead++
-                                                NhdApiLogger.i("LOAD_LINK", "Bỏ qua server không có video: $providerLabel")
                                                 continue
                                             }
 
@@ -297,6 +381,7 @@ class NhdApiExtractor : ExtractorApi() {
                                             }
 
                                             verifiedCount++
+                                            providerCounts[baseProvider] = (providerCounts[baseProvider] ?: 0) + 1
                                             if (PluginPrefs.lowRamTvMode && (isHevc || qVal >= Qualities.P2160.value)) {
                                                 deferredHevc.add(link)
                                             } else {
