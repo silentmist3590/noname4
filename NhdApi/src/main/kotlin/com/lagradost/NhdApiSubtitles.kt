@@ -52,19 +52,38 @@ object NhdApiSubtitles {
 
     fun encodeSpaces(url: String): String = url.trim().replace(" ", "%20")
 
-    fun appendSubExtFragment(url: String, formatHint: String = "srt"): String {
+    fun appendSubExtFragment(url: String, formatHint: String = "srt", sourceHint: String = ""): String {
         val clean = encodeSpaces(url)
-        val lower = clean.lowercase()
-        if (lower.contains(".srt") || lower.contains(".vtt") || lower.contains(".ass") || lower.contains(".ssa")) {
-            return clean
+        val baseNoFrag = clean.substringBefore("#")
+        val pathOnly = baseNoFrag.substringBefore("?").lowercase()
+        val lowerNoFrag = baseNoFrag.lowercase()
+        val lowerSrc = sourceHint.lowercase()
+
+        // 1) Đuôi file rõ ràng trong URL path -> giữ nguyên
+        if (pathOnly.endsWith(".vtt") || pathOnly.endsWith(".srt") || pathOnly.endsWith(".ass") ||
+            pathOnly.endsWith(".ssa") || pathOnly.endsWith(".ttml") || pathOnly.endsWith(".xml")
+        ) {
+            return baseNoFrag
         }
-        val ext = when (formatHint.lowercase().trim()) {
-            "vtt", "webvtt" -> "vtt"
-            "ass" -> "ass"
-            "ssa" -> "ssa"
+
+        // 2) nhdapi.com gắn sai "type":"vtt" cho nguồn opensubtitles (subs5.strem.io) dù thực tế là SRT!
+        // Nếu gắn #file.vtt, CloudStream toSubtitleMimeType() trả TEXT_VTT -> ExoPlayer không parse được SRT.
+        if (lowerNoFrag.contains("subs5.strem.io") || lowerNoFrag.contains("strem.io/") ||
+            lowerNoFrag.contains("opensubtitles.org/") || lowerNoFrag.contains("subencoding-") ||
+            lowerSrc.contains("opensub")
+        ) {
+            return "$baseNoFrag#file.srt"
+        }
+
+        // 3) Chỉ dùng #file.vtt khi URL thật sự nằm ở đường dẫn /vtt/ hoặc formatHint là vtt/webvtt
+        val ext = when {
+            lowerNoFrag.contains("/vtt/") -> "vtt"
+            formatHint.lowercase().trim() == "vtt" || formatHint.lowercase().trim() == "webvtt" -> "vtt"
+            formatHint.lowercase().trim() == "ass" -> "ass"
+            formatHint.lowercase().trim() == "ssa" -> "ssa"
             else -> "srt"
         }
-        return "$clean#file.$ext"
+        return "$baseNoFrag#file.$ext"
     }
 
     private fun detectLang(rawLabel: String, rawLang: String = ""): String {
@@ -304,7 +323,7 @@ object NhdApiSubtitles {
                     val sourceTag = item.path("source").asText("nhd")
                     val lang = detectLang(label, item.path("lang").asText(""))
                     if (lang.isNotBlank()) {
-                        out.add(SubCandidate(lang, "$label [$sourceTag]", appendSubExtFragment(rawUrl, fmt), "NHD-$sourceTag", "server"))
+                        out.add(SubCandidate(lang, "$label [$sourceTag]", appendSubExtFragment(rawUrl, fmt, sourceTag), "NHD-$sourceTag", "server"))
                     }
                 }
                 val viCount = out.count { it.lang == "vi" }
@@ -336,19 +355,19 @@ object NhdApiSubtitles {
         val seen = HashSet<String>()
         val emit = emitImmediate ?: { sf: SubtitleFile -> subtitleCallback(sf) }
 
-        // 1) NHD Player subs (nếu chưa emit sẵn ngay lúc tải song song)
+        // 1) NHD Player subs (ưu tiên bản .vtt thật từ cache.vdrk.site rồi đến #file.srt từ subs5.strem.io)
         val nhdVi = nhdPlayerSubs.filter { it.lang == "vi" && seen.add(it.url.lowercase()) }
             .take(NhdApiConfig.MAX_SUBS_VI)
         if (nhdVi.isNotEmpty()) {
-            nhdVi.forEach { emit(newSubtitleFile("Vietnamese • ${it.label}", it.url)) }
+            nhdVi.forEach { emit(newSubtitleFile("Vietnamese (NHD)", it.url)) }
         } else {
             val nhdEn = nhdPlayerSubs.filter { it.lang == "en" && seen.add(it.url.lowercase()) }
                 .take(NhdApiConfig.MAX_SUBS_EN_FALLBACK)
-            nhdEn.forEach { emit(newSubtitleFile("English • ${it.label}", it.url)) }
+            nhdEn.forEach { emit(newSubtitleFile("English (NHD)", it.url)) }
         }
 
         serverSubs.take(6).forEach { s ->
-            val fixed = appendSubExtFragment(s.url, "vtt")
+            val fixed = appendSubExtFragment(s.url, "srt")
             if (fixed.startsWith("http") && seen.add(fixed.lowercase())) {
                 emit(newSubtitleFile(s.lang, fixed))
             }
@@ -386,7 +405,7 @@ object NhdApiSubtitles {
             .take(NhdApiConfig.MAX_SUBS_VI)
 
         if (viPicked.isNotEmpty()) {
-            viPicked.forEach { emit(newSubtitleFile("Vietnamese • ${it.source} (${it.tier})", it.url)) }
+            viPicked.forEach { emit(newSubtitleFile("Vietnamese (${it.source})", it.url)) }
             NhdApiLogger.stage("SUBTITLE", "Chọn thêm ${viPicked.size} sub VI: ${viPicked.joinToString { it.source + ":" + it.tier }}")
             return@withContext
         }
@@ -394,7 +413,7 @@ object NhdApiSubtitles {
         val enPicked = deduped.filter { it.lang == "en" }
             .sortedBy { if (it.tier == "public") 0 else 1 }
             .take(NhdApiConfig.MAX_SUBS_EN_FALLBACK)
-        enPicked.forEach { emit(newSubtitleFile("English • ${it.source} (${it.tier})", it.url)) }
+        enPicked.forEach { emit(newSubtitleFile("English (${it.source})", it.url)) }
         NhdApiLogger.stage("SUBTITLE", "Nguồn ngoài không có VI -> fallback ${enPicked.size} sub EN: ${enPicked.joinToString { it.source + ":" + it.tier }}")
     }
 
