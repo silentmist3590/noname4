@@ -235,31 +235,46 @@ class NhdApiProvider : MainAPI() {
         var foundAny = false
         val extractor = NhdApiExtractor()
 
-        for ((label, targetUrl) in candidates) {
-            try {
-                val (code, html) = CloudflareHelper.getWithBypass(NhdApiExtractor.appContext, targetUrl, "$base/")
-                NhdApiLogger.stage("LOAD_LINK", "$label HTTP $code len=${html.length}")
+        // 1) Gọi trực tiếp NHD Stream API (SSE) trước — đúng cơ chế thật của nhdapi.com
+        val sseResult = extractor.resolveViaSseStream(
+            tmdbId = target.id,
+            isTv = target.isTv,
+            season = target.season,
+            episode = target.episode,
+            subtitleCallback = { collectedServerSubs.add(it) }
+        ) { link ->
+            foundAny = true
+            callback(link)
+        }
 
-                if (html.isNotBlank()) {
-                    Regex("""<iframe[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-                        .findAll(html).map { it.groupValues[1] }.filter { it.startsWith("http") }.distinct()
-                        .forEachIndexed { i, iframeUrl ->
-                            loadExtractor(iframeUrl, "$base/", { collectedServerSubs.add(it) }) { link ->
-                                foundAny = true
-                                callback(link)
+        // 2) Chỉ fallback quét HTML/iframe tĩnh khi không phải lỗi thiếu API key và chưa tìm thấy link
+        if (!foundAny && !sseResult.apiKeyRequired) {
+            for ((label, targetUrl) in candidates) {
+                try {
+                    val (code, html) = CloudflareHelper.getWithBypass(NhdApiExtractor.appContext, targetUrl, "$base/")
+                    NhdApiLogger.stage("LOAD_LINK", "$label HTTP $code len=${html.length}")
+
+                    if (html.isNotBlank()) {
+                        Regex("""<iframe[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                            .findAll(html).map { it.groupValues[1] }.filter { it.startsWith("http") }.distinct()
+                            .forEachIndexed { i, iframeUrl ->
+                                loadExtractor(iframeUrl, "$base/", { collectedServerSubs.add(it) }) { link ->
+                                    foundAny = true
+                                    callback(link)
+                                }
+                                NhdApiLogger.stage("LOAD_LINK", "Iframe #${i + 1} -> $iframeUrl")
                             }
-                            NhdApiLogger.stage("LOAD_LINK", "Iframe #${i + 1} -> $iframeUrl")
-                        }
 
-                    extractor.getUrl(targetUrl, "$base/", { collectedServerSubs.add(it) }) { link ->
-                        foundAny = true
-                        callback(link)
+                        extractor.getUrl(targetUrl, "$base/", { collectedServerSubs.add(it) }) { link ->
+                            foundAny = true
+                            callback(link)
+                        }
                     }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    NhdApiLogger.stage("ERROR", "loadLinks lỗi tại $label", e)
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                NhdApiLogger.stage("ERROR", "loadLinks lỗi tại $label", e)
             }
         }
 
