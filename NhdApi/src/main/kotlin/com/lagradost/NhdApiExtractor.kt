@@ -63,7 +63,7 @@ class NhdApiExtractor : ExtractorApi() {
         val subKey = PluginPrefs.nhdSubscriberKey.trim()
 
         val sseClient = CloudflareHelper.safeClient.newBuilder()
-            .readTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(18, TimeUnit.SECONDS)
             .callTimeout(NhdApiConfig.SERVER_LOAD_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             .build()
 
@@ -184,8 +184,9 @@ class NhdApiExtractor : ExtractorApi() {
                                     if (subs.isArray) {
                                         var subIdx = 0
                                         for (t in subs) {
-                                            val subUrl = t.path("file").asText("").ifBlank { t.path("url").asText("") }.trim()
-                                            if (subUrl.isBlank()) continue
+                                            val rawSubUrl = t.path("file").asText("").ifBlank { t.path("url").asText("") }.trim()
+                                            if (!rawSubUrl.startsWith("http")) continue
+                                            val subUrl = NhdApiSubtitles.appendSubExtFragment(rawSubUrl, t.path("type").asText("vtt"))
                                             subIdx++
                                             val label = t.path("label").asText("").ifBlank { t.path("lang").asText("Server #$subIdx") }
                                             subtitleCallback(newSubtitleFile(label, subUrl))
