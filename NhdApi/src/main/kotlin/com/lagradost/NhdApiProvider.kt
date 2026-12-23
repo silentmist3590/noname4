@@ -235,15 +235,33 @@ class NhdApiProvider : MainAPI() {
         )
 
         val collectedServerSubs = java.util.Collections.synchronizedList(ArrayList<SubtitleFile>())
+        val seenSubUrls = HashSet<String>()
+        val subLock = Any()
+        fun emitSubSafe(sf: SubtitleFile) {
+            val key = sf.url.lowercase()
+            val shouldEmit = synchronized(subLock) { seenSubUrls.add(key) }
+            if (shouldEmit) subtitleCallback(sf)
+        }
+
         var foundAny = false
         val extractor = NhdApiExtractor()
 
-        // Chạy song song: (1) SSE stream server (giới hạn cứng 30s) và (2) API phụ đề chính thức nhdapi.com/stream/subtitles/*
+        // Chạy song song: (1) SSE stream server (30s max) và (2) Phụ đề NHD Player (emit ngay khi có!)
         val (sseResult, nhdPlayerSubs) = coroutineScope {
             val subsDeferred = async {
-                withTimeoutOrNull(10_000L) {
+                val list = withTimeoutOrNull(10_000L) {
                     NhdApiSubtitles.fetchNhdPlayerSubtitles(target.id, target.isTv, target.season, target.episode)
                 }.orEmpty()
+                val vi = list.filter { it.lang == "vi" }.take(NhdApiConfig.MAX_SUBS_VI)
+                val toEmit = if (vi.isNotEmpty()) vi else list.filter { it.lang == "en" }.take(NhdApiConfig.MAX_SUBS_EN_FALLBACK)
+                toEmit.forEach { cand ->
+                    val prefix = if (cand.lang == "vi") "Vietnamese" else "English"
+                    emitSubSafe(newSubtitleFile("$prefix • ${cand.label}", cand.url))
+                }
+                if (toEmit.isNotEmpty()) {
+                    NhdApiLogger.stage("SUBTITLE", "Emit ngay ${toEmit.size} phụ đề từ NHD Player")
+                }
+                list
             }
             val sseDeferred = async {
                 extractor.resolveViaSseStream(
@@ -291,7 +309,8 @@ class NhdApiProvider : MainAPI() {
             }
         }
 
-        withTimeoutOrNull(12_000L) {
+        // 3) Chạy song song nguồn phụ đề ngoài (Wyzie / OpenSub v3 / OpenSub REST / OpenSub v1 / SubDL + Loopback unzip)
+        withTimeoutOrNull(10_000L) {
             NhdApiSubtitles.loadBestSubtitles(
                 tmdbId = target.id,
                 imdbId = imdbId,
@@ -299,6 +318,7 @@ class NhdApiProvider : MainAPI() {
                 episode = target.episode,
                 serverSubs = ArrayList(collectedServerSubs),
                 nhdPlayerSubs = nhdPlayerSubs,
+                emitImmediate = { emitSubSafe(it) },
                 subtitleCallback = subtitleCallback
             )
         }
