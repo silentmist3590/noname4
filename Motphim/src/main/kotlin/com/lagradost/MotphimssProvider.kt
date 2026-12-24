@@ -41,7 +41,7 @@ private object MotLog {
 }
 
 class MotphimssProvider : MainAPI() {
-    override var mainUrl = "https://motphimss.com"
+    override var mainUrl = "https://motphimt.com"
     override var name = "Motphimss"
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
     override var lang = "vi"
