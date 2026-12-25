@@ -67,22 +67,15 @@ class VidBoxProvider : MainAPI() {
 
     private fun safeText(value: String?): String = value?.trim().orEmpty()
 
-    private fun normalizeText(value: String): String {
-        return value.lowercase(Locale.ROOT)
-            .replace(Regex("[^\\p{L}\\p{N}]+"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-    }
-
     private fun parseYear(value: String): Int? {
-        return Regex("""(?:19|20)\\d{2}""").find(value)?.value?.toIntOrNull()
+        return Regex("""(?:19|20)\d{2}""").find(value)?.value?.toIntOrNull()
     }
 
     private fun cardFromAnchor(anchor: org.jsoup.nodes.Element): MediaCard? {
         val href = anchor.attr("href").ifBlank { return null }
         if (href.contains("/watch/")) return null
 
-        val match = Regex("""/(movie|tv|anime)/(\\d+)""").find(href) ?: return null
+        val match = Regex("""/(movie|tv|anime)/(\d+)""").find(href) ?: return null
         val kind = match.groupValues[1]
         val image = anchor.selectFirst("img")
         val title = safeText(image?.attr("alt"))
@@ -187,13 +180,13 @@ class VidBoxProvider : MainAPI() {
 
     private fun buildEpisodes(doc: Document, kind: String, id: String, bodyText: String): List<Episode> {
         val visibleEpisodeNumbers = doc.select("h2, h3, h4").mapNotNull { element ->
-            Regex("""(?i)Episode\\s*(\\d+)""").find(element.text())?.groupValues?.getOrNull(1)?.toIntOrNull()
+            Regex("""(?i)Episode\s*(\d+)""").find(element.text())?.groupValues?.getOrNull(1)?.toIntOrNull()
         }.distinct().sorted()
 
-        val season = Regex("""(?i)Season\\s*(\\d+)""").find(bodyText)
+        val season = Regex("""(?i)Season\s*(\d+)""").find(bodyText)
             ?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 1
 
-        val declaredCount = Regex("""(?i)Episodes?\\s*(\\d+)""").find(bodyText)
+        val declaredCount = Regex("""(?i)Episodes?\s*(\d+)""").find(bodyText)
             ?.groupValues?.getOrNull(1)?.toIntOrNull()
 
         val count = when {
@@ -215,7 +208,7 @@ class VidBoxProvider : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse? {
-        val match = Regex("""/(movie|tv|anime)/(\\d+)""").find(url) ?: return null
+        val match = Regex("""/(movie|tv|anime)/(\d+)""").find(url) ?: return null
         val kind = match.groupValues[1]
         val id = match.groupValues[2]
         val canonicalUrl = mainUrl + "/" + kind + "/" + id
@@ -258,7 +251,7 @@ class VidBoxProvider : MainAPI() {
             .distinct()
 
         val animeMovie = kind == "anime" &&
-            Regex("""(?i)Format\\s*MOVIE""").containsMatchIn(bodyText)
+            Regex("""(?i)Format\s*MOVIE""").containsMatchIn(bodyText)
 
         if (kind == "movie" || animeMovie) {
             val data = watchData(kind, id)
@@ -292,15 +285,15 @@ class VidBoxProvider : MainAPI() {
     private fun parseWatchRef(data: String): WatchRef? {
         val uri = runCatching { URI(data) }.getOrNull()
         val path = uri?.path ?: data.substringBefore("?")
-        val match = Regex("""/watch/(movie|tv|anime)/(\\d+)""").find(path) ?: return null
+        val match = Regex("""/watch/(movie|tv|anime)/(\d+)""").find(path) ?: return null
         val kind = match.groupValues[1]
         val id = match.groupValues[2]
         val query = data.substringAfter("?", "")
-        val season = Regex("""(?:^|&)s=(\\d+)""").find(query)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        val season = Regex("""(?:^|&)s=(\d+)""").find(query)?.groupValues?.getOrNull(1)?.toIntOrNull()
         val episode = if (kind == "anime") {
-            Regex("""(?:^|&)ep=(\\d+)""").find(query)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            Regex("""(?:^|&)ep=(\d+)""").find(query)?.groupValues?.getOrNull(1)?.toIntOrNull()
         } else {
-            Regex("""(?:^|&)e=(\\d+)""").find(query)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            Regex("""(?:^|&)e=(\d+)""").find(query)?.groupValues?.getOrNull(1)?.toIntOrNull()
         }
         return WatchRef(kind, id, season, episode)
     }
@@ -418,8 +411,11 @@ class VidBoxProvider : MainAPI() {
             }
         }
 
-        val pageTitle = safeText(doc.selectFirst("main h1, main h2, h1, h2")?.text())
-            .ifBlank { pageMeta(doc, "meta[property=og:title]").removePrefix("Watch ").substringBefore(" (") }
+        val pageTitle = pageMeta(doc, "meta[property=og:title]")
+            .removePrefix("Watch ")
+            .replace(Regex("""\\s+S\\d+E\\d+$""", RegexOption.IGNORE_CASE), "")
+            .substringBefore(" (")
+            .ifBlank { safeText(doc.selectFirst("main h1, main h2, h1, h2")?.text()) }
             .ifBlank { "VidBox" }
         val year = parseYear(
             pageMeta(doc, "meta[property=video:release_date]") + " " +
