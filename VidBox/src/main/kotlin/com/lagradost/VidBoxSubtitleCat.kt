@@ -70,7 +70,7 @@ object VidBoxSubtitleCat {
         for (entry in doc.select(".sub-single")) {
             val language = entry.selectFirst("img.flag")?.attr("alt")?.trim()?.lowercase().orEmpty()
             if (language != "vi" && language != "en") continue
-            val link = entry.selectFirst("a[href$=.srt], a[href*=.srt]") ?: continue
+            val link = entry.selectFirst("a[href$='.srt'], a[href*='.srt']") ?: continue
             val url = link.absUrl("href")
             if (url.isBlank() || !url.startsWith("https://www.subtitlecat.com/")) continue
             val label = if (language == "vi") "Tiếng Việt" else "English"
@@ -120,7 +120,7 @@ object VidBoxSubtitleCat {
 
         for (candidate in candidates) {
             val detailDoc = try {
-                app.get(candidate.url, headers = headers + mapOf("Referer" to searchUrl), timeout = 7L).document
+                app.get(candidate.url, headers = headers + mapOf("Referer" to searchUrl), timeout = 5L).document
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
