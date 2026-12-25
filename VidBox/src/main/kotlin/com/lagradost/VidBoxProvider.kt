@@ -227,7 +227,7 @@ class VidBoxProvider : MainAPI() {
             .ifBlank { return null }
 
         val plot = pageMeta(doc, "meta[property='og:description']")
-            .ifBlank { pageMeta(doc, "meta[name=\'description\']") }
+            .ifBlank { pageMeta(doc, "meta[name=description]") }
             .ifBlank { bodyText.take(700).takeIf { it.length > 40 }.orEmpty() }
 
         val poster = pageMeta(doc, "meta[property='og:image']")
