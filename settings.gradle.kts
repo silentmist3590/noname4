@@ -8,6 +8,7 @@ include(":VidRift")
 include(":Nxsha")
 include(":Phim4ktop")
 include(":NhdApi")
+include(":VidBox")
 
 pluginManagement {
     repositories {
