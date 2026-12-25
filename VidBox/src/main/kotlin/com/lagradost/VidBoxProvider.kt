@@ -227,7 +227,7 @@ class VidBoxProvider : MainAPI() {
             .ifBlank { return null }
 
         val plot = pageMeta(doc, "meta[property='og:description']")
-            .ifBlank { pageMeta(doc, "meta[name="description"]") }
+            .ifBlank { pageMeta(doc, "meta[name=\'description\']") }
             .ifBlank { bodyText.take(700).takeIf { it.length > 40 }.orEmpty() }
 
         val poster = pageMeta(doc, "meta[property='og:image']")
@@ -342,7 +342,7 @@ class VidBoxProvider : MainAPI() {
                 .ifBlank { "VidBox server" }
             out.putIfAbsent(src, EmbedServer(serverName, src))
         }
-        return out.values.take(8)
+        return out.values.take(6)
     }
 
     private fun isDirectMedia(url: String): ExtractorLinkType? {
@@ -400,7 +400,7 @@ class VidBoxProvider : MainAPI() {
                     )
                     emitted = true
                 } else {
-                    val resolved = withTimeoutOrNull(10_000L) {
+                    val resolved = withTimeoutOrNull(7_000L) {
                         loadExtractor(server.url, watchUrl, subtitleCallback, callback)
                     } ?: false
                     if (resolved) emitted = true
@@ -423,7 +423,7 @@ class VidBoxProvider : MainAPI() {
         )
 
         try {
-            withTimeoutOrNull(12_000L) {
+            withTimeoutOrNull(18_000L) {
                 VidBoxSubtitleCat.fetch(
                     title = pageTitle,
                     year = year,
