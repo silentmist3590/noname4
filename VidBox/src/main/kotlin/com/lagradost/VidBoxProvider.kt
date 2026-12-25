@@ -312,7 +312,7 @@ class VidBoxProvider : MainAPI() {
             payload.put("episode", ref.episode ?: 1)
         }
 
-        runCatching {
+        try {
             app.post(
                 mainUrl + "/api/watch/start",
                 headers = browserHeaders + mapOf(
@@ -323,6 +323,9 @@ class VidBoxProvider : MainAPI() {
                 requestBody = payload.toString().toRequestBody("application/json".toMediaType()),
                 timeout = 10L
             )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
         }
     }
 
@@ -411,11 +414,12 @@ class VidBoxProvider : MainAPI() {
             }
         }
 
-        val pageTitle = pageMeta(doc, "meta[property='og:title']")
+        val pageTitle = safeText(doc.selectFirst("main h1, main h2, h1, h2")?.text())
             .removePrefix("Watch ")
             .replace(Regex("""\s+S\d+E\d+$""", RegexOption.IGNORE_CASE), "")
             .substringBefore(" (")
-            .ifBlank { safeText(doc.selectFirst("main h1, main h2, h1, h2")?.text()) }
+            .ifBlank { safeText(doc.title()).removePrefix("Watch ").substringBefore(" (") }
+            .ifBlank { pageMeta(doc, "meta[property='og:title']").removePrefix("Watch ").substringBefore(" (") }
             .ifBlank { "VidBox" }
         val year = parseYear(
             pageMeta(doc, "meta[property='video:release_date']") + " " +
