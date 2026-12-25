@@ -414,16 +414,16 @@ class VidBoxProvider : MainAPI() {
             }
         }
 
-        val pageTitle = safeText(doc.selectFirst("main h1, main h2, h1, h2")?.text())
+        val pageTitle = safeText(doc.title())
             .removePrefix("Watch ")
             .replace(Regex("""\s+S\d+E\d+$""", RegexOption.IGNORE_CASE), "")
             .substringBefore(" (")
-            .ifBlank { safeText(doc.title()).removePrefix("Watch ").substringBefore(" (") }
+            .ifBlank { safeText(doc.selectFirst("main h1, main h2, h1, h2")?.text()).substringBefore(" (") }
             .ifBlank { pageMeta(doc, "meta[property='og:title']").removePrefix("Watch ").substringBefore(" (") }
             .ifBlank { "VidBox" }
         val year = parseYear(
             pageMeta(doc, "meta[property='video:release_date']") + " " +
-                pageMeta(doc, "meta[property='og:title']")
+                pageMeta(doc, "meta[property='og:title']") + " " + doc.title()
         )
 
         try {
