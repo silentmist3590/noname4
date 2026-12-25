@@ -222,15 +222,15 @@ class VidBoxProvider : MainAPI() {
 
         val bodyText = doc.text()
         val title = safeText(doc.selectFirst("main h1, h1")?.text())
-            .ifBlank { pageMeta(doc, "meta[property=og:title]").removePrefix("Watch ").substringBefore(" (") }
+            .ifBlank { pageMeta(doc, "meta[property='og:title']").removePrefix("Watch ").substringBefore(" (") }
             .ifBlank { safeText(doc.title()).substringBefore(" (") }
             .ifBlank { return null }
 
-        val plot = pageMeta(doc, "meta[property=og:description]")
-            .ifBlank { pageMeta(doc, "meta[name=description]") }
+        val plot = pageMeta(doc, "meta[property='og:description']")
+            .ifBlank { pageMeta(doc, "meta[name="description"]") }
             .ifBlank { bodyText.take(700).takeIf { it.length > 40 }.orEmpty() }
 
-        val poster = pageMeta(doc, "meta[property=og:image]")
+        val poster = pageMeta(doc, "meta[property='og:image']")
             .ifBlank { doc.selectFirst("main img[alt], img[alt]")?.let { it.attr("src") }.orEmpty() }
             .takeIf { it.isNotBlank() }
             ?.let { absoluteUrl(it) }
@@ -241,8 +241,8 @@ class VidBoxProvider : MainAPI() {
             ?.let { absoluteUrl(it) }
 
         val year = parseYear(
-            pageMeta(doc, "meta[property=video:release_date]") + " " +
-                pageMeta(doc, "meta[property=og:title]") + " " + bodyText.take(300)
+            pageMeta(doc, "meta[property='video:release_date']") + " " +
+                pageMeta(doc, "meta[property='og:title']") + " " + bodyText.take(300)
         )
 
         val tags = doc.select("a[href*='genre'], a[href*='with_genres']")
@@ -328,7 +328,7 @@ class VidBoxProvider : MainAPI() {
 
     private fun parseEmbeds(doc: Document): List<EmbedServer> {
         val out = LinkedHashMap<String, EmbedServer>()
-        val nodes = doc.select("iframe[src], [title=Video player][src], [data-original-tag=iframe][src]")
+        val nodes = doc.select("iframe[src], [title='Video player'][src], [data-original-tag=iframe][src]")
         for (node in nodes) {
             val raw = node.attr("src").trim()
             if (raw.isBlank() || raw.startsWith("cid:", true) ||
@@ -411,15 +411,15 @@ class VidBoxProvider : MainAPI() {
             }
         }
 
-        val pageTitle = pageMeta(doc, "meta[property=og:title]")
+        val pageTitle = pageMeta(doc, "meta[property='og:title']")
             .removePrefix("Watch ")
             .replace(Regex("""\s+S\d+E\d+$""", RegexOption.IGNORE_CASE), "")
             .substringBefore(" (")
             .ifBlank { safeText(doc.selectFirst("main h1, main h2, h1, h2")?.text()) }
             .ifBlank { "VidBox" }
         val year = parseYear(
-            pageMeta(doc, "meta[property=video:release_date]") + " " +
-                pageMeta(doc, "meta[property=og:title]")
+            pageMeta(doc, "meta[property='video:release_date']") + " " +
+                pageMeta(doc, "meta[property='og:title']")
         )
 
         try {
