@@ -36,22 +36,29 @@ object VidBoxSubtitleCat {
             .trim()
     }
 
-    private fun scoreCandidate(title: String, year: Int?, candidate: String): Int {
+    private fun scoreCandidate(title: String, year: Int?, season: Int?, episode: Int?, candidate: String): Int {
         val wanted = normalize(title).split(" ").filter { it.length > 1 }.toSet()
         val foundText = normalize(candidate)
         var score = wanted.count { foundText.contains(it) } * 10
         if (wanted.isNotEmpty() && wanted.all { foundText.contains(it) }) score += 25
         if (year != null && candidate.contains(year.toString())) score += 20
+        if (season != null && episode != null) {
+            val compact = candidate.uppercase(Locale.ROOT).replace(Regex("""[^A-Z0-9]"""), "")
+            val s1 = "S" + season.toString().padStart(2, '0') + "E" + episode.toString().padStart(2, '0')
+            val s2 = "S" + season + "E" + episode
+            if (compact.contains(s1) || compact.contains(s2)) score += 40
+        }
         return score
     }
 
-    private fun getCandidates(doc: Document, title: String, year: Int?): List<SearchCandidate> {
+    private fun getCandidates(doc: Document, title: String, year: Int?, season: Int?, episode: Int?): List<SearchCandidate> {
         val candidates = LinkedHashMap<String, SearchCandidate>()
-        val anchors = doc.select("table a[href*=/subs/][href$=.html], a[href*=/subs/][href$=.html]")
+        val anchors = doc.select("table a[href*='/subs/'][href$='.html'], a[href*='/subs/'][href$='.html']")
         for (anchor in anchors) {
-            val href = anchor.absUrl("href").ifBlank { continue }
+            val href = anchor.absUrl("href")
+            if (href.isBlank()) continue
             val name = anchor.text().trim().ifBlank { anchor.attr("href") }
-            val score = scoreCandidate(title, year, name)
+            val score = scoreCandidate(title, year, season, episode, name)
             if (score <= 0) continue
             candidates[href] = SearchCandidate(name, href, score)
         }
@@ -64,8 +71,8 @@ object VidBoxSubtitleCat {
             val language = entry.selectFirst("img.flag")?.attr("alt")?.trim()?.lowercase().orEmpty()
             if (language != "vi" && language != "en") continue
             val link = entry.selectFirst("a[href$=.srt], a[href*=.srt]") ?: continue
-            val url = link.absUrl("href").ifBlank { continue }
-            if (!url.startsWith("https://www.subtitlecat.com/")) continue
+            val url = link.absUrl("href")
+            if (url.isBlank() || !url.startsWith("https://www.subtitlecat.com/")) continue
             val label = if (language == "vi") "Tiếng Việt" else "English"
             out.add(FoundSubtitle(language, label, url))
         }
@@ -82,25 +89,30 @@ object VidBoxSubtitleCat {
         val cleanTitle = title.trim()
         if (cleanTitle.isBlank()) return
 
-        val searchTitle = buildString {
-            append(cleanTitle)
-            if (year != null) append(" " + year)
-            if (season != null && episode != null) {
-                append(" S" + season.toString().padStart(2, '0') + "E" + episode.toString().padStart(2, '0'))
+        val episodeTag = if (season != null && episode != null) {
+            " S" + season.toString().padStart(2, '0') + "E" + episode.toString().padStart(2, '0')
+        } else {
+            ""
+        }
+        val searchTitles = listOf(
+            cleanTitle + (if (year != null) " " + year else "") + episodeTag,
+            cleanTitle + (if (year != null) " " + year else "")
+        ).distinct()
+
+        var candidates = emptyList<SearchCandidate>()
+        var searchUrl = ""
+        for (searchTitle in searchTitles) {
+            searchUrl = BASE + "/index.php?search=" + URLEncoder.encode(searchTitle, "UTF-8") + "&show=40"
+            val searchDoc = try {
+                app.get(searchUrl, headers = headers, timeout = 7L).document
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                continue
             }
+            candidates = getCandidates(searchDoc, cleanTitle, year, season, episode)
+            if (candidates.isNotEmpty()) break
         }
-        val encoded = URLEncoder.encode(searchTitle, "UTF-8")
-        val searchUrl = BASE + "/index.php?search=" + encoded + "&show=40"
-
-        val searchDoc = try {
-            app.get(searchUrl, headers = headers, timeout = 10L).document
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            return
-        }
-
-        val candidates = getCandidates(searchDoc, cleanTitle, year)
         if (candidates.isEmpty()) return
 
         val vietnamese = LinkedHashMap<String, FoundSubtitle>()
@@ -108,7 +120,7 @@ object VidBoxSubtitleCat {
 
         for (candidate in candidates) {
             val detailDoc = try {
-                app.get(candidate.url, headers = headers + mapOf("Referer" to searchUrl), timeout = 10L).document
+                app.get(candidate.url, headers = headers + mapOf("Referer" to searchUrl), timeout = 7L).document
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
