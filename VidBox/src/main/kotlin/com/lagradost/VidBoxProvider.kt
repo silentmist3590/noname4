@@ -102,7 +102,7 @@ class VidBoxProvider : MainAPI() {
 
     private fun parseCards(doc: Document): List<SearchResponse> {
         val out = LinkedHashMap<String, SearchResponse>()
-        val anchors = doc.select("a[href*=/movie/], a[href*=/tv/], a[href*=/anime/]")
+        val anchors = doc.select("a[href*='/movie/'], a[href*='/tv/'], a[href*='/anime/']")
         for (anchor in anchors) {
             val card = cardFromAnchor(anchor) ?: continue
             if (out.containsKey(card.url)) continue
@@ -112,7 +112,7 @@ class VidBoxProvider : MainAPI() {
                     this.posterUrl = card.poster
                     this.year = card.year
                 }
-                TvType.Anime -> newTvSeriesSearchResponse(card.title, card.url, TvType.Anime) {
+                TvType.Anime -> newAnimeSearchResponse(card.title, card.url, TvType.Anime) {
                     this.posterUrl = card.poster
                     this.year = card.year
                 }
@@ -413,7 +413,7 @@ class VidBoxProvider : MainAPI() {
 
         val pageTitle = pageMeta(doc, "meta[property=og:title]")
             .removePrefix("Watch ")
-            .replace(Regex("""\\s+S\\d+E\\d+$""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\s+S\d+E\d+$""", RegexOption.IGNORE_CASE), "")
             .substringBefore(" (")
             .ifBlank { safeText(doc.selectFirst("main h1, main h2, h1, h2")?.text()) }
             .ifBlank { "VidBox" }
