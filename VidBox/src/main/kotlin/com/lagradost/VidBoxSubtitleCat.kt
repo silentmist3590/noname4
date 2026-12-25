@@ -9,7 +9,7 @@ import java.util.Locale
 
 object VidBoxSubtitleCat {
     private const val BASE = "https://www.subtitlecat.com"
-    private const val MAX_DETAIL_PAGES = 4
+    private const val MAX_DETAIL_PAGES = 2
     private const val MAX_SUBTITLES = 2
 
     private val headers = mapOf(
@@ -104,7 +104,7 @@ object VidBoxSubtitleCat {
         for (searchTitle in searchTitles) {
             searchUrl = BASE + "/index.php?search=" + URLEncoder.encode(searchTitle, "UTF-8") + "&show=40"
             val searchDoc = try {
-                app.get(searchUrl, headers = headers, timeout = 7L).document
+                app.get(searchUrl, headers = headers, timeout = 5L).document
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
