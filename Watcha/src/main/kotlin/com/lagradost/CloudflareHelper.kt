@@ -1,3 +1,11 @@
+package com.lagradost // BẮT BUỘC CÓ DÒNG NÀY
+
+import android.annotation.SuppressLint
+// ... các import khác ...
+
+object CloudflareHelper {
+    // Nội dung code cũ của bạn
+}
 // Thay thế trong CloudflareHelper.kt
 private var savedCookies: String? = null
 
