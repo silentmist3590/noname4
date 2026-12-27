@@ -31,9 +31,16 @@ class VidBoxProvider : MainAPI() {
 
     override val mainPage = mainPageOf(
         "/home" to "Nổi bật",
-        "/search?type=movie" to "Phim lẻ",
-        "/search?type=movie&now_playing=true" to "Phim đang chiếu",
-        "/search?type=tv" to "Phim bộ",
+        "/search?type=movie&now_playing=true" to "Đang chiếu",
+        "/search?type=movie&trending=true" to "Phim lẻ thịnh hành",
+        "/search?type=tv&trending=true" to "Phim bộ thịnh hành",
+        "/search?type=tv&watch_provider=8" to "Netflix Originals",
+        "/search?type=tv&watch_provider=9" to "Amazon Prime",
+        "/search?type=tv&watch_provider=350" to "Apple TV+",
+        "/search?type=tv&watch_provider=337" to "Disney+",
+        "/search?type=movie&country=IN" to "Phim Ấn Độ",
+        "/search?type=tv&watch_provider=386" to "Peacock",
+        "/search?type=tv&watch_provider=1899" to "Max",
         "/search/anime" to "Anime"
     )
 
@@ -106,14 +113,19 @@ class VidBoxProvider : MainAPI() {
             image.attr("data-src"),
             image.attr("data-lazy-src"),
             image.attr("data-original"),
-            image.attr("src")
+            image.attr("src"),
+            image.attr("srcset").substringBefore(",").substringBefore(" ").trim()
         ).map { safeText(it) }
-            .firstOrNull { it.isNotBlank() && !it.startsWith("data:", true) }
+            .firstOrNull {
+                it.isNotBlank() &&
+                    !it.startsWith("data:", true) &&
+                    (it.startsWith("https://", true) || it.startsWith("http://", true) || it.startsWith("//"))
+            }
 
         val poster = posterRaw?.let { absoluteUrl(it) }
         return MediaCard(title, absoluteUrl(href), poster, year, type)
     }
-    private fun parseCards(doc: Document, limit: Int = 40): List<SearchResponse> {
+    private fun parseCards(doc: Document, limit: Int = 60): List<SearchResponse> {
         val out = LinkedHashMap<String, SearchResponse>()
         val anchors = doc.select("a[href*='/movie/'], a[href*='/tv/'], a[href*='/anime/']")
         for (anchor in anchors) {
@@ -150,7 +162,7 @@ class VidBoxProvider : MainAPI() {
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val url = pageUrl(request.data, page)
         val doc = app.get(url, headers = browserHeaders, timeout = 15L).document
-        val items = parseCards(doc, 40)
+        val items = parseCards(doc, 60)
         val hasNext = !request.data.contains("/home") && items.size >= 20
         return newHomePageResponse(request.name, items, hasNext)
     }
