@@ -1,6 +1,5 @@
 import com.lagradost.cloudstream3.gradle.tasks.CompileDexTask
 import org.gradle.api.tasks.Sync
-import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 
 plugins {
     kotlin("android")
@@ -11,7 +10,7 @@ cloudstream {
     description = "VidBox (vidbox.ac) - Movies, TV, Anime and SubtitleCat subtitles"
     authors = listOf("silentmist3590")
     status = 1
-    version = 6
+    version = 7
     tvTypes = listOf("Movie", "TvSeries", "Anime")
     iconUrl = "https://vidbox.ac/favicon.ico"
 }
@@ -23,21 +22,21 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
 }
 
-// The CloudStream Gradle plugin's compileDex task only dexes this module's
-// compileDebugKotlin output. Project dependencies are on the compile classpath,
-// but their classes are not bundled automatically into the .cs3 archive.
-// Bundle the extractor modules' compiled classes explicitly, while excluding
-// their own @CloudstreamPlugin entry points so VidBox remains a single plugin.
-val vidRiftKotlin = project(":VidRift").tasks.named("compileDebugKotlin", KotlinCompile::class.java)
-val nxshaKotlin = project(":Nxsha").tasks.named("compileDebugKotlin", KotlinCompile::class.java)
+// compileDex only packages VidBox's own Kotlin output. Add the compiled classes
+// from the two extractor modules explicitly; project dependencies alone do not
+// place their bytecode inside this .cs3 archive. Use task paths because Gradle
+// may not have registered dependency-project tasks when this script is evaluated.
+val vidRiftClasses = project(":VidRift").layout.buildDirectory.dir("tmp/kotlin-classes/debug")
+val nxshaClasses = project(":Nxsha").layout.buildDirectory.dir("tmp/kotlin-classes/debug")
 
 val bundleVidBoxExtractors = tasks.register<Sync>("bundleVidBoxExtractors") {
-    dependsOn(vidRiftKotlin, nxshaKotlin)
+    dependsOn(":VidRift:compileDebugKotlin", ":Nxsha:compileDebugKotlin")
 
-    from(vidRiftKotlin.map { it.destinationDirectory }) {
+    from(vidRiftClasses) {
+        // Each .cs3 must have exactly one @CloudstreamPlugin entry point.
         exclude("**/VidRiftPlugin*.class")
     }
-    from(nxshaKotlin.map { it.destinationDirectory }) {
+    from(nxshaClasses) {
         exclude("**/NxshaPlugin*.class")
     }
 
