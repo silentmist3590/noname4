@@ -7,7 +7,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import org.jsoup.nodes.Document
@@ -24,10 +26,52 @@ class VidBoxProvider : MainAPI() {
     override val hasMainPage = true
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.Anime)
 
+    // Use a normal full browser request profile. The older Android-TV UA was
+    // accepted by /home but VidBox returned empty result documents for /search.
     private val browserHeaders = mapOf(
-        "User-Agent" to "Mozilla/5.0 (Linux; Android 9; Android TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Accept-Language" to "en-US,en;q=0.9"
+        "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language" to "en-US,en;q=0.9",
+        "Upgrade-Insecure-Requests" to "1",
+        "Sec-Fetch-Dest" to "document",
+        "Sec-Fetch-Mode" to "navigate",
+        "Sec-Fetch-Site" to "same-origin"
     )
+
+    // VidBox's category routes can return an empty document when requested
+    // before a browser-like session has first visited /home. All concurrent
+    // home rails wait for this one-time warm-up so the shared HTTP client can
+    // retain any session cookies set by the site.
+    private val sessionMutex = Mutex()
+    @Volatile
+    private var siteSessionWarmed = false
+
+    private suspend fun warmSiteSession() {
+        if (siteSessionWarmed) return
+        sessionMutex.withLock {
+            if (!siteSessionWarmed) {
+                try {
+                    val response = app.get(
+                        "$mainUrl/home",
+                        headers = browserHeaders,
+                        timeout = 25L
+                    )
+                    VidBoxLogger.stage(
+                        "SESSION_WARMUP",
+                        "code=${response.code}; bytes=${response.text.length}; " +
+                            "title=${response.document.title()}"
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    VidBoxLogger.stage("SESSION_WARMUP_ERROR", "GET /home failed", e)
+                } finally {
+                    // Avoid making every row independently retry a failed warm-up.
+                    siteSessionWarmed = true
+                }
+            }
+        }
+    }
 
     // Every home category is rendered as a horizontal poster rail.
     // Use MainPageData explicitly so getMainPage can preserve this layout.
@@ -164,7 +208,16 @@ class VidBoxProvider : MainAPI() {
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val url = pageUrl(request.data, page)
         try {
-            val response = app.get(url, headers = browserHeaders, timeout = 20L)
+            // Initialise a session before category requests. getMainPage is
+            // called concurrently for each rail, so this gate prevents /search
+            // from racing the first /home request.
+            warmSiteSession()
+
+            val requestHeaders = browserHeaders + mapOf(
+                "Referer" to "$mainUrl/home"
+            )
+            val response = app.get(url, headers = requestHeaders, timeout = 25L)
+            val html = response.text
             val doc = response.document
             val anchors = doc.select("a[href*='/movie/'], a[href*='/tv/'], a[href*='/anime/']")
             val posterAnchors = anchors.count { it.selectFirst("img") != null }
@@ -180,19 +233,18 @@ class VidBoxProvider : MainAPI() {
 
             VidBoxLogger.stage(
                 "MAIN_PAGE",
-                "name=${request.name}; page=$page; url=$url; anchors=${anchors.size}; " +
+                "name=${request.name}; page=$page; code=${response.code}; bytes=${html.length}; " +
+                    "title=${doc.title()}; url=$url; anchors=${anchors.size}; " +
                     "posterAnchors=$posterAnchors; parsed=${items.size}; hasNext=$hasNext; " +
                     "first=${items.take(3).joinToString(" | ") { it.name }}"
             )
 
             if (items.isEmpty()) {
-                val samples = anchors.take(5).joinToString(" || ") { anchor ->
-                    "href=${anchor.attr("href")}; alt=${anchor.selectFirst("img")?.attr("alt")}; " +
-                        "src=${anchor.selectFirst("img")?.attr("src")}"
-                }
+                val bodyPreview = safeText(doc.body()?.text()).take(240)
                 VidBoxLogger.stage(
                     "MAIN_PAGE_EMPTY",
-                    "name=${request.name}; page=$page; url=$url; samples=$samples"
+                    "name=${request.name}; page=$page; code=${response.code}; " +
+                        "bytes=${html.length}; title=${doc.title()}; body=$bodyPreview; url=$url"
                 )
             }
 
