@@ -13,6 +13,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import org.jsoup.nodes.Document
+import org.json.JSONObject
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -198,6 +199,101 @@ class VidBoxProvider : MainAPI() {
         return out.values.toList()
     }
 
+    private fun routeQueryParams(data: String): Map<String, String> {
+        return runCatching {
+            val rawQuery = URI(absoluteUrl(data)).rawQuery.orEmpty()
+            if (rawQuery.isBlank()) return@runCatching emptyMap()
+            rawQuery.split("&").mapNotNull { part ->
+                val key = part.substringBefore("=", "").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                val value = part.substringAfter("=", "")
+                URLDecoder.decode(key, "UTF-8") to URLDecoder.decode(value, "UTF-8")
+            }.toMap()
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun discoverApiUrl(data: String, page: Int): String {
+        val query = routeQueryParams(data)
+        val params = linkedMapOf(
+            "type" to (query["type"] ?: "all"),
+            "page" to page.toString(),
+            "sort" to (query["sort"] ?: "popularity"),
+            "genre" to (query["genre"] ?: "all"),
+            "year" to (query["year"] ?: "all"),
+            "watch_provider" to (query["watch_provider"] ?: "all"),
+            "country" to (query["country"] ?: "all"),
+            "rating" to (query["rating"] ?: "all"),
+            "now_playing" to if (query["now_playing"] == "true") "true" else "false",
+            "trending" to if (query["trending"] == "true") "true" else "false"
+        )
+        query["q"]?.takeIf { it.isNotBlank() }?.let { params["q"] = it }
+        val encoded = params.entries.joinToString("&") { (key, value) ->
+            "${URLEncoder.encode(key, "UTF-8")}=${URLEncoder.encode(value, "UTF-8")}"
+        }
+        return "$mainUrl/api/search/discover?$encoded"
+    }
+
+    private fun parseDiscoverResponse(
+        body: String,
+        defaultType: String,
+        limit: Int = 60
+    ): Pair<List<SearchResponse>, Int> {
+        val root = JSONObject(body)
+        val results = root.optJSONArray("results")
+        val totalPages = root.optInt("total_pages", 1).coerceAtLeast(1)
+        val out = LinkedHashMap<String, SearchResponse>()
+
+        if (results != null) {
+            for (index in 0 until minOf(results.length(), limit)) {
+                val item = results.optJSONObject(index) ?: continue
+                val id = item.optString("id").trim()
+                if (id.isBlank()) continue
+
+                val mediaType = item.optString("media_type")
+                    .ifBlank { defaultType }
+                    .lowercase()
+                val isTv = mediaType == "tv" || defaultType == "tv"
+                val kind = if (isTv) "tv" else "movie"
+                val title = item.optString(if (isTv) "name" else "title")
+                    .ifBlank {
+                        item.optString(if (isTv) "title" else "name")
+                    }
+                    .trim()
+                if (title.isBlank()) continue
+
+                val posterPath = item.optString("poster_path").trim()
+                val poster = when {
+                    posterPath.isBlank() || posterPath == "null" -> null
+                    posterPath.startsWith("https://", true) || posterPath.startsWith("http://", true) -> posterPath
+                    else -> "https://image.tmdb.org/t/p/w342" +
+                        (if (posterPath.startsWith("/")) posterPath else "/$posterPath")
+                }
+
+                val date = if (isTv) {
+                    item.optString("first_air_date")
+                } else {
+                    item.optString("release_date")
+                }
+                val year = parseYear(date)
+                val url = "$mainUrl/$kind/$id"
+
+                val response = if (isTv) {
+                    newTvSeriesSearchResponse(title, url, TvType.TvSeries) {
+                        this.posterUrl = poster
+                        this.year = year
+                    }
+                } else {
+                    newMovieSearchResponse(title, url, TvType.Movie) {
+                        this.posterUrl = poster
+                        this.year = year
+                    }
+                }
+                out[url] = response
+            }
+        }
+
+        return out.values.toList() to totalPages
+    }
+
     private fun pageUrl(data: String, page: Int): String {
         val base = absoluteUrl(data)
         if (page <= 1) return base
@@ -206,57 +302,67 @@ class VidBoxProvider : MainAPI() {
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val url = pageUrl(request.data, page)
+        val routePath = request.data.substringBefore("?").trimEnd('/')
+        val isHomeRoute = routePath.endsWith("/home")
+        val isAnimeRoute = routePath.endsWith("/search/anime")
+
         try {
-            // Initialise a session before category requests. getMainPage is
-            // called concurrently for each rail, so this gate prevents /search
-            // from racing the first /home request.
-            warmSiteSession()
+            val requestHeaders = browserHeaders + mapOf("Referer" to "$mainUrl/home")
 
-            val requestHeaders = browserHeaders + mapOf(
-                "Referer" to "$mainUrl/home"
-            )
-            val response = app.get(url, headers = requestHeaders, timeout = 25L)
-            val html = response.text
-            val doc = response.document
-            val anchors = doc.select("a[href*='/movie/'], a[href*='/tv/'], a[href*='/anime/']")
-            val posterAnchors = anchors.count { it.selectFirst("img") != null }
-            val items = parseCards(doc, 60)
+            // Featured and anime pages are currently server-rendered as HTML.
+            // Movie/TV category pages are client-rendered, so their raw HTML
+            // contains no cards. Read the same JSON API used by VidBox itself.
+            if (isHomeRoute || isAnimeRoute) {
+                if (isAnimeRoute) warmSiteSession()
+                val url = pageUrl(request.data, page)
+                val response = app.get(url, headers = requestHeaders, timeout = 25L)
+                val html = response.text
+                val doc = response.document
+                val items = parseCards(doc, 60)
+                val hasNext = isAnimeRoute && items.isNotEmpty() && items.size >= 20
 
-            // VidBox returns 20 title cards per page for film/TV categories.
-            // The /search/anime listing is larger and is also paginated.
-            val isHomeRoute = request.data.substringBefore("?").trimEnd('/').endsWith("/home")
-            val hasNext = !isHomeRoute && items.isNotEmpty() && (
-                items.size >= 20 ||
-                    doc.selectFirst("a[rel=next], a[aria-label*=Next], a[href*='page=']") != null
+                VidBoxLogger.stage(
+                    "MAIN_PAGE_HTML",
+                    "name=${request.name}; page=$page; code=${response.code}; bytes=${html.length}; " +
+                        "title=${doc.title()}; url=$url; parsed=${items.size}; hasNext=$hasNext"
                 )
+                if (items.isEmpty()) {
+                    VidBoxLogger.stage(
+                        "MAIN_PAGE_HTML_EMPTY",
+                        "name=${request.name}; page=$page; code=${response.code}; " +
+                            "bytes=${html.length}; title=${doc.title()}; body=${safeText(doc.body()?.text()).take(240)}"
+                    )
+                }
+                return newHomePageResponse(request, items, hasNext)
+            }
+
+            val apiUrl = discoverApiUrl(request.data, page)
+            val response = app.get(apiUrl, headers = requestHeaders, timeout = 25L)
+            val defaultType = routeQueryParams(request.data)["type"] ?: "all"
+            val (items, totalPages) = parseDiscoverResponse(response.text, defaultType, 60)
+            val hasNext = items.isNotEmpty() && page < totalPages
 
             VidBoxLogger.stage(
-                "MAIN_PAGE",
-                "name=${request.name}; page=$page; code=${response.code}; bytes=${html.length}; " +
-                    "title=${doc.title()}; url=$url; anchors=${anchors.size}; " +
-                    "posterAnchors=$posterAnchors; parsed=${items.size}; hasNext=$hasNext; " +
+                "MAIN_PAGE_API",
+                "name=${request.name}; page=$page; code=${response.code}; api=$apiUrl; " +
+                    "parsed=${items.size}; totalPages=$totalPages; hasNext=$hasNext; " +
                     "first=${items.take(3).joinToString(" | ") { it.name }}"
             )
-
             if (items.isEmpty()) {
-                val bodyPreview = safeText(doc.body()?.text()).take(240)
                 VidBoxLogger.stage(
-                    "MAIN_PAGE_EMPTY",
+                    "MAIN_PAGE_API_EMPTY",
                     "name=${request.name}; page=$page; code=${response.code}; " +
-                        "bytes=${html.length}; title=${doc.title()}; body=$bodyPreview; url=$url"
+                        "bytes=${response.text.length}; body=${response.text.take(300)}"
                 )
             }
 
-            // Keep horizontalImages from MainPageRequest; the old overload
-            // (request.name, ...) silently discarded that layout metadata.
             return newHomePageResponse(request, items, hasNext)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             VidBoxLogger.stage(
                 "MAIN_PAGE_ERROR",
-                "name=${request.name}; page=$page; url=$url",
+                "name=${request.name}; page=$page; route=${request.data}",
                 e
             )
             return newHomePageResponse(request, emptyList(), false)
