@@ -7,7 +7,7 @@ cloudstream {
     description = "VidBox (vidbox.ac) - Movies, TV, Anime and SubtitleCat subtitles"
     authors = listOf("silentmist3590")
     status = 1
-    version = 1
+    version = 2
     tvTypes = listOf("Movie", "TvSeries", "Anime")
     iconUrl = "https://vidbox.ac/favicon.ico"
 }
