@@ -11,11 +11,11 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import org.jsoup.nodes.Document
-import org.json.JSONObject
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
-import java.util.Locale
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
 
 class VidBoxProvider : MainAPI() {
     override var mainUrl = "https://vidbox.ac"
@@ -476,78 +476,170 @@ class VidBoxProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val ref = parseWatchRef(data) ?: return false
+        val ref = parseWatchRef(data)
+        VidBoxLogger.stage("LOAD_LINKS", "START data=$data")
+
+        if (ref == null) {
+            VidBoxLogger.stage("ERROR", "Không phân tích được watch data: $data")
+            VidBoxLogger.copyToClipboard("VidBox: watch data không hợp lệ")
+            return false
+        }
+
         val watchUrl = watchData(
             ref.kind,
             ref.id,
             ref.season ?: 1,
             ref.episode ?: 1
         )
-        val servers = serversFor(ref)
-        if (servers.isEmpty()) return false
-
-        // Resolve the independent VidBox server templates with a small
-        // concurrency limit to avoid one default iframe and avoid dozens of
-        // simultaneous requests on low-memory Android TV devices.
-        val semaphore = Semaphore(permits = 3)
-        val foundLinks = java.util.Collections.synchronizedList(mutableListOf<ExtractorLink>())
-        val foundSubtitles = java.util.Collections.synchronizedList(mutableListOf<SubtitleFile>())
-
-        coroutineScope {
-            servers.map { server ->
-                async {
-                    semaphore.withPermit {
-                        try {
-                            withTimeoutOrNull(4_000L) {
-                                loadExtractor(
-                                    server.url,
-                                    watchUrl,
-                                    { subtitle -> foundSubtitles.add(subtitle) },
-                                    { link -> foundLinks.add(link) }
-                                )
-                            }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                            false
-                        }
-                    }
-                }
-            }.awaitAll()
+        val mediaData = if (ref.kind == "tv") {
+            mainUrl + "/tv/" + ref.id + "/" + (ref.season ?: 1) + "/" + (ref.episode ?: 1)
+        } else {
+            mainUrl + "/" + ref.kind + "/" + ref.id
         }
 
-        val extractedLinks = synchronized(foundLinks) {
-            foundLinks.toList().distinctBy { it.url }
+        val seenLinks = Collections.synchronizedSet(mutableSetOf<String>())
+        val seenSubtitles = Collections.synchronizedSet(mutableSetOf<String>())
+        val linkCount = AtomicInteger(0)
+        val subtitleCount = AtomicInteger(0)
+
+        val safeLink: (ExtractorLink) -> Unit = { link ->
+            val isNew = synchronized(seenLinks) { seenLinks.add(link.url) }
+            if (isNew) {
+                synchronized(callback) { callback.invoke(link) }
+                linkCount.incrementAndGet()
+                VidBoxLogger.stage("LINK", "FOUND ${link.name} | ${link.url.take(220)}")
+            }
         }
-        val extractedSubtitles = synchronized(foundSubtitles) {
-            foundSubtitles.toList().distinctBy { it.url }
-        }
-
-        // Emit on the caller coroutine after all independent extractors return.
-        extractedLinks.forEach(callback)
-        extractedSubtitles.forEach(subtitleCallback)
-
-        val emitted = extractedLinks.isNotEmpty()
-
-        // SubtitleCat is queried only after a real CloudStream ExtractorLink
-        // was resolved; iframe wrappers are never reported as playable media.
-        if (emitted && !ref.title.isNullOrBlank()) {
-            try {
-                withTimeoutOrNull(8_000L) {
-                    VidBoxSubtitleCat.fetch(
-                        title = ref.title,
-                        year = ref.year,
-                        season = ref.season,
-                        episode = ref.episode,
-                        subtitleCallback = subtitleCallback
-                    )
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
+        val safeSubtitle: (SubtitleFile) -> Unit = { subtitle ->
+            val isNew = synchronized(seenSubtitles) { seenSubtitles.add(subtitle.url) }
+            if (isNew) {
+                synchronized(subtitleCallback) { subtitleCallback.invoke(subtitle) }
+                subtitleCount.incrementAndGet()
+                VidBoxLogger.stage("SUBTITLE", "FOUND ${subtitle.lang} | ${subtitle.url.take(180)}")
             }
         }
 
-        return emitted
+        try {
+            VidBoxLogger.stage(
+                "LOAD_LINKS",
+                "Media=${ref.kind}/${ref.id} S${ref.season ?: 1}E${ref.episode ?: 1}; resolve VidRift 4K"
+            )
+
+            // VidBox's 4K button points to embed.vidrift.net. This host requires
+            // the dedicated VidRift API/WebView extractor for signed source metadata.
+            if (ref.kind == "movie" || ref.kind == "tv") {
+                val vidRiftResult = try {
+                    withTimeoutOrNull(26_000L) {
+                        VidRiftExtractor().invoke(mediaData, safeSubtitle, safeLink)
+                    } ?: false
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    VidBoxLogger.stage("ERROR", "VidRift extractor lỗi: ${e.message}", e)
+                    false
+                }
+                VidBoxLogger.stage(
+                    "VIDRIFT",
+                    "result=$vidRiftResult links=${linkCount.get()} subs=${subtitleCount.get()}"
+                )
+            }
+
+            // Prime/Netflix/Hotstar and language variants use nxsha.space. The
+            // site has a dynamic /api/servers + /api/sources flow, not simple iframes.
+            if (linkCount.get() == 0 && (ref.kind == "movie" || ref.kind == "tv")) {
+                VidBoxLogger.stage("LOAD_LINKS", "VidRift chưa có link; thử Nxsha API")
+                val nxshaResult = try {
+                    withTimeoutOrNull(30_000L) {
+                        NxshaExtractor().invoke(mediaData, safeSubtitle, safeLink)
+                    } ?: false
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    VidBoxLogger.stage("ERROR", "Nxsha extractor lỗi: ${e.message}", e)
+                    false
+                }
+                VidBoxLogger.stage(
+                    "NXSHA",
+                    "result=$nxshaResult links=${linkCount.get()} subs=${subtitleCount.get()}"
+                )
+            }
+
+            // Use standard CloudStream extractors only for the remaining public
+            // VidBox servers. Language aliases are covered by NxshaExtractor above.
+            if (linkCount.get() == 0) {
+                val preferred = setOf(
+                    "Orion", "Nova", "Premium", "Max", "Vidspark",
+                    "Vidfast", "Vidcore", "Rock", "2Embed", "Cinemaos",
+                    "Vidnest", "Tongo", "Echo", "Vidking", "111",
+                    "Bravo", "Peachify", "Flicky", "Rive"
+                )
+                val fallbackServers = serversFor(ref)
+                    .filter { it.name in preferred }
+                    .distinctBy { it.url }
+                VidBoxLogger.stage("LOAD_LINKS", "Thử ${fallbackServers.size} server extractor chuẩn")
+
+                val semaphore = Semaphore(permits = 3)
+                coroutineScope {
+                    fallbackServers.map { server ->
+                        async {
+                            semaphore.withPermit {
+                                val before = linkCount.get()
+                                val resolved = try {
+                                    withTimeoutOrNull(7_000L) {
+                                        loadExtractor(server.url, watchUrl, safeSubtitle, safeLink)
+                                    } ?: false
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    VidBoxLogger.stage("SERVER_ERROR", "${server.name}: ${e.message}", e)
+                                    false
+                                }
+                                VidBoxLogger.stage(
+                                    "SERVER",
+                                    "${server.name}: resolved=$resolved newLinks=${linkCount.get() - before}"
+                                )
+                            }
+                        }
+                    }.awaitAll()
+                }
+            }
+
+            if (linkCount.get() > 0 && !ref.title.isNullOrBlank()) {
+                try {
+                    withTimeoutOrNull(8_000L) {
+                        VidBoxSubtitleCat.fetch(
+                            title = ref.title,
+                            year = ref.year,
+                            season = ref.season,
+                            episode = ref.episode,
+                            subtitleCallback = safeSubtitle
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    VidBoxLogger.stage("SUBTITLE_ERROR", "SubtitleCat: ${e.message}", e)
+                }
+            }
+
+            val success = linkCount.get() > 0
+            VidBoxLogger.stage(
+                if (success) "LOAD_LINKS" else "ERROR",
+                "END success=$success links=${linkCount.get()} subtitles=${subtitleCount.get()} media=$mediaData"
+            )
+            return success
+        } catch (e: CancellationException) {
+            VidBoxLogger.stage("ERROR", "loadLinks cancelled: ${e.message}", e)
+            throw e
+        } catch (e: Exception) {
+            VidBoxLogger.stage("ERROR", "loadLinks lỗi: ${e.message}", e)
+            return linkCount.get() > 0
+        } finally {
+            // One clipboard copy per playback attempt; no repeated TV popups.
+            VidBoxLogger.copyToClipboard(
+                if (linkCount.get() > 0) "VidBox LoadLinks: ${linkCount.get()} link"
+                else "VidBox LoadLinks: không tìm thấy link"
+            )
+        }
     }
 }
