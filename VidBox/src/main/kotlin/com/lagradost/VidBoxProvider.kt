@@ -29,19 +29,21 @@ class VidBoxProvider : MainAPI() {
         "Accept-Language" to "en-US,en;q=0.9"
     )
 
+    // Every home category is rendered as a horizontal poster rail.
+    // Use MainPageData explicitly so getMainPage can preserve this layout.
     override val mainPage = mainPageOf(
-        "/home" to "Nổi bật",
-        "/search?type=movie&now_playing=true" to "Đang chiếu",
-        "/search?type=movie&trending=true" to "Phim lẻ thịnh hành",
-        "/search?type=tv&trending=true" to "Phim bộ thịnh hành",
-        "/search?type=tv&watch_provider=8" to "Netflix Originals",
-        "/search?type=tv&watch_provider=9" to "Amazon Prime",
-        "/search?type=tv&watch_provider=350" to "Apple TV+",
-        "/search?type=tv&watch_provider=337" to "Disney+",
-        "/search?type=movie&country=IN" to "Phim Ấn Độ",
-        "/search?type=tv&watch_provider=386" to "Peacock",
-        "/search?type=tv&watch_provider=1899" to "Max",
-        "/search/anime" to "Anime"
+        MainPageData("Nổi bật", "/home", true),
+        MainPageData("Đang chiếu", "/search?type=movie&now_playing=true", true),
+        MainPageData("Phim lẻ thịnh hành", "/search?type=movie&trending=true", true),
+        MainPageData("Phim bộ thịnh hành", "/search?type=tv&trending=true", true),
+        MainPageData("Netflix Originals", "/search?type=tv&watch_provider=8", true),
+        MainPageData("Amazon Prime", "/search?type=tv&watch_provider=9", true),
+        MainPageData("Apple TV+", "/search?type=tv&watch_provider=350", true),
+        MainPageData("Disney+", "/search?type=tv&watch_provider=337", true),
+        MainPageData("Phim Ấn Độ", "/search?type=movie&country=IN", true),
+        MainPageData("Peacock", "/search?type=tv&watch_provider=386", true),
+        MainPageData("Max", "/search?type=tv&watch_provider=1899", true),
+        MainPageData("Anime", "/search/anime", true)
     )
 
     private data class MediaCard(
@@ -161,10 +163,52 @@ class VidBoxProvider : MainAPI() {
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val url = pageUrl(request.data, page)
-        val doc = app.get(url, headers = browserHeaders, timeout = 15L).document
-        val items = parseCards(doc, 60)
-        val hasNext = !request.data.contains("/home") && items.size >= 20
-        return newHomePageResponse(request.name, items, hasNext)
+        try {
+            val response = app.get(url, headers = browserHeaders, timeout = 20L)
+            val doc = response.document
+            val anchors = doc.select("a[href*='/movie/'], a[href*='/tv/'], a[href*='/anime/']")
+            val posterAnchors = anchors.count { it.selectFirst("img") != null }
+            val items = parseCards(doc, 60)
+
+            // VidBox returns 20 title cards per page for film/TV categories.
+            // The /search/anime listing is larger and is also paginated.
+            val isHomeRoute = request.data.substringBefore("?").trimEnd('/').endsWith("/home")
+            val hasNext = !isHomeRoute && items.isNotEmpty() && (
+                items.size >= 20 ||
+                    doc.selectFirst("a[rel=next], a[aria-label*=Next], a[href*='page=']") != null
+                )
+
+            VidBoxLogger.stage(
+                "MAIN_PAGE",
+                "name=${request.name}; page=$page; url=$url; anchors=${anchors.size}; " +
+                    "posterAnchors=$posterAnchors; parsed=${items.size}; hasNext=$hasNext; " +
+                    "first=${items.take(3).joinToString(" | ") { it.name }}"
+            )
+
+            if (items.isEmpty()) {
+                val samples = anchors.take(5).joinToString(" || ") { anchor ->
+                    "href=${anchor.attr("href")}; alt=${anchor.selectFirst("img")?.attr("alt")}; " +
+                        "src=${anchor.selectFirst("img")?.attr("src")}"
+                }
+                VidBoxLogger.stage(
+                    "MAIN_PAGE_EMPTY",
+                    "name=${request.name}; page=$page; url=$url; samples=$samples"
+                )
+            }
+
+            // Keep horizontalImages from MainPageRequest; the old overload
+            // (request.name, ...) silently discarded that layout metadata.
+            return newHomePageResponse(request, items, hasNext)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            VidBoxLogger.stage(
+                "MAIN_PAGE_ERROR",
+                "name=${request.name}; page=$page; url=$url",
+                e
+            )
+            return newHomePageResponse(request, emptyList(), false)
+        }
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
