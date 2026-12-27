@@ -73,7 +73,10 @@ object VidBoxLogger {
             append(" | Android ").append(Build.VERSION.RELEASE)
             append(" (SDK ").append(Build.VERSION.SDK_INT).append(")\n")
             append("========================================\n")
+            append("=== VIDBOX TRACE ===\n")
             append(dump())
+            append("\n\n=== NXSHA EXTRACTOR TRACE ===\n")
+            append(runCatching { NxshaLogger.dump() }.getOrDefault("Nxsha logger chưa có dữ liệu"))
         }
 
         Handler(Looper.getMainLooper()).post {
