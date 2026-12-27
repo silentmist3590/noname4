@@ -507,11 +507,12 @@ class VidBoxProvider : MainAPI() {
         // A subtitle lookup is useful only after at least one playable source
         // was resolved. Title/year travel with the playback data so this does
         // not need another request to the VidBox watch page.
-        if (emitted && !ref.title.isNullOrBlank()) {
+        val subtitleTitle = ref.title
+        if (emitted && !subtitleTitle.isNullOrBlank()) {
             try {
                 withTimeoutOrNull(8_000L) {
                     VidBoxSubtitleCat.fetch(
-                        title = ref.title,
+                        title = subtitleTitle,
                         year = ref.year,
                         season = ref.season,
                         episode = ref.episode,
@@ -525,7 +526,5 @@ class VidBoxProvider : MainAPI() {
         }
 
         return emitted
-    }
-
     }
 }
