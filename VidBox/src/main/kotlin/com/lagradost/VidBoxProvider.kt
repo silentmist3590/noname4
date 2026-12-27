@@ -7,11 +7,10 @@ import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.jsoup.nodes.Document
 import org.json.JSONObject
 import java.net.URI
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Locale
 
@@ -29,8 +28,9 @@ class VidBoxProvider : MainAPI() {
 
     override val mainPage = mainPageOf(
         "/home" to "Đề xuất",
-        "/search?type=movie" to "Phim lẻ",
-        "/search?type=tv" to "Phim bộ",
+        "/search?type=movie&now_playing=true" to "Phim đang chiếu",
+        "/search?type=movie&trending=true" to "Phim lẻ thịnh hành",
+        "/search?type=tv&trending=true" to "Phim bộ thịnh hành",
         "/search/anime" to "Anime"
     )
 
@@ -46,7 +46,9 @@ class VidBoxProvider : MainAPI() {
         val kind: String,
         val id: String,
         val season: Int? = null,
-        val episode: Int? = null
+        val episode: Int? = null,
+        val title: String? = null,
+        val year: Int? = null
     )
 
     private data class EmbedServer(
@@ -100,7 +102,7 @@ class VidBoxProvider : MainAPI() {
         return MediaCard(title, absoluteUrl(href), poster, year, type)
     }
 
-    private fun parseCards(doc: Document): List<SearchResponse> {
+    private fun parseCards(doc: Document, limit: Int = 40): List<SearchResponse> {
         val out = LinkedHashMap<String, SearchResponse>()
         val anchors = doc.select("a[href*='/movie/'], a[href*='/tv/'], a[href*='/anime/']")
         for (anchor in anchors) {
@@ -122,6 +124,7 @@ class VidBoxProvider : MainAPI() {
                 }
             }
             out[card.url] = item
+            if (out.size >= limit) break
         }
         return out.values.toList()
     }
@@ -136,7 +139,7 @@ class VidBoxProvider : MainAPI() {
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val url = pageUrl(request.data, page)
         val doc = app.get(url, headers = browserHeaders, timeout = 15L).document
-        val items = parseCards(doc)
+        val items = parseCards(doc, 40)
         val hasNext = !request.data.contains("/home") && items.size >= 20
         return newHomePageResponse(request.name, items, hasNext)
     }
@@ -155,7 +158,7 @@ class VidBoxProvider : MainAPI() {
         for (url in urls) {
             try {
                 val doc = app.get(url, headers = browserHeaders, timeout = 15L).document
-                parseCards(doc).forEach { item ->
+                parseCards(doc, 50).forEach { item ->
                     out.putIfAbsent(item.url, item)
                 }
             } catch (e: CancellationException) {
@@ -170,15 +173,27 @@ class VidBoxProvider : MainAPI() {
         return safeText(doc.selectFirst(selector)?.attr("content"))
     }
 
-    private fun watchData(kind: String, id: String, season: Int = 1, episode: Int = 1): String {
-        return when (kind) {
+    private fun watchData(
+        kind: String,
+        id: String,
+        season: Int = 1,
+        episode: Int = 1,
+        title: String? = null,
+        year: Int? = null
+    ): String {
+        val base = when (kind) {
             "tv" -> mainUrl + "/watch/tv/" + id + "?s=" + season + "&e=" + episode
             "anime" -> mainUrl + "/watch/anime/" + id + "?ep=" + episode
             else -> mainUrl + "/watch/movie/" + id
         }
+        val extras = ArrayList<String>()
+        if (!title.isNullOrBlank()) extras.add("title=" + URLEncoder.encode(title, "UTF-8"))
+        if (year != null) extras.add("year=" + year)
+        if (extras.isEmpty()) return base
+        return base + (if (base.contains("?")) "&" else "?") + extras.joinToString("&")
     }
 
-    private fun buildEpisodes(doc: Document, kind: String, id: String, bodyText: String): List<Episode> {
+    private fun buildEpisodes(doc: Document, kind: String, id: String, bodyText: String, title: String, year: Int?): List<Episode> {
         val visibleEpisodeNumbers = doc.select("h2, h3, h4").mapNotNull { element ->
             Regex("""(?i)Episode\s*(\d+)""").find(element.text())?.groupValues?.getOrNull(1)?.toIntOrNull()
         }.distinct().sorted()
@@ -197,7 +212,7 @@ class VidBoxProvider : MainAPI() {
 
         val out = ArrayList<Episode>(count)
         for (number in 1..count) {
-            val data = watchData(kind, id, season, number)
+            val data = watchData(kind, id, season, number, title, year)
             out.add(newEpisode(data) {
                 this.name = "Tập " + number
                 this.season = season
@@ -254,7 +269,7 @@ class VidBoxProvider : MainAPI() {
             Regex("""(?i)Format\s*MOVIE""").containsMatchIn(bodyText)
 
         if (kind == "movie" || animeMovie) {
-            val data = watchData(kind, id)
+            val data = watchData(kind, id, title = title, year = year)
             return newMovieLoadResponse(title, canonicalUrl, TvType.Movie, data) {
                 this.posterUrl = poster
                 this.backgroundPosterUrl = backdrop
@@ -265,7 +280,7 @@ class VidBoxProvider : MainAPI() {
             }
         }
 
-        val episodes = buildEpisodes(doc, kind, id, bodyText)
+        val episodes = buildEpisodes(doc, kind, id, bodyText, title, year)
         val type = if (kind == "anime") TvType.Anime else TvType.TvSeries
         return newTvSeriesLoadResponse(title, canonicalUrl, type, episodes) {
             this.posterUrl = poster
@@ -289,64 +304,20 @@ class VidBoxProvider : MainAPI() {
         val kind = match.groupValues[1]
         val id = match.groupValues[2]
         val query = data.substringAfter("?", "")
+
         val season = Regex("""(?:^|&)s=(\d+)""").find(query)?.groupValues?.getOrNull(1)?.toIntOrNull()
         val episode = if (kind == "anime") {
             Regex("""(?:^|&)ep=(\d+)""").find(query)?.groupValues?.getOrNull(1)?.toIntOrNull()
         } else {
             Regex("""(?:^|&)e=(\d+)""").find(query)?.groupValues?.getOrNull(1)?.toIntOrNull()
         }
-        return WatchRef(kind, id, season, episode)
+        val encodedTitle = Regex("""(?:^|&)title=([^&]*)""").find(query)?.groupValues?.getOrNull(1)
+        val title = encodedTitle?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrNull() }
+        val year = Regex("""(?:^|&)year=(\d+)""").find(query)?.groupValues?.getOrNull(1)?.toIntOrNull()
+
+        return WatchRef(kind, id, season, episode, title, year)
     }
 
-    private suspend fun startOfficialWatch(ref: WatchRef, returnTo: String) {
-        val payload = JSONObject()
-            .put("type", ref.kind)
-            .put("id", ref.id)
-            .put("context", "start")
-            .put("returnTo", returnTo)
-
-        if (ref.kind == "tv") {
-            payload.put("season", ref.season ?: 1)
-            payload.put("episode", ref.episode ?: 1)
-        } else if (ref.kind == "anime") {
-            payload.put("episode", ref.episode ?: 1)
-        }
-
-        try {
-            app.post(
-                mainUrl + "/api/watch/start",
-                headers = browserHeaders + mapOf(
-                    "Content-Type" to "application/json",
-                    "Origin" to mainUrl,
-                    "Referer" to returnTo
-                ),
-                requestBody = payload.toString().toRequestBody("application/json".toMediaType()),
-                timeout = 10L
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun parseEmbeds(doc: Document): List<EmbedServer> {
-        val out = LinkedHashMap<String, EmbedServer>()
-        val nodes = doc.select("iframe[src], [title='Video player'][src], [data-original-tag=iframe][src]")
-        for (node in nodes) {
-            val raw = node.attr("src").trim()
-            if (raw.isBlank() || raw.startsWith("cid:", true) ||
-                raw.startsWith("about:", true) || raw.startsWith("data:", true)
-            ) continue
-
-            val src = absoluteUrl(raw).replace("&amp;", "&")
-            if (!src.startsWith("https://") && !src.startsWith("http://")) continue
-            val serverName = safeText(node.attr("data-provider-name"))
-                .ifBlank { safeText(node.attr("title")) }
-                .ifBlank { "VidBox server" }
-            out.putIfAbsent(src, EmbedServer(serverName, src))
-        }
-        return out.values.take(6)
-    }
 
     private fun isDirectMedia(url: String): ExtractorLinkType? {
         val path = runCatching { URI(url).path.lowercase() }.getOrDefault(url.lowercase())
@@ -358,6 +329,141 @@ class VidBoxProvider : MainAPI() {
         }
     }
 
+
+    /**
+     * VidBox's 4K button opens Vidrift. The Vidrift page itself is an iframe
+     * wrapper; its own player obtains real MP4/HLS URLs from /api/source/{type}.
+     * Reuse that public player flow instead of returning the wrapper iframe as
+     * if it were a playable video.
+     */
+    private suspend fun resolveVidrift(
+        ref: WatchRef,
+        watchUrl: String,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        if (ref.kind != "movie" && ref.kind != "tv") return false
+
+        val embedBase = "https://embed.vidrift.net"
+        val season = ref.season ?: 1
+        val episode = ref.episode ?: 1
+        val embedPath = if (ref.kind == "tv") {
+            "/embed/tv/" + ref.id + "/" + season + "/" + episode + "?autoplay=true"
+        } else {
+            "/embed/movie/" + ref.id + "?autoplay=true"
+        }
+        val embedUrl = embedBase + embedPath
+
+        val pageResponse = try {
+            app.get(
+                embedUrl,
+                headers = browserHeaders + mapOf(
+                    "Referer" to watchUrl,
+                    "Origin" to mainUrl
+                ),
+                referer = watchUrl,
+                timeout = 10L
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return false
+        }
+
+        val scriptText = pageResponse.document.select("script")
+            .joinToString("\n") { it.data().ifBlank { it.html() } }
+        val metaJson = Regex(
+            """var\s+embedMeta\s*=\s*(\{.*?\});""",
+            setOf(RegexOption.DOT_MATCHES_ALL)
+        ).find(scriptText)?.groupValues?.getOrNull(1) ?: return false
+
+        val meta = runCatching { JSONObject(metaJson) }.getOrNull() ?: return false
+        val playbackToken = meta.optString("playbackToken").trim()
+        if (playbackToken.isBlank()) return false
+
+        val parent = meta.optString("parent").trim().ifBlank { "vidbox.ac" }
+        val sourcePath = if (ref.kind == "tv") {
+            "tv/" + ref.id + "/" + season + "/" + episode
+        } else {
+            "movie/" + ref.id
+        }
+        val sourceUrl = embedBase + "/api/source/" + sourcePath +
+            "?token=" + URLEncoder.encode(playbackToken, "UTF-8") +
+            "&provider=rigel" +
+            "&parent=" + URLEncoder.encode(parent, "UTF-8") +
+            "&hevc=0"
+
+        val sourceResponse = try {
+            app.get(
+                sourceUrl,
+                headers = browserHeaders + mapOf(
+                    "Referer" to embedUrl,
+                    "Origin" to embedBase
+                ),
+                cookies = pageResponse.cookies,
+                referer = embedUrl,
+                timeout = 10L
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return false
+        }
+
+        val sourceData = runCatching { JSONObject(sourceResponse.text) }.getOrNull() ?: return false
+        val streams = sourceData.optJSONArray("streams") ?: return false
+        var emitted = false
+        val maxStreams = minOf(streams.length(), 8)
+
+        for (index in 0 until maxStreams) {
+            val stream = streams.optJSONObject(index) ?: continue
+            val streamUrl = stream.optString("url").ifBlank { stream.optString("proxyUrl") }.trim()
+            if (!streamUrl.startsWith("https://") && !streamUrl.startsWith("http://")) continue
+
+            val streamType = stream.optString("type").lowercase(Locale.ROOT)
+            val linkType = isDirectMedia(streamUrl) ?: when {
+                streamType.contains("mp4") || streamType.contains("video") -> ExtractorLinkType.VIDEO
+                streamType.contains("dash") || streamType.contains("mpd") -> ExtractorLinkType.DASH
+                streamType.contains("hls") || streamType.contains("m3u8") -> ExtractorLinkType.M3U8
+                else -> continue
+            }
+            val streamName = stream.optString("name").trim().ifBlank { "Rigel " + (index + 1) }
+
+            callback(
+                newExtractorLink(
+                    name,
+                    name + " • 4K • " + streamName,
+                    streamUrl,
+                    linkType
+                ) {
+                    this.referer = embedUrl
+                    this.headers = browserHeaders + mapOf("Origin" to embedBase)
+                }
+            )
+            emitted = true
+        }
+
+        return emitted
+    }
+
+    private fun fallbackServers(ref: WatchRef): List<EmbedServer> {
+        val season = ref.season ?: 1
+        val episode = ref.episode ?: 1
+        return when (ref.kind) {
+            "movie" -> listOf(
+                EmbedServer("Orion", "https://vidsrc.sh/embed/movie/" + ref.id + "?autoplay=1"),
+                EmbedServer("Vidfast", "https://vidfast.vc/movie/" + ref.id + "?autoplay=true")
+            )
+            "tv" -> listOf(
+                EmbedServer("Orion", "https://vidsrc.sh/embed/tv/" + ref.id + "/" + season + "/" + episode + "?autoplay=1"),
+                EmbedServer("Vidfast", "https://vidfast.vc/tv/" + ref.id + "/" + season + "/" + episode + "?autoplay=true")
+            )
+            "anime" -> listOf(
+                EmbedServer("AniSrc", "https://anisrc.ru/embed/anime/" + ref.id + "/" + episode + "-sub?autoplay=1&autonext=0")
+            )
+            else -> emptyList()
+        }
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -366,47 +472,51 @@ class VidBoxProvider : MainAPI() {
     ): Boolean {
         val ref = parseWatchRef(data) ?: return false
         val watchUrl = watchData(ref.kind, ref.id, ref.season ?: 1, ref.episode ?: 1)
-        val returnTo = mainUrl + "/" + ref.kind + "/" + ref.id
+        var emitted = false
 
-        // This is the same public watch-start action invoked by VidBox's Play control.
-        // No CAPTCHA/security check is bypassed here.
-        startOfficialWatch(ref, returnTo)
-
-        val doc = try {
-            app.get(
-                watchUrl,
-                headers = browserHeaders + mapOf("Referer" to returnTo),
-                referer = returnTo,
-                timeout = 20L
-            ).document
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            return false
+        // VidBox's "4K" provider is Vidrift. Resolve its public player API to
+        // the MP4/HLS stream URLs instead of passing a JavaScript iframe to ExoPlayer.
+        if (ref.kind == "movie" || ref.kind == "tv") {
+            try {
+                emitted = resolveVidrift(ref, watchUrl, callback)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            }
         }
 
-        var emitted = false
-        for (server in parseEmbeds(doc)) {
-            try {
-                val directType = isDirectMedia(server.url)
-                if (directType != null) {
-                    callback(
-                        newExtractorLink(
-                            name,
-                            name + " • " + server.name,
-                            server.url,
-                            directType
-                        ) {
-                            this.referer = watchUrl
-                            this.headers = browserHeaders
-                        }
-                    )
-                    emitted = true
-                } else {
-                    val resolved = withTimeoutOrNull(7_000L) {
+        // Keep a small fallback list. Do not try Nova here: its current player
+        // presents an interactive CAPTCHA gate, which CloudStream must not bypass.
+        if (!emitted) {
+            for (server in fallbackServers(ref)) {
+                try {
+                    val resolved = withTimeoutOrNull(5_000L) {
                         loadExtractor(server.url, watchUrl, subtitleCallback, callback)
                     } ?: false
-                    if (resolved) emitted = true
+                    if (resolved) {
+                        emitted = true
+                        break
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        // A subtitle lookup is useful only after at least one playable source
+        // was resolved. Title/year travel with the playback data so this does
+        // not need another request to the VidBox watch page.
+        if (emitted && !ref.title.isNullOrBlank()) {
+            try {
+                withTimeoutOrNull(8_000L) {
+                    VidBoxSubtitleCat.fetch(
+                        title = ref.title,
+                        year = ref.year,
+                        season = ref.season,
+                        episode = ref.episode,
+                        subtitleCallback = subtitleCallback
+                    )
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -414,33 +524,8 @@ class VidBoxProvider : MainAPI() {
             }
         }
 
-        val pageTitle = safeText(doc.title())
-            .removePrefix("Watch ")
-            .replace(Regex("""\s+S\d+E\d+$""", RegexOption.IGNORE_CASE), "")
-            .substringBefore(" (")
-            .ifBlank { safeText(doc.selectFirst("main h1, main h2, h1, h2")?.text()).substringBefore(" (") }
-            .ifBlank { pageMeta(doc, "meta[property='og:title']").removePrefix("Watch ").substringBefore(" (") }
-            .ifBlank { "VidBox" }
-        val year = parseYear(
-            pageMeta(doc, "meta[property='video:release_date']") + " " +
-                pageMeta(doc, "meta[property='og:title']") + " " + doc.title()
-        )
-
-        try {
-            withTimeoutOrNull(18_000L) {
-                VidBoxSubtitleCat.fetch(
-                    title = pageTitle,
-                    year = year,
-                    season = ref.season,
-                    episode = ref.episode,
-                    subtitleCallback = subtitleCallback
-                )
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-        }
-
         return emitted
+    }
+
     }
 }
