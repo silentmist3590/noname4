@@ -2,10 +2,13 @@ package com.lagradost
 
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.ExtractorLink
-import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.loadExtractor
-import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import org.jsoup.nodes.Document
 import org.json.JSONObject
@@ -27,10 +30,10 @@ class VidBoxProvider : MainAPI() {
     )
 
     override val mainPage = mainPageOf(
-        "/home" to "Đề xuất",
+        "/home" to "Nổi bật",
+        "/search?type=movie" to "Phim lẻ",
         "/search?type=movie&now_playing=true" to "Phim đang chiếu",
-        "/search?type=movie&trending=true" to "Phim lẻ thịnh hành",
-        "/search?type=tv&trending=true" to "Phim bộ thịnh hành",
+        "/search?type=tv" to "Phim bộ",
         "/search/anime" to "Anime"
     )
 
@@ -77,31 +80,39 @@ class VidBoxProvider : MainAPI() {
         val href = anchor.attr("href").ifBlank { return null }
         if (href.contains("/watch/")) return null
 
-        val match = Regex("""/(movie|tv|anime)/(\d+)""").find(href) ?: return null
-        val kind = match.groupValues[1]
-        val image = anchor.selectFirst("img")
-        val title = safeText(image?.attr("alt"))
+        // Home page contains hero/CTA anchors before the actual poster card.
+        // Accept only a real poster image with an alt title to avoid letting
+        // "See More" or "Watch ..." anchors mask the proper card on dedupe.
+        val image = anchor.selectFirst("img") ?: return null
+        val title = safeText(image.attr("alt"))
             .ifBlank { safeText(anchor.selectFirst("h2, h3, h4")?.text()) }
-            .ifBlank { safeText(anchor.text()).lineSequence().firstOrNull().orEmpty() }
             .ifBlank { return null }
 
-        val fullText = safeText(anchor.text()) + " " + title
-        val year = parseYear(fullText)
-        val isAnimeMovie = kind == "anime" && fullText.contains("MOVIE", true)
+        val path = runCatching { URI(absoluteUrl(href)).path }.getOrNull()
+            ?: href.substringBefore("?")
+        val match = Regex("""^/(movie|tv|anime)/(\d+)/?$""").find(path) ?: return null
+        val kind = match.groupValues[1]
+
+        val cardText = safeText(anchor.text()) + " " + safeText(anchor.parent()?.text())
+        val year = parseYear(cardText)
+        val isAnimeMovie = kind == "anime" && cardText.contains("MOVIE", true)
         val type = when {
             kind == "movie" || isAnimeMovie -> TvType.Movie
             kind == "anime" -> TvType.Anime
             else -> TvType.TvSeries
         }
-        val poster = sequenceOf(
-            image?.attr("data-src"),
-            image?.attr("data-lazy-src"),
-            image?.attr("src")
-        ).map { safeText(it) }.firstOrNull { it.isNotBlank() }?.let { absoluteUrl(it) }
 
+        val posterRaw = sequenceOf(
+            image.attr("data-src"),
+            image.attr("data-lazy-src"),
+            image.attr("data-original"),
+            image.attr("src")
+        ).map { safeText(it) }
+            .firstOrNull { it.isNotBlank() && !it.startsWith("data:", true) }
+
+        val poster = posterRaw?.let { absoluteUrl(it) }
         return MediaCard(title, absoluteUrl(href), poster, year, type)
     }
-
     private fun parseCards(doc: Document, limit: Int = 40): List<SearchResponse> {
         val out = LinkedHashMap<String, SearchResponse>()
         val anchors = doc.select("a[href*='/movie/'], a[href*='/tv/'], a[href*='/anime/']")
@@ -319,147 +330,130 @@ class VidBoxProvider : MainAPI() {
     }
 
 
-    private fun isDirectMedia(url: String): ExtractorLinkType? {
-        val path = runCatching { URI(url).path.lowercase() }.getOrDefault(url.lowercase())
-        return when {
-            path.endsWith(".m3u8") -> ExtractorLinkType.M3U8
-            path.endsWith(".mpd") -> ExtractorLinkType.DASH
-            path.endsWith(".mp4") || path.endsWith(".mkv") -> ExtractorLinkType.VIDEO
-            else -> null
-        }
+    private fun movieServers(ref: WatchRef): List<EmbedServer> {
+        val id = ref.id
+        val templates = listOf(
+            "Orion" to "https://vidsrc.sh/embed/movie/{id}?autoplay=1",
+            "Nova" to "https://vaplayer.ru/embed/movie/{id}?autoplay=true",
+            "4K" to "https://embed.vidrift.net/embed/movie/{id}?autoplay=true",
+            "Premium" to "https://www.vidy.st/movie/{id}?color=DC2626&autoplay=true",
+            "Max" to "https://ythd.org/embed/{id}",
+            "Vidpro" to "https://vixsrc.to/movie/{id}",
+            "Vidspark" to "https://vidnest.pro/movie/{id}?autoplay=true",
+            "Vidfast" to "https://vidfast.vc/movie/{id}?autoplay=true",
+            "Nxsha" to "https://nxsha.space/embed/movie/{id}?lang=en&autoplay=true&sub=en",
+            "Vidcore" to "https://vidcore.net/movie/{id}?autoPlay=true&sub=en",
+            "Rock" to "https://vidrock.net/embed/movie/{id}?autoplay=true",
+            "2Embed" to "https://2embed.stream/embed/movie/{id}",
+            "Cinemaos" to "https://cinemaos.tech/player/{id}",
+            "Prime" to "https://nxsha.space/embed/movie/{id}?lang=en&autoplay=true&one_server=true&server=OrVid-[Multi-Lang]",
+            "Netflix" to "https://nxsha.space/embed/movie/{id}?lang=en&autoplay=true&one_server=true&server=ZetPly-[Multi-Lang]",
+            "Hotstar" to "https://nxsha.space/embed/movie/{id}?lang=en&autoplay=true&one_server=true&server=QsPly-[Multi-Lang]",
+            "Vidnest" to "https://vidnest.fun/movie/{id}",
+            "Tongo" to "https://www.nontongo.win/embed/movie/{id}",
+            "Echo" to "https://vidlink.pro/movie/{id}?primaryColor=white&secondaryColor=white&iconColor=white&title=false&poster=true&autoplay=true",
+            "Mplay" to "https://rozgarlelo.modiplay.xyz/embed/tmdb/movie?id={id}",
+            "Bravo" to "https://moviesapi.vip/movie/{id}",
+            "Vidking" to "https://www.vidking.net/embed/movie/{id}?autoplay=true",
+            "111" to "https://111movies.net/movie/{id}",
+            "Jade" to "https://superflixapi.lifestyle/filme/{id}",
+            "French" to "https://frembed.uno/embed/movie/{id}",
+            "Spanish" to "https://nxsha.space/embed/movie/{id}?lang=es&autoplay=true&sub=es",
+            "Hindi" to "https://nxsha.space/embed/movie/{id}?lang=hindi&autoplay=true",
+            "Tamil" to "https://nxsha.space/embed/movie/{id}?lang=tamil&autoplay=true",
+            "Telugu" to "https://nxsha.space/embed/movie/{id}?lang=telugu&autoplay=true",
+            "Arab" to "https://nxsha.space/embed/movie/{id}?lang=ar&autoplay=true&sub=ar",
+            "French 2" to "https://nxsha.space/embed/movie/{id}?lang=fr&autoplay=true&sub=fr",
+            "Brazil" to "https://nxsha.space/embed/movie/{id}?lang=pt&autoplay=true&sub=pt",
+            "Rus" to "https://nxsha.space/embed/movie/{id}?lang=ru&autoplay=true&sub=ru",
+            "German" to "https://nxsha.space/embed/movie/{id}?lang=de&autoplay=true&sub=de",
+            "Italy" to "https://vixsrc.to/movie/{id}?lang=it",
+            "Italy 2" to "https://nxsha.space/embed/movie/{id}?lang=it&autoplay=true&sub=it",
+            "Japan" to "https://nxsha.space/embed/movie/{id}?lang=ja&autoplay=true&sub=ja",
+            "Polish" to "https://nxsha.space/embed/movie/{id}?lang=pl&autoplay=true&sub=pl",
+            "PT" to "https://nxsha.space/embed/movie/{id}?lang=pt&autoplay=true&sub=pt",
+            "Thai" to "https://nxsha.space/embed/movie/{id}?lang=th&autoplay=true&sub=th",
+            "Turkish" to "https://nxsha.space/embed/movie/{id}?lang=tr&autoplay=true&sub=tr",
+            "Rive" to "https://www.rivestream.app/embed?type=movie&id={id}",
+            "Flicky" to "https://flicky.host/embed/movie/?id={id}",
+            "Peachify" to "https://peachify.top/embed/movie/{id}?autoplay=true&sub=English"
+        )
+        return templates.map { (name, template) ->
+            EmbedServer(name, template.replace("{id}", id))
+        }.distinctBy { it.url }
     }
 
-
-    /**
-     * VidBox's 4K button opens Vidrift. The Vidrift page itself is an iframe
-     * wrapper; its own player obtains real MP4/HLS URLs from /api/source/{type}.
-     * Reuse that public player flow instead of returning the wrapper iframe as
-     * if it were a playable video.
-     */
-    private suspend fun resolveVidrift(
-        ref: WatchRef,
-        watchUrl: String,
-        callback: (ExtractorLink) -> Unit
-    ): Boolean {
-        if (ref.kind != "movie" && ref.kind != "tv") return false
-
-        val embedBase = "https://embed.vidrift.net"
+    private fun tvServers(ref: WatchRef): List<EmbedServer> {
+        val id = ref.id
         val season = ref.season ?: 1
         val episode = ref.episode ?: 1
-        val embedPath = if (ref.kind == "tv") {
-            "/embed/tv/" + ref.id + "/" + season + "/" + episode + "?autoplay=true"
-        } else {
-            "/embed/movie/" + ref.id + "?autoplay=true"
-        }
-        val embedUrl = embedBase + embedPath
-
-        val pageResponse = try {
-            app.get(
-                embedUrl,
-                headers = browserHeaders + mapOf(
-                    "Referer" to watchUrl,
-                    "Origin" to mainUrl
-                ),
-                referer = watchUrl,
-                timeout = 10L
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            return false
-        }
-
-        val scriptText = pageResponse.document.select("script")
-            .joinToString("\n") { it.data().ifBlank { it.html() } }
-        val metaJson = Regex(
-            """var\s+embedMeta\s*=\s*(\{.*?\});""",
-            setOf(RegexOption.DOT_MATCHES_ALL)
-        ).find(scriptText)?.groupValues?.getOrNull(1) ?: return false
-
-        val meta = runCatching { JSONObject(metaJson) }.getOrNull() ?: return false
-        val playbackToken = meta.optString("playbackToken").trim()
-        if (playbackToken.isBlank()) return false
-
-        val parent = meta.optString("parent").trim().ifBlank { "vidbox.ac" }
-        val sourcePath = if (ref.kind == "tv") {
-            "tv/" + ref.id + "/" + season + "/" + episode
-        } else {
-            "movie/" + ref.id
-        }
-        val sourceUrl = embedBase + "/api/source/" + sourcePath +
-            "?token=" + URLEncoder.encode(playbackToken, "UTF-8") +
-            "&provider=rigel" +
-            "&parent=" + URLEncoder.encode(parent, "UTF-8") +
-            "&hevc=0"
-
-        val sourceResponse = try {
-            app.get(
-                sourceUrl,
-                headers = browserHeaders + mapOf(
-                    "Referer" to embedUrl,
-                    "Origin" to embedBase
-                ),
-                cookies = pageResponse.cookies,
-                referer = embedUrl,
-                timeout = 10L
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            return false
-        }
-
-        val sourceData = runCatching { JSONObject(sourceResponse.text) }.getOrNull() ?: return false
-        val streams = sourceData.optJSONArray("streams") ?: return false
-        var emitted = false
-        val maxStreams = minOf(streams.length(), 8)
-
-        for (index in 0 until maxStreams) {
-            val stream = streams.optJSONObject(index) ?: continue
-            val streamUrl = stream.optString("url").ifBlank { stream.optString("proxyUrl") }.trim()
-            if (!streamUrl.startsWith("https://") && !streamUrl.startsWith("http://")) continue
-
-            val streamType = stream.optString("type").lowercase(Locale.ROOT)
-            val linkType = isDirectMedia(streamUrl) ?: when {
-                streamType.contains("mp4") || streamType.contains("video") -> ExtractorLinkType.VIDEO
-                streamType.contains("dash") || streamType.contains("mpd") -> ExtractorLinkType.DASH
-                streamType.contains("hls") || streamType.contains("m3u8") -> ExtractorLinkType.M3U8
-                else -> continue
-            }
-            val streamName = stream.optString("name").trim().ifBlank { "Rigel " + (index + 1) }
-
-            callback(
-                newExtractorLink(
-                    name,
-                    name + " • 4K • " + streamName,
-                    streamUrl,
-                    linkType
-                ) {
-                    this.referer = embedUrl
-                    this.headers = browserHeaders + mapOf("Origin" to embedBase)
-                }
-            )
-            emitted = true
-        }
-
-        return emitted
+        val idSeasonEpisode = "$id/$season/$episode"
+        val templates = listOf(
+            "Orion" to "https://vidsrc.sh/embed/tv/$idSeasonEpisode?autoplay=1",
+            "Nova" to "https://vaplayer.ru/embed/tv/$idSeasonEpisode?autoplay=true",
+            "4K" to "https://embed.vidrift.net/embed/tv/$idSeasonEpisode?autoplay=true",
+            "Premium" to "https://www.vidy.st/tv/$idSeasonEpisode?color=DC2626&nextEpisode=true&episodeSelector=true&autoplayNextEpisode=true&autoplay=true",
+            "Vidpro" to "https://vixsrc.to/tv/$idSeasonEpisode",
+            "Max" to "https://ythd.org/embed/$id/$season-$episode",
+            "Vidspark" to "https://vidnest.pro/tv/$idSeasonEpisode?autoplay=true",
+            "Vidfast" to "https://vidfast.vc/tv/$idSeasonEpisode?autoplay=true",
+            "Nxsha" to "https://nxsha.space/embed/tv/$idSeasonEpisode?lang=en&autoplay=true&sub=en",
+            "Vidcore" to "https://vidcore.net/tv/$idSeasonEpisode?autoPlay=true&sub=en",
+            "Rock" to "https://vidrock.net/embed/tv/$idSeasonEpisode?autoplay=true&nextbutton=false&episodeselector=false",
+            "Primesrc" to "https://primesrc.me/embed/tv?tmdb=$id&season=$season&episode=$episode",
+            "2Embed" to "https://www.2embed.stream/embed/tv/$idSeasonEpisode",
+            "Cinemaos" to "https://cinemaos.tech/player/$idSeasonEpisode",
+            "Prime" to "https://nxsha.space/embed/tv/$idSeasonEpisode?lang=en&autoplay=true&one_server=true&server=OrVid-[Multi-Lang]",
+            "Netflix" to "https://nxsha.space/embed/tv/$idSeasonEpisode?lang=en&autoplay=true&one_server=true&server=ZetPly-[Multi-Lang]",
+            "Hotstar" to "https://nxsha.space/embed/tv/$idSeasonEpisode?lang=en&autoplay=true&one_server=true&server=QsPly-[Multi-Lang]",
+            "Vidnest" to "https://vidnest.fun/tv/$idSeasonEpisode",
+            "Tongo" to "https://www.nontongo.win/embed/tv/$idSeasonEpisode",
+            "Echo" to "https://vidlink.pro/tv/$idSeasonEpisode?primaryColor=white&secondaryColor=white&iconColor=white&title=false&poster=true&autoplay=true",
+            "Mplay" to "https://rozgarlelo.modiplay.xyz/embed/tmdb/tv?id=$id&s=$season&e=$episode",
+            "Xpass" to "https://play.xpass.top/e/tv/$idSeasonEpisode",
+            "Bravo" to "https://moviesapi.vip/tv/$idSeasonEpisode",
+            "Vidking" to "https://www.vidking.net/embed/tv/$idSeasonEpisode?autoplay=true&episodeSelector=true",
+            "111" to "https://111movies.net/tv/$idSeasonEpisode",
+            "Jade" to "https://superflixapi.lifestyle/serie/$idSeasonEpisode",
+            "French" to "https://frembed.uno/embed/serie/$id?sa=$season&epi=$episode",
+            "Spanish" to "https://nxsha.space/embed/tv/$idSeasonEpisode?lang=es&autoplay=true&sub=es",
+            "Hindi" to "https://nxsha.space/embed/tv/$idSeasonEpisode?lang=hindi&autoplay=true",
+            "Tamil" to "https://nxsha.space/embed/tv/$idSeasonEpisode?lang=tamil&autoplay=true",
+            "Telugu" to "https://nxsha.space/embed/tv/$idSeasonEpisode?lang=telugu&autoplay=true",
+            "Arab" to "https://nxsha.space/embed/tv/$idSeasonEpisode?lang=ar&autoplay=true&sub=ar",
+            "French 2" to "https://nxsha.space/embed/tv/$idSeasonEpisode?lang=fr&autoplay=true&sub=fr",
+            "Brazil" to "https://nxsha.space/embed/tv/$idSeasonEpisode?lang=pt&autoplay=true&sub=pt",
+            "Rus" to "https://nxsha.space/embed/tv/$idSeasonEpisode?lang=ru&autoplay=true&sub=ru",
+            "German" to "https://nxsha.space/embed/tv/$idSeasonEpisode?lang=de&autoplay=true&sub=de",
+            "Italy" to "https://vixsrc.to/tv/$idSeasonEpisode?lang=it",
+            "Italy 2" to "https://nxsha.space/embed/tv/$idSeasonEpisode?lang=it&autoplay=true&sub=it",
+            "Japan" to "https://nxsha.space/embed/tv/$idSeasonEpisode?lang=ja&autoplay=true&sub=ja",
+            "Polish" to "https://nxsha.space/embed/tv/$idSeasonEpisode?lang=pl&autoplay=true&sub=pl",
+            "PT" to "https://nxsha.space/embed/tv/$idSeasonEpisode?lang=pt&autoplay=true&sub=pt",
+            "Thai" to "https://nxsha.space/embed/tv/$idSeasonEpisode?lang=th&autoplay=true&sub=th",
+            "Turkish" to "https://nxsha.space/embed/tv/$idSeasonEpisode?lang=tr&autoplay=true&sub=tr",
+            "Rive" to "https://www.rivestream.app/embed?type=tv&id=$id&season=$season&episode=$episode",
+            "Flicky" to "https://flicky.host/embed/tv/?id=$id/$season/$episode",
+            "Peachify" to "https://peachify.top/embed/tv/$idSeasonEpisode?autoplay=true&sub=English"
+        )
+        return templates.map { (name, url) -> EmbedServer(name, url) }
+            .distinctBy { it.url }
     }
 
-    private fun fallbackServers(ref: WatchRef): List<EmbedServer> {
-        val season = ref.season ?: 1
+    private fun animeServers(ref: WatchRef): List<EmbedServer> {
+        val id = ref.id
         val episode = ref.episode ?: 1
+        return listOf(
+            EmbedServer("AniSrc SUB", "https://anisrc.ru/embed/anime/$id/$episode-sub?autoplay=1&autonext=0"),
+            EmbedServer("AniSrc DUB", "https://anisrc.ru/embed/anime/$id/$episode-dub?autoplay=1&autonext=0")
+        )
+    }
+
+    private fun serversFor(ref: WatchRef): List<EmbedServer> {
         return when (ref.kind) {
-            "movie" -> listOf(
-                EmbedServer("Orion", "https://vidsrc.sh/embed/movie/" + ref.id + "?autoplay=1"),
-                EmbedServer("Vidfast", "https://vidfast.vc/movie/" + ref.id + "?autoplay=true")
-            )
-            "tv" -> listOf(
-                EmbedServer("Orion", "https://vidsrc.sh/embed/tv/" + ref.id + "/" + season + "/" + episode + "?autoplay=1"),
-                EmbedServer("Vidfast", "https://vidfast.vc/tv/" + ref.id + "/" + season + "/" + episode + "?autoplay=true")
-            )
-            "anime" -> listOf(
-                EmbedServer("AniSrc", "https://anisrc.ru/embed/anime/" + ref.id + "/" + episode + "-sub?autoplay=1&autonext=0")
-            )
+            "movie" -> movieServers(ref)
+            "tv" -> tvServers(ref)
+            "anime" -> animeServers(ref)
             else -> emptyList()
         }
     }
@@ -471,48 +465,65 @@ class VidBoxProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val ref = parseWatchRef(data) ?: return false
-        val watchUrl = watchData(ref.kind, ref.id, ref.season ?: 1, ref.episode ?: 1)
-        var emitted = false
+        val watchUrl = watchData(
+            ref.kind,
+            ref.id,
+            ref.season ?: 1,
+            ref.episode ?: 1
+        )
+        val servers = serversFor(ref)
+        if (servers.isEmpty()) return false
 
-        // VidBox's "4K" provider is Vidrift. Resolve its public player API to
-        // the MP4/HLS stream URLs instead of passing a JavaScript iframe to ExoPlayer.
-        if (ref.kind == "movie" || ref.kind == "tv") {
-            try {
-                emitted = resolveVidrift(ref, watchUrl, callback)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-            }
-        }
+        // Resolve the independent VidBox server templates with a small
+        // concurrency limit to avoid one default iframe and avoid dozens of
+        // simultaneous requests on low-memory Android TV devices.
+        val semaphore = Semaphore(permits = 3)
+        val foundLinks = java.util.Collections.synchronizedList(mutableListOf<ExtractorLink>())
+        val foundSubtitles = java.util.Collections.synchronizedList(mutableListOf<SubtitleFile>())
 
-        // Keep a small fallback list. Do not try Nova here: its current player
-        // presents an interactive CAPTCHA gate, which CloudStream must not bypass.
-        if (!emitted) {
-            for (server in fallbackServers(ref)) {
-                try {
-                    val resolved = withTimeoutOrNull(5_000L) {
-                        loadExtractor(server.url, watchUrl, subtitleCallback, callback)
-                    } ?: false
-                    if (resolved) {
-                        emitted = true
-                        break
+        coroutineScope {
+            servers.map { server ->
+                async {
+                    semaphore.withPermit {
+                        try {
+                            withTimeoutOrNull(4_000L) {
+                                loadExtractor(
+                                    server.url,
+                                    watchUrl,
+                                    { subtitle -> foundSubtitles.add(subtitle) },
+                                    { link -> foundLinks.add(link) }
+                                )
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            false
+                        }
                     }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
                 }
-            }
+            }.awaitAll()
         }
 
-        // A subtitle lookup is useful only after at least one playable source
-        // was resolved. Title/year travel with the playback data so this does
-        // not need another request to the VidBox watch page.
-        val subtitleTitle = ref.title
-        if (emitted && !subtitleTitle.isNullOrBlank()) {
+        val extractedLinks = synchronized(foundLinks) {
+            foundLinks.toList().distinctBy { it.url }
+        }
+        val extractedSubtitles = synchronized(foundSubtitles) {
+            foundSubtitles.toList().distinctBy { it.url }
+        }
+
+        // Emit on the caller coroutine after all independent extractors return.
+        extractedLinks.forEach(callback)
+        extractedSubtitles.forEach(subtitleCallback)
+
+        val emitted = extractedLinks.isNotEmpty()
+
+        // SubtitleCat is queried only after a real CloudStream ExtractorLink
+        // was resolved; iframe wrappers are never reported as playable media.
+        if (emitted && !ref.title.isNullOrBlank()) {
             try {
                 withTimeoutOrNull(8_000L) {
                     VidBoxSubtitleCat.fetch(
-                        title = subtitleTitle,
+                        title = ref.title,
                         year = ref.year,
                         season = ref.season,
                         episode = ref.episode,
