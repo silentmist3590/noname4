@@ -11,7 +11,7 @@ cloudstream {
     language = "en"
     description = "Watcha - Discover Movies & TV Shows with great stories"
     authors = listOf("silentmist3590")
-    version = 2
+    version = 3
     status = 1
     tvTypes = listOf("Movie", "TvSeries")
 }
