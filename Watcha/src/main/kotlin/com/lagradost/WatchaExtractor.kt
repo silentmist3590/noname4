@@ -4,10 +4,12 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.lagradost.cloudstream3.SubtitleFile
@@ -34,6 +36,7 @@ import java.util.concurrent.atomic.AtomicReference
 class WatchaExtractor {
 
     companion object {
+        private const val TAG = "Watcha"
         private const val DEFAULT_UA =
             "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"
         private const val REST_OS_UA = "trailers.to-UA"
@@ -47,7 +50,7 @@ class WatchaExtractor {
         private val MEDIA_EXT_RE = Regex("""\.(?:m3u8|mpd|mp4|webm)(?:[?#]|$)""", RegexOption.IGNORE_CASE)
         private val SUB_EXT_RE = Regex("""\.(?:vtt|srt|ass)(?:[?#]|$)""", RegexOption.IGNORE_CASE)
         private val JUNK_MEDIA_RE = Regex(
-            """(?:doubleclick|googlesyndication|adserver|analytics|pixel|trailer|preview|teaser|thumb|sprite|poster|storyboard|banner|promo|333xbet)""",
+            """(?:doubleclick|googlesyndication|adserver|analytics|pixel|trailer|preview|teaser|thumb|sprite|poster|storyboard|banner|promo|333xbet|favicon|\.js(?:[?#]|$)|\.css(?:[?#]|$)|\.png(?:[?#]|$)|\.jpg(?:[?#]|$)|\.webp(?:[?#]|$))""",
             RegexOption.IGNORE_CASE
         )
 
@@ -77,8 +80,15 @@ class WatchaExtractor {
         """
     }
 
+    private data class CapturedMedia(
+        val url: String,
+        val referer: String,
+        val origin: String,
+        val acceptHint: String
+    )
+
     private data class WebSub(val url: String, val label: String)
-    private data class Sniffed(val media: Set<String>, val subs: List<WebSub>, val referer: String)
+    private data class Sniffed(val media: List<CapturedMedia>, val subs: List<WebSub>)
 
     private fun currentUa(): String = userAgent.ifBlank { DEFAULT_UA }
 
@@ -111,7 +121,7 @@ class WatchaExtractor {
         try {
             subtitleCallback(SubtitleFile(label, url))
         } catch (e: LinkageError) {
-            println("Watcha: subtitle API mismatch ($label): ${e.message}")
+            Log.w(TAG, "Subtitle API mismatch ($label): ${e.message}")
         } catch (_: Throwable) {
         }
     }
@@ -122,71 +132,77 @@ class WatchaExtractor {
         callback: (ExtractorLink) -> Unit
     ): Boolean = withContext(Dispatchers.IO) {
         val target = WatchaConfig.parseTarget(data) ?: run {
-            println("Watcha: invalid data=$data")
+            Log.w(TAG, "Invalid target data=$data")
             return@withContext false
         }
+
+        val pageUrl = WatchaConfig.watchUrl(target)
+        Log.i(TAG, "Opening watch page: $pageUrl")
 
         // Tải phụ đề công khai song song (ưu tiên Tiếng Việt, dự phòng Tiếng Anh)
         val subsJob = async(Dispatchers.IO) {
             runCatching { fetchKeylessSubtitles(target) }.getOrDefault(emptyList())
         }
 
-        val seenUrls = HashSet<String>()
         val emittedSubs = Collections.synchronizedSet(HashSet<String>())
+        val sniffed = try {
+            sniffPage(pageUrl)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "sniffPage($pageUrl) error: ${e.message}")
+            Sniffed(emptyList(), emptyList())
+        }
+
+        sniffed.subs
+            .filter { emittedSubs.add(it.url) }
+            .take(WatchaConfig.MAX_WEB_SUBS)
+            .forEach { sub ->
+                safeEmitSub(subtitleCallback, normalizeSubLabel(sub.label, sub.url), sub.url)
+            }
+
+        // Ưu tiên HLS/DASH trước MP4
+        val orderedMedia = sniffed.media.sortedBy { m ->
+            val u = m.url.lowercase()
+            when {
+                u.contains(".m3u8") || u.contains("master.txt") || m.acceptHint.contains("mpegurl") -> 0
+                u.contains(".mpd") || m.acceptHint.contains("dash+xml") -> 1
+                else -> 2
+            }
+        }
+
         var emitted = 0
-
-        for (pageUrl in WatchaConfig.candidatePages(target)) {
+        for (item in orderedMedia) {
             if (emitted >= WatchaConfig.MAX_LINKS) break
-            val sniffed = try {
-                sniffPage(pageUrl)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                println("Watcha: sniff($pageUrl) error: ${e.message}")
-                continue
-            }
-
-            sniffed.subs
-                .filter { emittedSubs.add(it.url) }
-                .take(WatchaConfig.MAX_WEB_SUBS)
-                .forEach { sub ->
-                    safeEmitSub(subtitleCallback, normalizeSubLabel(sub.label, sub.url), sub.url)
-                }
-
-            for (mediaUrl in sniffed.media) {
-                if (emitted >= WatchaConfig.MAX_LINKS) break
-                if (!seenUrls.add(mediaUrl)) continue
-                val ok = emitIfPlayable(mediaUrl, sniffed.referer, callback)
-                if (ok) emitted++
-            }
+            if (emitIfPlayable(item, callback)) emitted++
         }
 
         subsJob.await().forEach { (label, url) ->
             if (emittedSubs.add(url)) safeEmitSub(subtitleCallback, label, url)
         }
 
-        println("Watcha: done -> $emitted links, ${emittedSubs.size} subs")
+        Log.i(TAG, "Done -> $emitted/${orderedMedia.size} playable links, ${emittedSubs.size} subs")
         emitted > 0
     }
 
     private suspend fun emitIfPlayable(
-        url: String,
-        referer: String,
+        item: CapturedMedia,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        val url = item.url
         val pathNoQuery = url.substringBefore('#').substringBefore('?')
         val isHls = pathNoQuery.endsWith(".m3u8", ignoreCase = true) ||
             url.contains(".m3u8?", ignoreCase = true) ||
-            pathNoQuery.endsWith("master.txt", ignoreCase = true)
+            pathNoQuery.endsWith("master.txt", ignoreCase = true) ||
+            item.acceptHint.contains("mpegurl")
         val isDash = pathNoQuery.endsWith(".mpd", ignoreCase = true) ||
-            url.contains(".mpd?", ignoreCase = true)
+            url.contains(".mpd?", ignoreCase = true) ||
+            item.acceptHint.contains("dash+xml")
 
-        val origin = originOf(referer)
-        val headers = mapOf(
-            "User-Agent" to currentUa(),
-            "Referer" to referer,
-            "Origin" to origin
-        )
+        val headers = LinkedHashMap<String, String>()
+        headers["User-Agent"] = currentUa()
+        if (item.referer.isNotBlank()) headers["Referer"] = item.referer
+        if (item.origin.isNotBlank()) headers["Origin"] = item.origin
 
         val type = when {
             isHls -> {
@@ -206,9 +222,10 @@ class WatchaExtractor {
             else -> "MP4"
         }
 
+        Log.i(TAG, "Emitting $kindLabel: $url (ref=${item.referer})")
         callback(
             newExtractorLink("Watcha", "Watcha · ${hostTag(url)} ($kindLabel)", url, type) {
-                this.referer = referer
+                this.referer = item.referer
                 this.headers = headers
                 this.quality = Qualities.Unknown.value
             }
@@ -222,30 +239,49 @@ class WatchaExtractor {
         headers: Map<String, String>,
         expectedPrefix: String
     ): Boolean = withContext(Dispatchers.IO) {
-        var conn: HttpURLConnection? = null
-        try {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                instanceFollowRedirects = true
-                connectTimeout = 6_000
-                readTimeout = 6_000
-                setRequestProperty("Accept", "*/*")
-                setRequestProperty("Range", "bytes=0-4095")
-                for ((k, v) in headers) {
-                    if (k.isNotBlank() && v.isNotBlank()) setRequestProperty(k, v)
+        fun tryOnce(useRange: Boolean): Int {
+            var conn: HttpURLConnection? = null
+            return try {
+                conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    instanceFollowRedirects = true
+                    connectTimeout = 6_000
+                    readTimeout = 6_000
+                    setRequestProperty("Accept", "*/*")
+                    if (useRange) setRequestProperty("Range", "bytes=0-4095")
+                    for ((k, v) in headers) {
+                        if (k.isNotBlank() && v.isNotBlank()) setRequestProperty(k, v)
+                    }
                 }
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    Log.w(TAG, "Stream check HTTP $code (range=$useRange): ${url.take(120)}")
+                    return code
+                }
+                val buf = ByteArray(2048)
+                val n = conn.inputStream.use { it.read(buf) }
+                if (n <= 0) return -1
+                val head = String(buf, 0, n, Charsets.UTF_8).trimStart('\uFEFF').trimStart()
+                if (head.contains(expectedPrefix, ignoreCase = true)) {
+                    200
+                } else {
+                    Log.w(TAG, "Stream check missing $expectedPrefix: ${head.take(80)}")
+                    -2
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Stream check error: ${e.message}")
+                -3
+            } finally {
+                conn?.disconnect()
             }
-            if (conn.responseCode !in 200..299) return@withContext false
-            val buf = ByteArray(2048)
-            val n = conn.inputStream.use { it.read(buf) }
-            if (n <= 0) return@withContext false
-            val head = String(buf, 0, n, Charsets.UTF_8).trimStart('\uFEFF').trimStart()
-            head.contains(expectedPrefix, ignoreCase = true)
-        } catch (_: Exception) {
-            false
-        } finally {
-            conn?.disconnect()
         }
+
+        val first = tryOnce(useRange = true)
+        if (first == 200) return@withContext true
+        if (first == 400 || first == 403 || first == 416) {
+            return@withContext tryOnce(useRange = false) == 200
+        }
+        false
     }
 
     private fun normalizeSubLabel(hint: String, url: String): String {
@@ -325,17 +361,37 @@ class WatchaExtractor {
     @SuppressLint("SetJavaScriptEnabled", "AddJavascriptInterface")
     private suspend fun sniffPage(pageUrl: String): Sniffed {
         val ctx = appContext ?: throw IllegalStateException("Context not initialized")
-        val media = Collections.synchronizedSet(LinkedHashSet<String>())
+        val mediaMap = Collections.synchronizedMap(LinkedHashMap<String, CapturedMedia>())
         val subsMap = Collections.synchronizedMap(LinkedHashMap<String, String>())
         val firstHit = CompletableDeferred<Unit>()
         val holder = AtomicReference<WebView?>(null)
         val main = Handler(Looper.getMainLooper())
+        val defaultOrigin = originOf(pageUrl)
 
-        fun recordMedia(rawUrl: String, forceMedia: Boolean = false) {
+        fun recordMedia(
+            rawUrl: String,
+            referer: String = pageUrl,
+            origin: String = defaultOrigin,
+            acceptHint: String = "",
+            forceMedia: Boolean = false
+        ) {
             val u = rawUrl.trim()
             if (!u.startsWith("http", ignoreCase = true)) return
             if ((!forceMedia && !MEDIA_EXT_RE.containsMatchIn(u)) || JUNK_MEDIA_RE.containsMatchIn(u)) return
-            if (media.add(u)) firstHit.complete(Unit)
+            val ref = referer.ifBlank { pageUrl }
+            val orig = origin.ifBlank { originOf(ref) }
+            val isNew = synchronized(mediaMap) {
+                if (!mediaMap.containsKey(u)) {
+                    mediaMap[u] = CapturedMedia(u, ref, orig, acceptHint)
+                    true
+                } else {
+                    false
+                }
+            }
+            if (isNew) {
+                Log.i(TAG, "Captured media: $u (ref=$ref)")
+                firstHit.complete(Unit)
+            }
         }
 
         fun recordSub(rawUrl: String, label: String = "") {
@@ -365,8 +421,10 @@ class WatchaExtractor {
                 val s = wv.settings
                 s.javaScriptEnabled = true
                 s.domStorageEnabled = true
+                s.databaseEnabled = true
                 s.mediaPlaybackRequiresUserGesture = false
                 s.loadsImagesAutomatically = false
+                s.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                 userAgent = s.userAgentString ?: userAgent
 
                 val cookies = CookieManager.getInstance()
@@ -380,14 +438,21 @@ class WatchaExtractor {
                         request: WebResourceRequest?
                     ): WebResourceResponse? {
                         val u = request?.url?.toString() ?: return null
-                        val accept = request.requestHeaders?.entries
-                            ?.firstOrNull { it.key.equals("Accept", ignoreCase = true) }
+                        val hdrs = request.requestHeaders.orEmpty()
+                        val accept = hdrs.entries
+                            .firstOrNull { it.key.equals("Accept", ignoreCase = true) }
                             ?.value?.lowercase().orEmpty()
+                        val reqRef = hdrs.entries
+                            .firstOrNull { it.key.equals("Referer", ignoreCase = true) }
+                            ?.value.orEmpty()
+                        val reqOrigin = hdrs.entries
+                            .firstOrNull { it.key.equals("Origin", ignoreCase = true) }
+                            ?.value.orEmpty()
                         when {
-                            accept.contains("mpegurl") || accept.contains("dash+xml") ->
-                                recordMedia(u, forceMedia = true)
+                            accept.contains("mpegurl") || accept.contains("dash+xml") || accept.contains("video/") ->
+                                recordMedia(u, reqRef, reqOrigin, accept, forceMedia = true)
                             MEDIA_EXT_RE.containsMatchIn(u) ->
-                                recordMedia(u)
+                                recordMedia(u, reqRef, reqOrigin, accept)
                             SUB_EXT_RE.containsMatchIn(u) ->
                                 recordSub(u)
                         }
@@ -395,15 +460,29 @@ class WatchaExtractor {
                     }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
+                        Log.i(TAG, "onPageFinished: $url")
                         view?.evaluateJavascript(SNIFF_HELPER_JS, null)
                         main.postDelayed({
                             holder.get()?.evaluateJavascript(SNIFF_HELPER_JS, null)
                         }, 2_500L)
+                        main.postDelayed({
+                            holder.get()?.evaluateJavascript(SNIFF_HELPER_JS, null)
+                        }, 6_000L)
+                    }
+
+                    override fun onReceivedHttpError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        errorResponse: WebResourceResponse?
+                    ) {
+                        if (request?.isForMainFrame == true) {
+                            Log.w(TAG, "MainFrame HTTP ${errorResponse?.statusCode}: ${request.url}")
+                        }
                     }
                 }
                 wv.loadUrl(pageUrl, mapOf("Referer" to "${WatchaConfig.SITE}/"))
             } catch (e: Exception) {
-                println("Watcha: WebView init error: ${e.message}")
+                Log.w(TAG, "WebView init error: ${e.message}")
                 firstHit.complete(Unit)
             }
         }
@@ -437,7 +516,8 @@ class WatchaExtractor {
             }
         }
 
+        val mediaList = synchronized(mediaMap) { mediaMap.values.toList() }
         val subsList = synchronized(subsMap) { subsMap.entries.map { WebSub(it.key, it.value) } }
-        return Sniffed(media.toSet(), subsList, pageUrl)
+        return Sniffed(mediaList, subsList)
     }
 }
