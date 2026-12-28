@@ -73,13 +73,23 @@ object CloudflareHelper {
     @SuppressLint("SetJavaScriptEnabled")
     suspend fun webViewFetch(url: String, referer: String): Document? {
         return try {
-            // Constructor nhận Regex theo vị trí, không dùng named parameter
-            val resolvedUrl = WebViewResolver(
-                Regex("challenge|cf_l|cloudflare")
-            ).resolveUsingWebView(url).first
+            // Constructor nhận Regex theo vị trí
+            val resolver = WebViewResolver(Regex("challenge|cf_l|cloudflare"))
 
-            val html = app.get(resolvedUrl, timeout = 20).text
-            if (!isBlockPage(html)) Jsoup.parse(html, resolvedUrl) else null
+            // resolveUsingWebView trả về Request?
+            val resolvedRequest = resolver.resolveUsingWebView(url)
+
+            // Lấy URL dạng String từ Request
+            val finalUrl = resolvedRequest?.url ?: url
+
+            val html = app.get(finalUrl, timeout = 20).text
+
+            if (!isBlockPage(html)) {
+                Jsoup.parse(html, finalUrl)
+            } else {
+                Log.w(TAG, "WebView still blocked for: $url")
+                null
+            }
         } catch (e: Exception) {
             Log.e(TAG, "WebView fetch failed: ${e.message}")
             null
