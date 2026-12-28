@@ -7,6 +7,7 @@ import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.network.WebViewResolver
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
+import okhttp3.Request
 
 object CloudflareHelper {
 
@@ -71,30 +72,29 @@ object CloudflareHelper {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    suspend fun webViewFetch(url: String, referer: String): Document? {
-        return try {
-            // Constructor nhận Regex theo vị trí
-            val resolver = WebViewResolver(Regex("challenge|cf_l|cloudflare"))
+suspend fun webViewFetch(url: String, referer: String): Document? {
+    return try {
+        val resolver = WebViewResolver(Regex("challenge|cf_l|cloudflare"))
 
-            // resolveUsingWebView trả về Request?
-            val resolvedRequest = resolver.resolveUsingWebView(url)
+        // resolveUsingWebView trả về Request?
+        val resolvedRequest = resolver.resolveUsingWebView(url)
 
-            // Lấy URL dạng String từ Request
-            val finalUrl = resolvedRequest?.url ?: url
+        // Lấy URL từ Request (okhttp3.Request có thuộc tính .url)
+        val finalUrl = resolvedRequest?.url?.toString() ?: url
 
-            val html = app.get(finalUrl, timeout = 20).text
+        val html = app.get(finalUrl, timeout = 20).text
 
-            if (!isBlockPage(html)) {
-                Jsoup.parse(html, finalUrl)
-            } else {
-                Log.w(TAG, "WebView still blocked for: $url")
-                null
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "WebView fetch failed: ${e.message}")
+        if (!isBlockPage(html)) {
+            Jsoup.parse(html, finalUrl)
+        } else {
+            Log.w(TAG, "WebView still blocked for: $url")
             null
         }
+    } catch (e: Exception) {
+        Log.e(TAG, "WebView fetch failed: ${e.message}")
+        null
     }
+}
 
     fun clearCookies() {
         savedCookies = null
