@@ -7,7 +7,7 @@ import com.lagradost.cloudstream3.plugins.Plugin
 @CloudstreamPlugin
 class WatchaPlugin : Plugin() {
     override fun load(context: Context) {
-        CloudflareHelper.appContext = context.applicationContext
+        WatchaExtractor.appContext = context.applicationContext
         registerMainAPI(WatchaProvider())
     }
 }
