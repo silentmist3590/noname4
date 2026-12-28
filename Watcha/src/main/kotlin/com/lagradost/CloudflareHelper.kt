@@ -8,7 +8,7 @@ import com.lagradost.cloudstream3.network.WebViewResolver
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import okhttp3.Request
-import com.lagradost.nicehttp.Request
+import okhttp3.Request
 
 object CloudflareHelper {
 
@@ -73,29 +73,29 @@ object CloudflareHelper {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    suspend fun webViewFetch(url: String, referer: String): Document? {
-        return try {
-               val resolver = WebViewResolver(Regex("challenge|cf_l|cloudflare"))
+suspend fun webViewFetch(url: String, referer: String): Document? {
+    return try {
+        val resolver = WebViewResolver(Regex("challenge|cf_l|cloudflare"))
 
-               // Dùng .first (thuộc tính) thay vì .first() (hàm)
-               val resolvedRequest: Request? = resolver.resolveUsingWebView(url).first
+        // resolveUsingWebView trả về List<Request>, .first lấy phần tử đầu (Request?)
+        val resolvedRequest: Request? = resolver.resolveUsingWebView(url).first
 
-               // Lấy URL từ Request
-               val finalUrl = resolvedRequest?.url ?: url
+        // okhttp3.Request.url là HttpUrl, cần .toString() để có String
+        val finalUrl: String = resolvedRequest?.url?.toString() ?: url
 
-               val html = app.get(finalUrl, timeout = 20).text
+        val html = app.get(finalUrl, timeout = 20).text
 
-               if (!isBlockPage(html)) {
-                   Jsoup.parse(html, finalUrl)
-               } else {
-                    Log.w(TAG, "WebView still blocked for: $url")
-                    null
-                  }
-               } catch (e: Exception) {
-                     Log.e(TAG, "WebView fetch failed: ${e.message}")
-                     null
-               }
+        if (!isBlockPage(html)) {
+            Jsoup.parse(html, finalUrl)
+        } else {
+            Log.w(TAG, "WebView still blocked for: $url")
+            null
+        }
+    } catch (e: Exception) {
+        Log.e(TAG, "WebView fetch failed: ${e.message}")
+        null
     }
+}
     fun clearCookies() {
         savedCookies = null
         cookieTimestamp = 0L
