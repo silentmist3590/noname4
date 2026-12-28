@@ -1,9 +1,7 @@
 package com.lagradost
 
 import com.lagradost.cloudstream3.*
-import com.lagradost.cloudstream3.utils.toNewSearchResponseList
 import org.jsoup.nodes.Document
-import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
 class WatchaProvider : MainAPI() {
@@ -20,12 +18,8 @@ class WatchaProvider : MainAPI() {
         "$mainUrl/tv-shows" to "TV Shows"
     )
 
-    // ─────────────────────────────────────────────
-    //  FETCH VỚI BYPASS CLOUDFLARE
-    // ─────────────────────────────────────────────
     private suspend fun fetchWithCFBypass(url: String): Document? {
         val headers = CloudflareHelper.headersOf(mainUrl)
-
         return try {
             val response = app.get(url, headers = headers, timeout = 20)
             val html = response.text
@@ -41,31 +35,23 @@ class WatchaProvider : MainAPI() {
             if (CloudflareHelper.isBlockPage(html)) {
                 return CloudflareHelper.webViewFetch(url, mainUrl)
             }
-
             org.jsoup.Jsoup.parse(html, url)
         } catch (e: Exception) {
             CloudflareHelper.webViewFetch(url, mainUrl)
         }
     }
 
-    // ─────────────────────────────────────────────
-    //  TRANG CHỦ
-    // ─────────────────────────────────────────────
     override suspend fun getMainPage(
         page: Int,
         request: MainPageRequest
     ): HomePageResponse {
-        val url = if (page == 1) {
-            request.data
-        } else {
-            "${request.data.trimEnd('/')}/page/$page/"
-        }
+        val url = if (page == 1) request.data
+        else "${request.data.trimEnd('/')}/page/$page/"
 
         val doc = fetchWithCFBypass(url)
             ?: return newHomePageResponse(request.name, emptyList())
 
         val items = parseMovieList(doc)
-
         return newHomePageResponse(
             request.name,
             items,
@@ -73,22 +59,19 @@ class WatchaProvider : MainAPI() {
         )
     }
 
-    // ─────────────────────────────────────────────
-    //  TÌM KIẾM (trả về SearchResponseList?)
-    // ─────────────────────────────────────────────
+    // Trả về SearchResponseList? (không dùng toNewSearchResponseList)
     override suspend fun search(query: String, page: Int): SearchResponseList? {
         val encoded = URLEncoder.encode(query, "UTF-8")
         val url = "$mainUrl/search?keyword=$encoded&page=$page"
 
         val doc = fetchWithCFBypass(url) ?: return null
         val items = parseMovieList(doc)
+        if (items.isEmpty()) return null
 
-        return items.toNewSearchResponseList(hasNext = items.isNotEmpty())
+        return newSearchResponseList(items, hasNext = items.isNotEmpty())
     }
 
-    // ─────────────────────────────────────────────
-    //  HÀM PARSE DANH SÁCH PHIM
-    // ─────────────────────────────────────────────
+    // Hàm parse danh sách phim – đã bổ sung
     private fun parseMovieList(doc: Document): List<SearchResponse> {
         val selectors = listOf(
             "div.movie-item",
