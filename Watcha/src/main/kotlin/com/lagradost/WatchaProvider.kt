@@ -1,7 +1,7 @@
 package com.lagradost
 
 import com.lagradost.cloudstream3.*
-import com.lagradost.cloudstream3.utils.*
+import com.lagradost.cloudstream3.utils.toNewSearchResponseList
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
@@ -23,7 +23,6 @@ class WatchaProvider : MainAPI() {
     // ─────────────────────────────────────────────
     //  FETCH VỚI BYPASS CLOUDFLARE
     // ─────────────────────────────────────────────
-
     private suspend fun fetchWithCFBypass(url: String): Document? {
         val headers = CloudflareHelper.headersOf(mainUrl)
 
@@ -31,7 +30,6 @@ class WatchaProvider : MainAPI() {
             val response = app.get(url, headers = headers, timeout = 20)
             val html = response.text
 
-            // Lưu cookie nếu response có set-cookie
             response.headers["set-cookie"]?.let { setCookie ->
                 if (setCookie.contains("cf_clearance")) {
                     CloudflareHelper.saveCookies(
@@ -46,15 +44,13 @@ class WatchaProvider : MainAPI() {
 
             org.jsoup.Jsoup.parse(html, url)
         } catch (e: Exception) {
-            // Fallback: thử WebView
             CloudflareHelper.webViewFetch(url, mainUrl)
         }
     }
 
     // ─────────────────────────────────────────────
-    //  TRANG CHỦ - PHÂN TRANG TỰ ĐỘNG
+    //  TRANG CHỦ
     // ─────────────────────────────────────────────
-
     override suspend fun getMainPage(
         page: Int,
         request: MainPageRequest
@@ -66,11 +62,10 @@ class WatchaProvider : MainAPI() {
         }
 
         val doc = fetchWithCFBypass(url)
-            ?: return newErrorHomePageResponse(request.name)
+            ?: return newHomePageResponse(request.name, emptyList())
 
         val items = parseMovieList(doc)
 
-        // Tự load thêm trang nếu có nội dung
         return newHomePageResponse(
             request.name,
             items,
@@ -79,11 +74,53 @@ class WatchaProvider : MainAPI() {
     }
 
     // ─────────────────────────────────────────────
-    //  TÌM KIẾM
+    //  TÌM KIẾM (trả về SearchResponseList?)
     // ─────────────────────────────────────────────
-
-    override suspend fun search(query: String, page: Int): List<SearchResponse> {
+    override suspend fun search(query: String, page: Int): SearchResponseList? {
         val encoded = URLEncoder.encode(query, "UTF-8")
         val url = "$mainUrl/search?keyword=$encoded&page=$page"
 
-        val doc = fetchWithCFBypass(url) ?: return emptyList()
+        val doc = fetchWithCFBypass(url) ?: return null
+        val items = parseMovieList(doc)
+
+        return items.toNewSearchResponseList(hasNext = items.isNotEmpty())
+    }
+
+    // ─────────────────────────────────────────────
+    //  HÀM PARSE DANH SÁCH PHIM
+    // ─────────────────────────────────────────────
+    private fun parseMovieList(doc: Document): List<SearchResponse> {
+        val selectors = listOf(
+            "div.movie-item",
+            "div.film",
+            "article",
+            "a[href*=/movie/]",
+            "a[href*=/tv/]"
+        )
+        val elements = doc.select(selectors.joinToString(","))
+
+        return elements.mapNotNull { element ->
+            val anchor = element.selectFirst("a") ?: element
+            val href = anchor.attr("href").takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+
+            val title = anchor.attr("title").takeIf { it.isNotBlank() }
+                ?: anchor.text().trim().takeIf { it.isNotBlank() }
+                ?: anchor.selectFirst("img")?.attr("alt")?.trim()?.takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+
+            val fullUrl = if (href.startsWith("http")) href else "$mainUrl$href"
+
+            val poster = anchor.selectFirst("img")?.let { img ->
+                img.attr("src").takeIf { it.isNotBlank() && !it.startsWith("data:") }
+                    ?: img.attr("data-src").takeIf { it.isNotBlank() }
+            }?.let { p -> if (p.startsWith("http")) p else "$mainUrl$p" }
+
+            val type = if (fullUrl.contains("/tv/")) TvType.TvSeries else TvType.Movie
+
+            newMovieSearchResponse(title, fullUrl, type) {
+                this.posterUrl = poster
+            }
+        }.distinctBy { it.url }
+    }
+}
