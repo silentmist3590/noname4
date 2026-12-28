@@ -72,29 +72,29 @@ object CloudflareHelper {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-suspend fun webViewFetch(url: String, referer: String): Document? {
-    return try {
-        val resolver = WebViewResolver(Regex("challenge|cf_l|cloudflare"))
+    suspend fun webViewFetch(url: String, referer: String): Document? {
+        return try {
+             val resolver = WebViewResolver(Regex("challenge|cf_l|cloudflare"))
 
-        // resolveUsingWebView trả về Request?
-        val resolvedRequest = resolver.resolveUsingWebView(url)
+             // resolveUsingWebView trả về List<Request>, lấy phần tử đầu tiên
+             val resolvedRequest = resolver.resolveUsingWebView(url).firstOrNull()
 
-        // Lấy URL từ Request (okhttp3.Request có thuộc tính .url)
-        val finalUrl = resolvedRequest?.url?.toString() ?: url
+             // Lấy URL từ Request (okhttp3.Request có thuộc tính .url)
+             val finalUrl = resolvedRequest?.url?.toString() ?: url
 
-        val html = app.get(finalUrl, timeout = 20).text
+             val html = app.get(finalUrl, timeout = 20).text
 
-        if (!isBlockPage(html)) {
-            Jsoup.parse(html, finalUrl)
-        } else {
-            Log.w(TAG, "WebView still blocked for: $url")
-            null
-        }
-    } catch (e: Exception) {
-        Log.e(TAG, "WebView fetch failed: ${e.message}")
-        null
+             if (!isBlockPage(html)) {
+                Jsoup.parse(html, finalUrl)
+             } else {
+                 Log.w(TAG, "WebView still blocked for: $url")
+                 null
+             }
+             } catch (e: Exception) {
+                 Log.e(TAG, "WebView fetch failed: ${e.message}")
+                null
+             }
     }
-}
 
     fun clearCookies() {
         savedCookies = null
