@@ -5,7 +5,8 @@ import android.content.Context
 import android.util.Log
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.network.WebViewResolver
-import com.lagradost.nicehttp.requestCreator
+import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
 
 object CloudflareHelper {
 
@@ -25,20 +26,14 @@ object CloudflareHelper {
     fun getCookies(): String? {
         val now = System.currentTimeMillis()
         val cookie = savedCookies ?: return null
-
         if (now - cookieTimestamp > COOKIE_TTL) {
             savedCookies = null
             return null
         }
-
         return if (cookie.isNotBlank()
             && cookie.length < MAX_COOKIE_SIZE
             && cookie.contains("cf_clearance")
-        ) {
-            cookie
-        } else {
-            null
-        }
+        ) cookie else null
     }
 
     fun saveCookies(cookies: String) {
@@ -60,11 +55,7 @@ object CloudflareHelper {
             "Connection" to "keep-alive",
             "Referer" to url
         )
-
-        getCookies()?.let { cookie ->
-            headers["Cookie"] = cookie
-        }
-
+        getCookies()?.let { headers["Cookie"] = it }
         return headers
     }
 
@@ -80,24 +71,15 @@ object CloudflareHelper {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    suspend fun webViewFetch(url: String, referer: String): org.jsoup.nodes.Document? {
+    suspend fun webViewFetch(url: String, referer: String): Document? {
         return try {
-            // WebViewResolver mới nhận regex: Regex (không phải list)
-            val resolved = WebViewResolver(
-                regex = Regex("challenge|cf_l|cloudflare")
-            ).resolveUsingWebView(
-                requestCreator("GET", url, referer = referer)
-            )
+            // Constructor nhận Regex theo vị trí, không dùng named parameter
+            val resolvedUrl = WebViewResolver(
+                Regex("challenge|cf_l|cloudflare")
+            ).resolveUsingWebView(url).first
 
-            val finalUrl = resolved.first
-            val html = app.get(finalUrl, timeout = 20).text
-
-            if (!isBlockPage(html)) {
-                org.jsoup.Jsoup.parse(html, finalUrl)
-            } else {
-                Log.w(TAG, "WebView still blocked for: $url")
-                null
-            }
+            val html = app.get(resolvedUrl, timeout = 20).text
+            if (!isBlockPage(html)) Jsoup.parse(html, resolvedUrl) else null
         } catch (e: Exception) {
             Log.e(TAG, "WebView fetch failed: ${e.message}")
             null
