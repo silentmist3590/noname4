@@ -6,7 +6,7 @@ cloudstream {
     language = "en"
     description = "Watcha - Discover Movies & TV Shows"
     authors = listOf("silentmist3590")
-    version = 5
+    version = 6
     status = 1
     tvTypes = listOf("Movie", "TvSeries")
 }
