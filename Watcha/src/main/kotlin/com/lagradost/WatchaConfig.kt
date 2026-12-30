@@ -9,7 +9,7 @@ object WatchaConfig {
     const val TMDB_IMG_W1280 = "https://image.tmdb.org/t/p/w1280"
 
     const val SNIFF_TIMEOUT_MS = 22_000L
-    const val SNIFF_GRACE_MS = 2_000L
+    const val SNIFF_GRACE_MS = 4_000L
     const val MAX_LINKS = 4
     const val MAX_SUBS_PER_LANG = 2
     const val MAX_WEB_SUBS = 4
