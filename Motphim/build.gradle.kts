@@ -2,7 +2,7 @@ cloudstream {
     language = "vi"
     description = "Motphimss - Phim mới, phim hay, xem vietsub"
     authors = listOf("silentmist3590 adaptation")
-    version = 10
+    version = 11
     status = 1
     tvTypes = listOf("Movie", "TvSeries")
 }
