@@ -77,7 +77,7 @@ class WatchaExtractor {
         }
 
         private val MEDIA_EXT_RE = Regex(
-            """\.(?:m3u8|mpd|mp4|webm)(?:[?#]|$)|/playlist(?:[/?#]|$)|master\.txt""",
+            """\.(?:m3u8|mpd|mp4|webm)(?:[?#]|$)|master\.txt|playlist\.txt|/playlist(?:[/?#]|$)|/manifest(?:[/?#]|$)|/hls/|/m3u8|/proxy\?url=|mime=video|/api/stream/|/dash-mpd""",
             RegexOption.IGNORE_CASE
         )
         private val SUB_EXT_RE = Regex(
@@ -85,7 +85,7 @@ class WatchaExtractor {
             RegexOption.IGNORE_CASE
         )
         private val JUNK_MEDIA_RE = Regex(
-            """(?:doubleclick|googlesyndication|adserver|analytics|pixel|trailer|preview|teaser|thumb|sprite|poster|storyboard|banner|promo|333xbet|favicon|preroll|pre-roll|bumper|blank\.mp4|init\.mp4|\.m4s(?:[?#]|$)|\.ts(?:[?#]|$)|\.js(?:[?#]|$)|\.css(?:[?#]|$)|\.png(?:[?#]|$)|\.jpg(?:[?#]|$)|\.jpeg(?:[?#]|$)|\.webp(?:[?#]|$))""",
+            """(?:doubleclick|googlesyndication|adserver|analytics|pixel|trailer|preview|teaser|thumb|sprite|poster|storyboard|banner|promo|333xbet|favicon|preroll|pre-roll|bumper|blank\.mp4|init\.mp4|\.m4s(?:[?#]|$)|\.ts(?:[?#]|$)|\.js(?:[?#]|$)|\.css(?:[?#]|$)|\.png(?:[?#]|$)|\.jpg(?:[?#]|$)|\.jpeg(?:[?#]|$)|\.webp(?:[?#]|$)|\.svg(?:[?#]|$)|\.woff2?(?:[?#]|$)|\.ttf(?:[?#]|$))""",
             RegexOption.IGNORE_CASE
         )
         private val BLOCKED_NAV_RE = Regex(
@@ -98,6 +98,93 @@ class WatchaExtractor {
                 try {
                     var bridge = window.WatchaBridge;
                     if (!bridge) return;
+                    if (!window.__watchaHooked) {
+                        window.__watchaHooked = true;
+                        var scanText = function(txt, reqUrl) {
+                            if (!txt || typeof txt !== 'string' || txt.length > 1500000) return;
+                            var trim = txt.replace(/^\uFEFF/, '').trim();
+                            if (trim.indexOf('#EXTM3U') === 0 || (trim.length < 250000 && trim.indexOf('<MPD') !== -1)) {
+                                if (reqUrl && /^https?:/i.test(reqUrl)) bridge.onMediaForce(reqUrl);
+                            }
+                            var ms = txt.match(/https?:\/\/[^\s"'<>\\]+(?:\.m3u8|\.mpd|\.mp4|master\.txt|playlist\.txt)[^\s"'<>\\]*/gi);
+                            if (ms) {
+                                for (var i = 0; i < ms.length && i < 8; i++) {
+                                    bridge.onMediaForce(ms[i].replace(/\\\//g, '/'));
+                                }
+                            }
+                            var ss = txt.match(/https?:\/\/[^\s"'<>\\]+\.(?:vtt|srt)[^\s"'<>\\]*/gi);
+                            if (ss) {
+                                for (var j = 0; j < ss.length && j < 6; j++) {
+                                    bridge.onSub(ss[j].replace(/\\\//g, '/'), '');
+                                }
+                            }
+                        };
+                        if (window.fetch) {
+                            var origFetch = window.fetch;
+                            window.fetch = function(input, init) {
+                                var reqUrl = '';
+                                try { reqUrl = (typeof input === 'string') ? input : (input && input.url) || ''; } catch (_e) {}
+                                if (reqUrl && /\.(m3u8|mpd|mp4)|master\.txt|playlist|manifest|\/hls\/|\/proxy\?/i.test(reqUrl)) {
+                                    bridge.onMediaForce(reqUrl);
+                                }
+                                return origFetch.apply(this, arguments).then(function(resp) {
+                                    try {
+                                        var ct = (resp.headers && resp.headers.get('content-type') || '').toLowerCase();
+                                        if (ct.indexOf('mpegurl') !== -1 || ct.indexOf('dash+xml') !== -1) {
+                                            if (reqUrl) bridge.onMediaForce(reqUrl);
+                                        }
+                                        if (ct.indexOf('text') !== -1 || ct.indexOf('json') !== -1 || ct.indexOf('mpegurl') !== -1 || ct.indexOf('xml') !== -1) {
+                                            resp.clone().text().then(function(t) { scanText(t, resp.url || reqUrl); }).catch(function(){});
+                                        }
+                                    } catch (_e2) {}
+                                    return resp;
+                                });
+                            };
+                        }
+                        if (window.XMLHttpRequest) {
+                            var origOpen = XMLHttpRequest.prototype.open;
+                            var origSend = XMLHttpRequest.prototype.send;
+                            XMLHttpRequest.prototype.open = function(m, u) {
+                                try { this.__watchaUrl = String(u || ''); } catch (_e) {}
+                                return origOpen.apply(this, arguments);
+                            };
+                            XMLHttpRequest.prototype.send = function() {
+                                var self = this;
+                                self.addEventListener('load', function() {
+                                    try {
+                                        var u = self.responseURL || self.__watchaUrl || '';
+                                        var ct = (self.getResponseHeader('content-type') || '').toLowerCase();
+                                        if (ct.indexOf('mpegurl') !== -1 || ct.indexOf('dash+xml') !== -1) {
+                                            if (u) bridge.onMediaForce(u);
+                                        }
+                                        if ((!self.responseType || self.responseType === 'text') && self.responseText) {
+                                            scanText(self.responseText, u);
+                                        }
+                                    } catch (_e) {}
+                                });
+                                return origSend.apply(this, arguments);
+                            };
+                        }
+                    }
+                    if (window.Hls && window.Hls.prototype && !window.Hls.prototype.__watchaPatched) {
+                        window.Hls.prototype.__watchaPatched = true;
+                        var origLoad = window.Hls.prototype.loadSource;
+                        if (typeof origLoad === 'function') {
+                            window.Hls.prototype.loadSource = function(src) {
+                                try {
+                                    var s = String(src || '');
+                                    bridge.onLog('Hls.loadSource: ' + s.slice(0, 180));
+                                    if (/^https?:/i.test(s)) bridge.onMediaForce(s);
+                                } catch (_e) {}
+                                return origLoad.apply(this, arguments);
+                            };
+                        }
+                    }
+                    var ifrs = document.querySelectorAll('iframe[src]');
+                    for (var fi = 0; fi < ifrs.length && fi < 6; fi++) {
+                        var isrc = ifrs[fi].src || ifrs[fi].getAttribute('src');
+                        if (isrc) bridge.onLog('IFRAME: ' + String(isrc).slice(0, 200));
+                    }
                     var tracks = document.querySelectorAll('track[src]');
                     for (var i = 0; i < tracks.length; i++) {
                         var t = tracks[i];
@@ -109,7 +196,10 @@ class WatchaExtractor {
                         var v = vids[j];
                         try { if (v.tagName === 'VIDEO') { v.muted = true; v.play(); } } catch (_p) {}
                         var m = v.currentSrc || v.src || v.getAttribute('src');
-                        if (m) bridge.onMedia(m);
+                        if (m) {
+                            bridge.onLog('VIDEO: ' + String(m).slice(0, 200));
+                            if (/^https?:/i.test(m)) bridge.onMediaForce(m);
+                        }
                     }
                     var btns = document.querySelectorAll('button.vjs-big-play-button, .jw-icon-display, .play-btn, .play, [aria-label*="play" i], .plyr__control--overlaid');
                     for (var k = 0; k < btns.length; k++) {
@@ -655,6 +745,7 @@ class WatchaExtractor {
             }
         }
 
+        val logCount = java.util.concurrent.atomic.AtomicInteger(0)
         val bridge = object {
             @JavascriptInterface
             fun onMedia(url: String?) {
@@ -662,8 +753,20 @@ class WatchaExtractor {
             }
 
             @JavascriptInterface
+            fun onMediaForce(url: String?) {
+                if (!url.isNullOrBlank()) recordMedia(url, forceMedia = true)
+            }
+
+            @JavascriptInterface
             fun onSub(url: String?, label: String?) {
                 if (!url.isNullOrBlank()) recordSub(url, label.orEmpty())
+            }
+
+            @JavascriptInterface
+            fun onLog(msg: String?) {
+                if (!msg.isNullOrBlank() && logCount.incrementAndGet() <= 30) {
+                    Log.i(TAG, "JS: $msg")
+                }
             }
         }
 
@@ -673,6 +776,9 @@ class WatchaExtractor {
                     alpha = 0f
                     visibility = View.VISIBLE
                     isFocusable = false
+                    isFocusableInTouchMode = false
+                    descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                     isClickable = true
                 }
                 holder.set(wv)
@@ -704,6 +810,7 @@ class WatchaExtractor {
                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                         if (!url.isNullOrBlank() && url.startsWith("http", true)) {
                             currentPageRef.set(url)
+                            if (!destroyed.get()) view?.evaluateJavascript(SNIFF_HELPER_JS, null)
                         }
                     }
 
@@ -722,12 +829,34 @@ class WatchaExtractor {
                         val accept = hdrs.entries
                             .firstOrNull { it.key.equals("Accept", ignoreCase = true) }
                             ?.value?.lowercase(Locale.ROOT).orEmpty()
+                        val range = hdrs.entries
+                            .firstOrNull { it.key.equals("Range", ignoreCase = true) }
+                            ?.value?.lowercase(Locale.ROOT).orEmpty()
                         val reqRef = hdrs.entries
                             .firstOrNull { it.key.equals("Referer", ignoreCase = true) }
                             ?.value.orEmpty()
                         val reqOrigin = hdrs.entries
                             .firstOrNull { it.key.equals("Origin", ignoreCase = true) }
                             ?.value.orEmpty()
+
+                        val isNotJunk = !JUNK_MEDIA_RE.containsMatchIn(u) &&
+                            !u.contains("image.tmdb.org", true) &&
+                            !u.contains("vercel", true) &&
+                            !u.contains("fonts.g", true)
+
+                        if (isNotJunk && range.startsWith("bytes=") && !u.contains(".json", true)) {
+                            Log.i(TAG, "RANGE: $u (accept=$accept, ref=$reqRef)")
+                            recordMedia(u, reqRef, reqOrigin, accept, forceMedia = true)
+                        } else if (
+                            isNotJunk &&
+                            logCount.get() < 35 &&
+                            Regex("""(?:m3u8|mpd|mp4|manifest|playlist|stream|proxy|embed|player|iframe|source|api/watch)""", RegexOption.IGNORE_CASE)
+                                .containsMatchIn(u)
+                        ) {
+                            logCount.incrementAndGet()
+                            Log.i(TAG, "NET: $u (accept=$accept)")
+                        }
+
                         when {
                             accept.contains("mpegurl") || accept.contains("dash+xml") || accept.contains("video/") ->
                                 recordMedia(u, reqRef, reqOrigin, accept, forceMedia = true)
@@ -743,7 +872,7 @@ class WatchaExtractor {
                         Log.i(TAG, "onPageFinished: $url")
                         if (!destroyed.get()) view?.evaluateJavascript(SNIFF_HELPER_JS, null)
                     }
-
+                        
                     override fun onReceivedHttpError(
                         view: WebView?,
                         request: WebResourceRequest?,
