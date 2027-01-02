@@ -1,445 +1,275 @@
 package com.lagradost
 
-import android.annotation.SuppressLint
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
-import android.os.Handler
-import android.os.Looper
-import android.view.ViewGroup
-import android.webkit.CookieManager
-import android.webkit.WebResourceRequest
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
-import com.lagradost.cloudstream3.*
-import com.lagradost.cloudstream3.CommonActivity
-import com.lagradost.cloudstream3.utils.ExtractorLink
-import com.lagradost.cloudstream3.utils.ExtractorLinkType
-import com.lagradost.cloudstream3.utils.loadExtractor
-import com.lagradost.cloudstream3.utils.newExtractorLink
-import kotlinx.coroutines.suspendCancellableCoroutine
-import org.jsoup.Jsoup
-import org.jsoup.nodes.Document
-import org.jsoup.nodes.Element
+import com.lagradost.cloudstream3.app
+import okhttp3.Request
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.URI
+import java.net.URLDecoder
 import java.net.URLEncoder
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.coroutines.resume
 
-/* ================= LOG + CLIPBOARD ================= */
-private object MotLog {
-    private var last = ""
-    fun log(tag: String, msg: String) {
-        last = "[$tag] $msg"
-        android.util.Log.e("Motphimss", last)
-        runCatching {
-            val ctx = CloudflareHelper.appContext ?: return
-            val cb = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cb.setPrimaryClip(ClipData.newPlainText("MotphimssLog", last))
+object OhPhimProxy {
+    private val started = AtomicBoolean(false)
+    private val pool = Executors.newCachedThreadPool { r ->
+        Thread(r, "ohphim-hls-proxy").apply { isDaemon = true }
+    }
+    private val headerStore = ConcurrentHashMap<String, Map<String, String>>()
+    private val token = UUID.randomUUID().toString().replace("-", "").take(12)
+
+    @Volatile
+    private var port: Int = 0
+
+    @Synchronized
+    private fun ensureStarted(): Int {
+        if (started.get() && port > 0) return port
+        val server = ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"))
+        port = server.localPort
+        started.set(true)
+        pool.execute {
+            while (!server.isClosed) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: continue
+                pool.execute { handle(sock) }
+            }
+        }
+        return port
+    }
+
+    fun wrap(url: String, headers: Map<String, String>): String {
+        val p = ensureStarted()
+        val key = UUID.randomUUID().toString().replace("-", "").take(10)
+        if (headerStore.size > 32) headerStore.clear()
+        headerStore[key] = LinkedHashMap(headers)
+        return "http://127.0.0.1:$p/$token/m3u8?k=$key&u=${URLEncoder.encode(url, "UTF-8")}"
+    }
+
+    private fun localUrl(p: Int, key: String, target: String, isM3u8: Boolean): String {
+        val kind = if (isM3u8) "m3u8" else "seg"
+        return "http://127.0.0.1:$p/$token/$kind?k=$key&u=${URLEncoder.encode(target, "UTF-8")}"
+    }
+
+    private fun resolveUrl(baseUrl: String, ref: String): String =
+        runCatching { URI(baseUrl).resolve(ref.trim()).toString() }.getOrDefault(ref.trim())
+
+    private fun rewritePlaylist(body: String, baseUrl: String, p: Int, key: String): String {
+        val uriAttrRx = Regex("""URI="([^"]+)"""")
+        return body.lineSequence().joinToString("\n") { raw ->
+            val line = raw.trim()
+            when {
+                line.isEmpty() -> raw
+                line.startsWith("#") -> uriAttrRx.replace(raw) { m ->
+                    val abs = resolveUrl(baseUrl, m.groupValues[1])
+                    val isPl = abs.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
+                    """URI="${localUrl(p, key, abs, isPl)}""""
+                }
+                else -> {
+                    val abs = resolveUrl(baseUrl, line)
+                    val isPl = abs.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
+                    localUrl(p, key, abs, isPl)
+                }
+            }
         }
     }
-}
 
-class MotphimssProvider : MainAPI() {
-    override var mainUrl = "https://motphimo.com"
-    override var name = "Motphimss"
-    override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
-    override var lang = "vi"
-    override val hasMainPage = true
-
-    override val mainPage = mainPageOf(
-        "$mainUrl/phim/page/%d/" to "Phim mới cập nhật",
-        "$mainUrl/the-loai/hanh-dong/page/%d/" to "Hành động",
-        "$mainUrl/the-loai/kinh-dien/page/%d/" to "Kinh điển",
-        "$mainUrl/the-loai/tinh-cam/page/%d/" to "Tình cảm",
-        "$mainUrl/quoc-gia/han-quoc/page/%d/" to "Phim Hàn Quốc"
-    )
-
-    @Volatile private var cfSolved = false
-
-    /* ============ 1. PHÁT HIỆN TRANG CHẶN CLOUDFLARE ============ */
-    private fun isBlockPage(html: String): Boolean {
-        val h = html.take(4000)
-        return h.contains("Attention Required", true) ||
-            h.contains("Just a moment", true) ||
-            h.contains("cf_chl", true) ||
-            h.contains("Verify you are human", true) ||
-            h.contains("Sorry, you have been blocked", true) ||
-            h.contains("Enable JavaScript and cookies", true) ||
-            h.contains("challenge-platform", true)
-    }
-
-    /* ============ 2. FETCHER: HTTP nhanh -> WebView giải CF ============ */
-    private suspend fun fetchHtml(url: String, referer: String = "$mainUrl/"): Document? {
-        // --- Fast path: dùng cookie cf_clearance đã lưu ---
-        if (cfSolved || !CloudflareHelper.getCookies().isNullOrBlank()) {
-            val fast = runCatching {
-                app.get(url, headers = CloudflareHelper.headersOf(referer), timeout = 25).text
-            }.getOrNull()
-            if (fast != null && fast.length > 1500 && !isBlockPage(fast)) {
-                MotLog.log("HTTP", "OK len=${fast.length}")
-                return Jsoup.parse(fast, url)
-            }
-            cfSolved = false
-            MotLog.log("HTTP", "Blocked/empty -> WebView")
+    private fun readUpTo(input: InputStream, maxBytes: Int): ByteArray {
+        val buf = ByteArray(maxBytes)
+        var total = 0
+        while (total < maxBytes) {
+            val n = input.read(buf, total, maxBytes - total)
+            if (n <= 0) break
+            total += n
         }
-        // --- Slow path: mở WebView thật để Cloudflare tự giải ---
-        val html = webViewFetch(url, referer) ?: return null
-        return Jsoup.parse(html, url)
+        return if (total == buf.size) buf else buf.copyOf(total)
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
-    private suspend fun webViewFetch(url: String, referer: String): String? =
-        suspendCancellableCoroutine { cont ->
-            val ctx = CloudflareHelper.appContext
-            if (ctx == null) {
-                MotLog.log("WV", "no context")
-                cont.resume(null)
-                return@suspendCancellableCoroutine
+    private fun isImageDisguised(head: ByteArray, url: String): Boolean {
+        val path = url.substringBefore('?').lowercase(Locale.ROOT)
+        if (path.endsWith(".png") || path.endsWith(".jpg") || path.endsWith(".jpeg") ||
+            path.endsWith(".gif") || path.endsWith(".webp")
+        ) return true
+        return head.size >= 8 &&
+            head[0] == 0x89.toByte() && head[1] == 0x50.toByte() &&
+            head[2] == 0x4E.toByte() && head[3] == 0x47.toByte()
+    }
+
+    private fun findMpegTsOffset(buf: ByteArray): Int {
+        val sync = 0x47.toByte()
+        val limit = buf.size - 376
+        if (limit <= 0) return -1
+        for (i in 0 until limit) {
+            if (buf[i] == sync && buf[i + 188] == sync && buf[i + 376] == sync) {
+                return i
             }
-            val handler = Handler(Looper.getMainLooper())
-            handler.post {
-                var wv: WebView? = null
-                val finished = AtomicBoolean(false)
-                var probes = 0
-                fun persist() {
-                    runCatching {
-                        val ck = CookieManager.getInstance().getCookie(mainUrl)
-                        if (!ck.isNullOrBlank()) {
-                            CloudflareHelper.saveCookies(ck)
-                            cfSolved = true
-                        }
-                        CookieManager.getInstance().flush()
+        }
+        return -1
+    }
+
+    private fun parseQuery(qs: String): Map<String, String> {
+        val out = HashMap<String, String>()
+        if (qs.isBlank()) return out
+        for (pair in qs.split('&')) {
+            val idx = pair.indexOf('=')
+            if (idx > 0) {
+                out[pair.substring(0, idx)] = URLDecoder.decode(pair.substring(idx + 1), "UTF-8")
+            }
+        }
+        return out
+    }
+
+    private fun readHeaderBlock(input: BufferedInputStream): List<String> {
+        val lines = ArrayList<String>()
+        val buf = ByteArrayOutputStream()
+        while (lines.size < 64) {
+            buf.reset()
+            while (true) {
+                val b = input.read()
+                if (b == -1) return lines
+                if (b == '\n'.code) break
+                if (b != '\r'.code) buf.write(b)
+                if (buf.size() > 8192) return lines
+            }
+            val line = buf.toString("ISO-8859-1")
+            if (line.isEmpty()) break
+            lines.add(line)
+        }
+        return lines
+    }
+
+    private fun sendStatus(out: BufferedOutputStream, code: Int, text: String) {
+        val msg = "HTTP/1.1 $code $text\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        out.write(msg.toByteArray(Charsets.ISO_8859_1))
+        out.flush()
+    }
+
+    private fun handle(sock: Socket) {
+        sock.use { s ->
+            s.soTimeout = 30_000
+            val input = BufferedInputStream(s.getInputStream(), 16 * 1024)
+            val out = BufferedOutputStream(s.getOutputStream(), 64 * 1024)
+            val lines = readHeaderBlock(input)
+            if (lines.isEmpty()) return
+
+            val parts = lines[0].split(' ')
+            if (parts.size < 2) return
+            val method = parts[0].uppercase(Locale.ROOT)
+            if (method != "GET" && method != "HEAD") {
+                sendStatus(out, 405, "Method Not Allowed")
+                return
+            }
+
+            val fullPath = parts[1]
+            val path = fullPath.substringBefore('?')
+            val query = parseQuery(fullPath.substringAfter('?', ""))
+            if (!path.startsWith("/$token/")) {
+                sendStatus(out, 403, "Forbidden")
+                return
+            }
+            val isPlaylistReq = path.endsWith("/m3u8")
+            val key = query["k"].orEmpty()
+            val targetUrl = query["u"].orEmpty()
+            val hdrs = headerStore[key]
+            if (!targetUrl.startsWith("http", true) || hdrs == null) {
+                sendStatus(out, 404, "Not Found")
+                return
+            }
+
+            var reqRange = ""
+            for (i in 1 until lines.size) {
+                val idx = lines[i].indexOf(':')
+                if (idx <= 0) continue
+                val k = lines[i].substring(0, idx).trim()
+                val v = lines[i].substring(idx + 1).trim()
+                if (k.equals("Range", true)) reqRange = v
+            }
+
+            val reqB = Request.Builder().url(targetUrl)
+            if (method == "HEAD") reqB.head() else reqB.get()
+            hdrs.forEach { (k, v) ->
+                if (!k.equals("Accept-Encoding", true) && !k.equals("Host", true)) {
+                    reqB.header(k, v)
+                }
+            }
+            if (!isPlaylistReq) reqB.header("Accept-Encoding", "identity")
+            if (reqRange.isNotBlank() && !targetUrl.substringBefore('?').endsWith(".png", true)) {
+                reqB.header("Range", reqRange)
+            }
+
+            runCatching {
+                app.baseClient.newCall(reqB.build()).execute().use { resp ->
+                    if (isPlaylistReq && resp.isSuccessful && method == "GET") {
+                        val finalUrl = resp.request.url.toString()
+                        val rawText = resp.body?.string().orEmpty()
+                        val rewritten = rewritePlaylist(rawText, finalUrl, port, key)
+                        val bytes = rewritten.toByteArray(Charsets.UTF_8)
+                        val head = "HTTP/1.1 200 OK\r\n" +
+                            "Content-Type: application/vnd.apple.mpegurl; charset=utf-8\r\n" +
+                            "Content-Length: ${bytes.size}\r\n" +
+                            "Cache-Control: no-store\r\n" +
+                            "Connection: close\r\n\r\n"
+                        out.write(head.toByteArray(Charsets.ISO_8859_1))
+                        out.write(bytes)
+                        out.flush()
+                        return@use
                     }
-                }
-                fun finish(html: String?) {
-                    if (!finished.compareAndSet(false, true)) return
-                    persist()
-                    handler.post {
-                        runCatching {
-                            wv?.let {
-                                it.stopLoading()
-                                (it.parent as? ViewGroup)?.removeView(it)
-                                it.destroy()
-                            }
-                        }
+
+                    if (method == "HEAD" || !resp.isSuccessful) {
+                        val msg = "HTTP/1.1 ${resp.code} ${resp.message.ifBlank { "OK" }}\r\n" +
+                            "Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        out.write(msg.toByteArray(Charsets.ISO_8859_1))
+                        out.flush()
+                        return@use
                     }
-                    MotLog.log("WV", if (html != null) "OK len=${html.length}" else "TIMEOUT/FAIL")
-                    if (!cont.isCompleted) cont.resume(html)
-                }
-                val watchdog = Runnable { finish(null) }
-                handler.postDelayed(watchdog, 45_000)
-                try {
-                    CookieManager.getInstance().setAcceptCookie(true)
-                    wv = WebView(CommonActivity.activity ?: ctx).apply {
-                        settings.apply {
-                            javaScriptEnabled = true
-                            domStorageEnabled = true
-                            loadWithOverviewMode = true
-                            useWideViewPort = true
-                            mediaPlaybackRequiresUserGesture = false
-                            userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-                            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+
+                    val bodyStream = resp.body?.byteStream() ?: return@use
+                    bodyStream.use { bs ->
+                        val headBuf = readUpTo(bs, 4096)
+                        val disguised = isImageDisguised(headBuf, targetUrl)
+                        val tsOffset = if (disguised) findMpegTsOffset(headBuf) else 0
+                        val startOffset = if (tsOffset > 0) tsOffset else 0
+
+                        val origLen = resp.header("Content-Length")?.toLongOrNull()
+                        val finalLen = if (origLen != null && startOffset > 0) origLen - startOffset else origLen
+                        val ct = if (disguised && tsOffset >= 0) {
+                            "video/MP2T"
+                        } else {
+                            resp.header("Content-Type") ?: "application/octet-stream"
                         }
-                        runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(this, true) }
-                    }
-                    runCatching {
-                        (CommonActivity.activity)?.addContentView(
-                            wv, ViewGroup.LayoutParams(1080, 1920)
-                        )
-                    }
-                    val probeJs = """(function(){
-                        var t=document.title||'';
-                        var b=document.body?(document.body.innerText||'').slice(0,300):'';
-                        var n=document.body?document.body.children.length:0;
-                        return t+'\u0001'+b+'\u0001'+n;
-                    })()"""
-                    wv.webViewClient = object : WebViewClient() {
-                        override fun onPageFinished(view: WebView?, u: String?) {
-                            fun step() {
-                                probes++
-                                view?.evaluateJavascript(probeJs) { raw ->
-                                    val s = raw?.trim()?.removeSurrounding("\"")?.replace("\\n", " ") ?: ""
-                                    val parts = s.split('\u0001')
-                                    val title = parts.getOrElse(0) { "" }
-                                    val body = parts.getOrElse(1) { "" }
-                                    val kids = parts.getOrElse(2) { "0" }.toIntOrNull() ?: 0
-                                    val challenged = title.contains("moment", true) ||
-                                        title.contains("Attention", true) ||
-                                        body.contains("Verify you are human", true) ||
-                                        body.contains("Checking your browser", true)
-                                    MotLog.log("WV", "probe#$probes title=$title kids=$kids")
-                                    when {
-                                        finished.get() -> {}
-                                        challenged && probes < 14 -> handler.postDelayed({ step() }, 2500)
-                                        kids < 3 && probes < 14 -> handler.postDelayed({ step() }, 2000)
-                                        else -> view.evaluateJavascript(
-                                            "document.documentElement.outerHTML"
-                                        ) { out ->
-                                            val html = out?.trim()?.removeSurrounding("\"")
-                                                ?.replace("\\\"", "\"")?.replace("\\n", "\n")
-                                                ?.replace("\\/", "/")
-                                            if (html.isNullOrBlank() || isBlockPage(html)) {
-                                                if (probes < 14) handler.postDelayed({ step() }, 2500)
-                                                else finish(null)
-                                            } else finish(html)
-                                        }
-                                    }
-                                } ?: run { handler.postDelayed({ step() }, 1500) }
-                            }
-                            handler.postDelayed({ step() }, 1200)
+
+                        val sb = StringBuilder()
+                        sb.append("HTTP/1.1 ").append(resp.code).append(' ').append(resp.message.ifBlank { "OK" }).append("\r\n")
+                        sb.append("Content-Type: ").append(ct).append("\r\n")
+                        if (finalLen != null && finalLen >= 0) {
+                            sb.append("Content-Length: ").append(finalLen).append("\r\n")
                         }
-                        override fun shouldOverrideUrlLoading(v: WebView?, r: WebResourceRequest?): Boolean {
-                            val u = r?.url?.toString() ?: return false
-                            return !u.contains("motphimss", true) && !u.contains("cloudflare", true)
+                        resp.header("Content-Range")?.takeIf { startOffset == 0 }?.let {
+                            sb.append("Content-Range: ").append(it).append("\r\n")
                         }
-                    }
-                    wv.loadUrl(url, mapOf("Referer" to referer))
-                } catch (e: Throwable) {
-                    MotLog.log("WV", "err ${e.message}")
-                    finish(null)
-                }
-            }
-        }
+                        sb.append("Cache-Control: no-store\r\n")
+                        sb.append("Connection: close\r\n\r\n")
+                        out.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
 
-    /* ============ 3. MAIN PAGE ============ */
-    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val url = request.data.format(page)
-        val doc = fetchHtml(url)
-        if (doc == null) {
-            MotLog.log("Main", "KHONG TAI DUOC $url")
-            return newHomePageResponse(request.name, emptyList<SearchResponse>(), hasNext = false)
-        }
-        val items = parseList(doc)
-        MotLog.log("Main", "page=$page items=${items.size}")
-        return newHomePageResponse(request.name, items, hasNext = items.isNotEmpty() && page < 60)
-    }
-
-    private fun parseList(doc: Document): List<SearchResponse> {
-        val candidates = LinkedHashSet<Element>()
-        val groupSelectors = listOf(
-            ".list-films li.item", ".list-film .item", ".film_list .item",
-            ".list-films li", ".movie_list .item", ".flw-item", ".col-item",
-            ".film-item", ".movie-item", "article"
-        )
-        for (s in groupSelectors) doc.select(s).forEach { if (it.selectFirst("a[href]") != null) candidates.add(it) }
-        if (candidates.isEmpty()) {
-            doc.select("a[href]").forEach { a ->
-                val href = a.attr("abs:href")
-                if (href.contains("/phim/") || href.contains("/xem-phim/")) candidates.add(a)
-            }
-        }
-        return candidates.mapNotNull { it.toSearchResult() }.distinctBy { it.url }
-    }
-
-    override suspend fun search(query: String): List<SearchResponse> {
-        val encoded = URLEncoder.encode(query, "UTF-8")
-        val doc = fetchHtml("$mainUrl/tim-kiem/?keyword=$encoded") ?: return emptyList()
-        return parseList(doc)
-    }
-
-    override suspend fun load(url: String): LoadResponse? {
-        val doc = fetchHtml(url) ?: return null
-        val title = doc.selectFirst("h1, .title, .film-name, .dynamic-name")?.text()?.trim() ?: return null
-        val poster = doc.selectFirst("meta[property=og:image]")?.attr("content")
-            ?: doc.selectFirst(".film-poster img, .poster img, .img-film img")?.absUrl("data-original")
-            ?: doc.selectFirst(".film-poster img, .poster img, .img-film img")?.attr("abs:src")
-        val description = doc.selectFirst("meta[name=description]")?.attr("content")
-            ?: doc.selectFirst(".description, .film-content, .content-info")?.text()?.trim()
-        val year = doc.text().let { Regex("""\b(19|20)\d{2}\b""").find(it)?.value?.toIntOrNull() }
-        val isTv = url.contains("phim-bo") || doc.select("a[href*=/tap/]").size > 1
-
-        if (isTv) {
-            val eps = mutableListOf<Episode>()
-            val seen = HashSet<String>()
-            doc.select(".server a, .list-episode a, .episode a, .os-list a, .cp-list a, a[href*=/tap/]").forEach { a ->
-                val epUrl = a.attr("abs:href")
-                if (epUrl.isNotBlank() && seen.add(epUrl) && (epUrl.contains("/tap") || epUrl.contains("/xem-phim"))) {
-                    val epName = a.text().trim().ifBlank { "Tập ${eps.size + 1}" }
-                    eps.add(newEpisode(epUrl) {
-                        this.name = epName
-                        this.episode = Regex("""(\d+)""").find(epName)?.groupValues?.get(1)?.toIntOrNull() ?: (eps.size + 1)
-                    })
-                }
-            }
-            if (eps.isEmpty()) eps.add(newEpisode(url) { this.name = "Tập 1"; this.episode = 1 })
-            return newTvSeriesLoadResponse(title, url, TvType.TvSeries, eps) {
-                posterUrl = poster; plot = description; this.year = year
-            }
-        }
-
-        // Phim lẻ: tìm link xem phim thay vì dùng URL trang thông tin
-        val watchLink = doc.selectFirst("a[href*=/xem-phim/]")?.attr("abs:href")
-            ?: doc.selectFirst(".btn-watch, .btn-play, .play-btn")?.attr("abs:href")
-            ?: url.replace("/phim/", "/xem-phim/").let { "$it/tap-01-sv-0/" }
-
-        MotLog.log("Load", "movie watchLink=$watchLink")
-
-        return newMovieLoadResponse(title, url, TvType.Movie, watchLink) {
-            posterUrl = poster; plot = description; this.year = year
-        }
-    }
-
-    override suspend fun loadLinks(
-        data: String, isCasting: Boolean,
-        subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit
-    ): Boolean {
-        var emitted = false
-        MotLog.log("Links", "data=$data")
-        
-        val doc = fetchHtml(data) ?: run {
-            MotLog.log("Links", "fetchHtml returns null")
-            return false
-        }
-        
-        val html = doc.html()
-        MotLog.log("Links", "HTML len=${html.length}")
-        
-        try {
-            // 1) Tìm iframe nhúng player
-            val iframes = doc.select("iframe[src], iframe[data-src], iframe[data-lazy-src]")
-            MotLog.log("Links", "iframes found=${iframes.size}")
-            
-            iframes.forEach { iframe ->
-                val src = iframe.attr("abs:src").ifBlank { 
-                    iframe.attr("abs:data-src").ifBlank { iframe.attr("abs:data-lazy-src") }
-                }
-                MotLog.log("Links", "iframe src=$src")
-                if (src.isNotBlank()) runCatching {
-                    if (loadExtractor(src, "$mainUrl/", subtitleCallback, callback)) emitted = true
-                }
-            }
-            
-            // 2) Tìm AJAX endpoint để lấy link embed
-            val episodeId = Regex("""data-id=["'](\d+)["']""").find(html)?.groupValues?.get(1)
-            val episodeSlug = Regex("""/xem-phim/[^/]+/([^/]+)""").find(data)?.groupValues?.get(1)
-            
-            if (episodeId != null || episodeSlug != null) {
-                MotLog.log("Links", "episodeId=$episodeId slug=$episodeSlug")
-                
-                val ajaxUrls = listOf(
-                    "$mainUrl/ajax/episode/list/$episodeId",
-                    "$mainUrl/ajax/episode/servers/$episodeId",
-                    "$mainUrl/ajax/movie/episodes/$episodeId",
-                    "$mainUrl/ajax/video/$episodeId"
-                )
-                
-                for (ajaxUrl in ajaxUrls) {
-                    runCatching {
-                        val ajaxResp = app.get(ajaxUrl, headers = CloudflareHelper.headersOf(data)).text
-                        MotLog.log("Links", "ajax=$ajaxUrl resp=${ajaxResp.take(200)}")
-                        
-                        val embedLinks = Regex("""["'](https?://[^"']+)["']""").findAll(ajaxResp).map { it.groupValues[1] }
-                        embedLinks.forEach { embedUrl ->
-                            MotLog.log("Links", "embed from ajax=$embedUrl")
-                            runCatching {
-                                if (loadExtractor(embedUrl, "$mainUrl/", subtitleCallback, callback)) emitted = true
-                            }
+                        if (headBuf.size > startOffset) {
+                            out.write(headBuf, startOffset, headBuf.size - startOffset)
                         }
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = bs.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                        }
+                        out.flush()
                     }
                 }
             }
-            
-            // 3) Tìm video/source tags trực tiếp
-            doc.select("source[src], video[src]").forEach { el ->
-                val src = el.attr("abs:src")
-                if (src.isNotBlank()) {
-                    callback(newExtractorLink(name, name, src,
-                        if (src.contains(".m3u8", true)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO) {
-                        referer = "$mainUrl/"
-                        quality = 1080
-                        headers = mapOf("User-Agent" to "Mozilla/5.0", "Referer" to "$mainUrl/")
-                    })
-                    emitted = true
-                }
-            }
-            
-            // 4) Regex tìm m3u8/mp4 trong script
-            val m3u8Patterns = listOf(
-                """["'](https?://[^"']+\.m3u8[^"']*)["']""",
-                """file:\s*["'](https?://[^"']+\.m3u8[^"']*)["']""",
-                """src:\s*["'](https?://[^"']+\.m3u8[^"']*)["']""",
-                """url:\s*["'](https?://[^"']+\.m3u8[^"']*)["']"""
-            )
-            
-            for (pattern in m3u8Patterns) {
-                Regex(pattern).findAll(html).forEach { m ->
-                    val url = m.groupValues[1]
-                    MotLog.log("Links", "m3u8 regex=$url")
-                    callback(newExtractorLink(name, name, url, ExtractorLinkType.M3U8) {
-                        referer = "$mainUrl/"
-                        quality = 1080
-                    })
-                    emitted = true
-                }
-            }
-            
-            val mp4Patterns = listOf(
-                """["'](https?://[^"']+\.mp4[^"']*)["']""",
-                """file:\s*["'](https?://[^"']+\.mp4[^"']*)["']"""
-            )
-            
-            for (pattern in mp4Patterns) {
-                Regex(pattern).findAll(html).forEach { m ->
-                    val url = m.groupValues[1]
-                    MotLog.log("Links", "mp4 regex=$url")
-                    callback(newExtractorLink(name, name, url, ExtractorLinkType.VIDEO) {
-                        referer = "$mainUrl/"
-                        quality = 1080
-                    })
-                    emitted = true
-                }
-            }
-            
-            // 5) Tìm link embed trong script tags
-            val scriptContent = doc.select("script").joinToString("\n") { it.html() }
-            val embedInScript = Regex("""["'](https?://[^"']*(?:embed|player|stream)[^"']*)["']""").findAll(scriptContent)
-            embedInScript.forEach { m ->
-                val url = m.groupValues[1]
-                MotLog.log("Links", "embed in script=$url")
-                runCatching {
-                    if (loadExtractor(url, "$mainUrl/", subtitleCallback, callback)) emitted = true
-                }
-            }
-            
-            // 6) Phụ đề
-            doc.select("track[src], .sub-item a, a[href*=.vtt], a[href*=.srt]").forEach { t ->
-                val u = t.attr("abs:src").ifBlank { t.attr("abs:href") }
-                if (u.isNotBlank()) subtitleCallback(SubtitleFile(t.text().ifBlank { "Vietnamese" }, u))
-            }
-            
-            // 7) SubtitleScraper
-            val title = doc.selectFirst("h1, .title, .film-name")?.text()?.trim()
-            if (!title.isNullOrBlank()) runCatching {
-                SubtitleScraper().fetchSubtitles(title, data.hashCode()).forEach { sub ->
-                    subtitleCallback(SubtitleFile(sub.language, sub.fileUrl))
-                }
-            }.onFailure { MotLog.log("Sub", "${it.message}") }
-            
-        } catch (e: Throwable) {
-            MotLog.log("Links", "${e.javaClass.simpleName}: ${e.message}")
-        }
-        
-        MotLog.log("Links", "emitted=$emitted")
-        return emitted
-    }
-
-    private fun Element.toSearchResult(): SearchResponse? {
-        val a = if (this.tagName() == "a") this else selectFirst("a[href]") ?: return null
-        val href = a.attr("abs:href").trim()
-        if (href.isBlank() || href == mainUrl || !(href.contains("/phim/") || href.contains("/xem-phim/"))) return null
-        val title = selectFirst(".name, h3, h4, .film-name, .title")?.text()?.trim()
-            ?: a.attr("title").trim().ifBlank { a.text().trim() }
-        if (title.isNullOrBlank()) return null
-        val img = selectFirst("img")
-        val poster = img?.absUrl("data-original") ?: img?.absUrl("data-src")
-            ?: img?.absUrl("data-lazy-src") ?: img?.attr("abs:src")
-        val year = Regex("""\b(19|20)\d{2}\b""").find(text())?.value?.toIntOrNull()
-        val isTv = href.contains("phim-bo") || (text()?.contains("Tập", true) == true) || selectFirst(".tick-eps, .episodes") != null
-        return if (isTv) newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
-            posterUrl = poster; this.year = year
-        } else newMovieSearchResponse(title, href, TvType.Movie) {
-            posterUrl = poster; this.year = year
         }
     }
 }
